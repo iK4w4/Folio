@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Trash2, Edit3, X, Info } from 'lucide-react';
+import { useModalFocus } from '../hooks/useModalFocus';
 
 export interface ConfirmDialogState {
   isOpen: boolean;
@@ -28,82 +29,47 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  // Element that opened the dialog — focus returns to it on close.
-  const triggerRef = useRef<HTMLElement | null>(null);
-  // Latest cancel callback: the key handler below subscribes once per open
-  // instead of re-subscribing on every parent render.
+  // Latest cancel callback: the Escape guard below subscribes once per
+  // open instead of re-subscribing on every parent render.
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
-  // Only capture the trigger on the closed -> open transition. The effect
-  // re-runs when the dialog type flips (e.g. delete fails and App turns it
-  // into an 'info' dialog while it stays open) — capturing then would store
-  // a button INSIDE this dialog, which unmounts, breaking focus restoration.
-  const wasOpenRef = useRef(false);
 
+  // Focus management — capture the trigger on open (only on the
+  // closed -> open transition, so a delete dialog flipping into an
+  // 'info' dialog while open can't capture a button inside itself),
+  // focus in, Tab trap, restore on close — is the shared useModalFocus
+  // hook.
+  const dialogRef = useModalFocus(dialog.isOpen, onCancel);
+
+  // Per-open reset: fresh input + submitting state, and the rename
+  // dialog puts the caret in its input (overriding the hook's
+  // first-control focus once the dialog has painted).
   useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = dialog.isOpen;
-    if (dialog.isOpen) {
-      if (!wasOpen) {
-        triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      }
-      setIsSubmitting(false);
-      setInputValue(dialog.initialValue || '');
-      if (dialog.type === 'rename-folder') {
-        const t = setTimeout(() => inputRef.current?.focus(), 50);
-        return () => clearTimeout(t);
-      }
-      // Non-rename dialogs: move focus into the dialog itself, so the Tab
-      // trap below starts inside it. Without this, focus stays on the
-      // (now unmounted) trigger and the first Tab walks the app behind
-      // the dialog instead of cycling its buttons.
-      dialogRef.current?.focus();
+    if (!dialog.isOpen) return;
+    setIsSubmitting(false);
+    setInputValue(dialog.initialValue || '');
+    if (dialog.type === 'rename-folder') {
+      const t = setTimeout(() => inputRef.current?.focus(), 50);
+      return () => clearTimeout(t);
     }
     return;
   }, [dialog.isOpen, dialog.type, dialog.initialValue]);
 
-  // Focus restore: when the dialog closes, focus goes back to the element
-  // that opened it instead of staying on the background.
-  useEffect(() => {
-    if (!dialog.isOpen && triggerRef.current) {
-      triggerRef.current.focus();
-      triggerRef.current = null;
-    }
-  }, [dialog.isOpen]);
-
-  // Trap focus inside the dialog while open: keep Tab from escaping to
-  // the background app, and restore focus to the trigger on close.
+  // Escape guard, capture phase. This dialog stacks over Settings, and
+  // Escape must close ONLY this dialog: the shared hook listens in the
+  // bubble phase, where the Settings hook's listener would also see
+  // the keydown (stopPropagation does not stop same-target listeners).
+  // stopImmediatePropagation in the capture phase ends the event
+  // before any bubble listener runs — the same guarantee this dialog
+  // always engineered for itself.
   useEffect(() => {
     if (!dialog.isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopImmediatePropagation();
         onCancelRef.current();
-        return;
-      }
-      if (e.key === 'Tab' && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'
-          )
-        ).filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!first || !last) return;
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current || !dialogRef.current.contains(document.activeElement))) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
       }
     };
-    // Capture phase: the Settings modal underneath registers its Escape
-    // listener first, so in bubble phase it would run first and close
-    // itself under this dialog before stopImmediatePropagation could run.
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [dialog.isOpen]);
@@ -211,6 +177,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
           {!isInfo && (
             <button
               type="button"
+              data-autofocus=""
               onClick={onCancel}
               disabled={isSubmitting}
               className="btn-ghost px-4 py-2 rounded-xl text-xs font-medium transition-all duration-150 hover:scale-105 active:scale-95 disabled:opacity-50"
@@ -221,6 +188,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 
           <button
             type="button"
+            {...(isInfo ? { 'data-autofocus': '' } : {})}
             onClick={() => handleSubmit()}
             disabled={isSubmitting || (dialog.type === 'rename-folder' && !inputValue.trim())}
             style={dialog.isDestructive ? { backgroundColor: 'var(--danger)', color: 'var(--danger-text)', borderColor: 'var(--danger)' } : undefined}

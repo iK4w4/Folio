@@ -1,101 +1,31 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import { X, Keyboard } from 'lucide-react';
+import { SHORTCUTS, ShortcutDef } from '../lib/shortcuts';
+import { useModalFocus } from '../hooks/useModalFocus';
 
 interface KeyboardShortcutsModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
+// The list comes from src/lib/shortcuts.ts — the single source of truth
+// the App/Editor handlers also implement — so this help can never drift
+// from the real bindings. Rows are grouped by the defs' scope.
+const SCOPE_GROUPS: { scope: ShortcutDef['scope']; label: string }[] = [
+  { scope: 'global', label: 'Everywhere' },
+  { scope: 'list', label: 'Notes list' },
+  { scope: 'editor', label: 'Editor' },
+];
+
 export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
   isOpen,
   onClose,
 }) => {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  // Element that opened the dialog — focus returns to it on close.
-  const triggerRef = useRef<HTMLElement | null>(null);
-  // Only capture the trigger on the closed -> open transition.
-  const wasOpenRef = useRef(false);
-  // Latest close callback: the key handler below subscribes once per open
-  // instead of re-subscribing on every parent render.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  // Move focus into the dialog on open, so Tab starts inside it instead of
-  // walking the app behind the modal and activating background controls.
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = isOpen;
-    if (isOpen) {
-      if (!wasOpen) {
-        triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      }
-      dialogRef.current?.focus();
-    }
-  }, [isOpen]);
-
-  // Focus restore: when the dialog closes, focus goes back to the element
-  // that opened it instead of staying on the background.
-  useEffect(() => {
-    if (!isOpen && triggerRef.current) {
-      triggerRef.current.focus();
-      triggerRef.current = null;
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
-      // Trap Tab inside the dialog while open. The containment check keeps
-      // this inert when focus sits in a dialog stacked above this one.
-      if (e.key === 'Tab' && dialogRef.current) {
-        if (!dialogRef.current.contains(document.activeElement)) return;
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'
-          )
-        ).filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!first || !last) return;
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen]);
+  // Focus management (trigger capture, focus-in, Tab trap, Escape,
+  // restore on close) is the shared useModalFocus hook.
+  const dialogRef = useModalFocus(isOpen, onClose);
 
   if (!isOpen) return null;
-
-  const shortcuts = [
-    { key: 'Ctrl + N', desc: 'Create new note' },
-    { key: 'Ctrl + F', desc: 'Focus live search' },
-    { key: 'Ctrl + P', desc: 'Pin / unpin active note' },
-    { key: 'Ctrl + Shift + F', desc: 'Focus mode (hide sidebar, center editor)' },
-    { key: 'Ctrl + E', desc: 'Toggle markdown preview' },
-    { key: 'Ctrl + = / Ctrl + -', desc: 'Zoom UI in / out' },
-    { key: 'Ctrl + 0', desc: 'Reset UI zoom to 100%' },
-    { key: 'Ctrl + Z', desc: 'Burst-aware undo (in editor)' },
-    { key: 'Ctrl + Y', desc: 'Burst-aware redo (in editor)' },
-    { key: 'Ctrl + B', desc: 'Bold selected text (in editor)' },
-    { key: 'Ctrl + I', desc: 'Italic selected text (in editor)' },
-    { key: 'Ctrl + K', desc: 'Link selected text (in editor)' },
-    { key: 'Ctrl + S', desc: 'Save note now' },
-    { key: '↑ / ↓', desc: 'Navigate notes list' },
-    { key: 'Tab', desc: 'Indent with 2 spaces' },
-    { key: 'Esc', desc: 'Exit focus mode / clear search / close modal' },
-  ];
 
   return (
     <div
@@ -125,15 +55,28 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
           </button>
         </div>
 
-        <div className="py-4 space-y-1.5 text-xs max-h-[60vh] overflow-y-auto">
-          {shortcuts.map((sc) => (
-            <div key={sc.key} className="flex items-center justify-between py-1.5 px-2.5 rounded-xl hover:bg-[var(--raised)] transition-colors duration-100">
-              <span className="theme-text">{sc.desc}</span>
-              <kbd className="glass-chip font-mono text-[11px] shadow-sm">
-                {sc.key}
-              </kbd>
-            </div>
-          ))}
+        <div className="py-4 text-xs max-h-[60vh] overflow-y-auto">
+          {SCOPE_GROUPS.map((group) => {
+            const rows = SHORTCUTS.filter((sc) => sc.scope === group.scope);
+            if (rows.length === 0) return null;
+            return (
+              <div key={group.scope} className="mb-3 last:mb-0">
+                <h3 className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider theme-faint">
+                  {group.label}
+                </h3>
+                <div className="space-y-1.5">
+                  {rows.map((sc) => (
+                    <div key={sc.id} className="flex items-center justify-between py-1.5 px-2.5 rounded-xl hover:bg-[var(--raised)] transition-colors duration-100">
+                      <span className="theme-text">{sc.description}</span>
+                      <kbd className="glass-chip font-mono text-[11px] shadow-sm">
+                        {sc.keys}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="pt-3.5 border-t theme-border flex justify-end">

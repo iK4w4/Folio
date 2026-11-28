@@ -23,6 +23,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
     const setupTauri = async () => {
       if (isTauri()) {
@@ -31,9 +32,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           const appWindow = getCurrentWindow();
           const maximized = await appWindow.isMaximized();
           if (!disposed) setIsMaximized(maximized);
-          const off = await appWindow.onResized(async () => {
-            const next = await appWindow.isMaximized();
-            if (!disposed) setIsMaximized(next);
+          // Debounced (~120 ms trailing): a drag-resize fires
+          // onResized continuously, and each event used to round-trip
+          // an isMaximized IPC + setState. Only the settled state
+          // matters for the maximize/restore glyph.
+          const off = await appWindow.onResized(() => {
+            if (resizeTimer !== undefined) clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(async () => {
+              const next = await appWindow.isMaximized();
+              if (!disposed) setIsMaximized(next);
+            }, 120);
           });
           if (!disposed) unlisten = off;
           else off();
@@ -46,6 +54,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     void setupTauri();
     return () => {
       disposed = true;
+      if (resizeTimer !== undefined) clearTimeout(resizeTimer);
       if (unlisten) unlisten();
     };
   }, []);
@@ -118,7 +127,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     <header
       data-tauri-drag-region
       onDoubleClick={handleHeaderDoubleClick}
-      className="h-10 w-full flex items-center justify-between px-3 select-none border-b theme-border glass z-40 shrink-0 text-xs"
+      className="h-10 w-full flex items-center justify-between px-3 select-none border-b theme-border bg-[var(--glass-solid)] z-40 shrink-0 text-xs"
     >
       {/* Brand & Identity */}
       <div className="flex items-center gap-2.5 pointer-events-auto" data-tauri-drag-region>
@@ -166,8 +175,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <Info className="w-3.5 h-3.5" />
         </button>
 
-        {/* Windows Caption Controls */}
-        <div className="flex items-center -mr-1">
+        {/* Windows Caption Controls — no negative margin: the
+            cluster's right inset matches the header's 12px (px-3)
+            left inset, so the two sides of the bar align. */}
+        <div className="flex items-center">
           <button onClick={handleMinimize} title="Minimize" className={winBtn}>
             <Minus className="w-3.5 h-3.5" />
           </button>
@@ -181,7 +192,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <button
             onClick={handleClose}
             title="Close"
-            className="w-8 h-8 flex items-center justify-center theme-muted hover:text-white transition-all duration-150 rounded-lg hover:scale-110 active:scale-95 hover:bg-[var(--danger)] hover:shadow-[0_0_14px_var(--danger)]"
+            className="w-8 h-8 flex items-center justify-center theme-muted hover:text-[var(--danger-text)] transition-all duration-150 rounded-lg hover:scale-110 active:scale-95 hover:bg-[var(--danger)] hover:shadow-[0_0_14px_var(--danger)]"
           >
             <X className="w-3.5 h-3.5" />
           </button>

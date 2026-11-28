@@ -13,27 +13,55 @@
     <!-- No external fonts: the app is fully offline. The UI uses the system
          font stack (set in index.css) so it never waits on a network font. -->
     <script>
-      // Immediate theme initialization to prevent theme flash.
+      // Immediate theme initialization to prevent theme flash. ONE
+      // parse of each storage key (this used to parse folio_settings
+      // twice, once per script):
+      //  - folio_settings gives the mode (dark class).
+      //  - folio_boot_theme (mirrored by applyTheme in themes.ts on
+      //    every apply) gives the palette's derived bg/text/accent,
+      //    set as inline vars on <html> so even the very first frame
+      //    wears the user's colors, not the Forest defaults.
       // Zoom is NOT set here: the app applies the saved zoom with the
       // native WebView zoom once it mounts — CSS zoom is not used for this.
+      window.__folioBootBg = null;
       try {
         const savedSettings = localStorage.getItem('folio_settings');
-        if (savedSettings) {
-          const parsed = JSON.parse(savedSettings);
-          if (parsed.theme === 'light') {
-            document.documentElement.classList.remove('dark');
-          } else {
-            document.documentElement.classList.add('dark');
-          }
+        const parsed = savedSettings ? JSON.parse(savedSettings) : null;
+        if (parsed && parsed.theme === 'light') {
+          document.documentElement.classList.remove('dark');
         } else {
           document.documentElement.classList.add('dark');
         }
       } catch (e) {
         document.documentElement.classList.add('dark');
       }
+      try {
+        const boot = JSON.parse(localStorage.getItem('folio_boot_theme') || 'null');
+        if (boot && typeof boot.bg === 'string') {
+          const root = document.documentElement;
+          root.style.setProperty('--bg', boot.bg);
+          if (typeof boot.text === 'string') root.style.setProperty('--text', boot.text);
+          if (typeof boot.accent === 'string') root.style.setProperty('--accent', boot.accent);
+          window.__folioBootBg = boot.bg;
+        }
+      } catch (e) {}
     </script>
   </head>
-  <body class="bg-[#0b0f17] text-neutral-100 antialiased overflow-hidden select-none">
+  <body class="bg-[#0F1F17] text-neutral-100 antialiased overflow-hidden select-none">
+    <script>
+      // Pre-paint body background: the palette bg captured by the head
+      // script when there is one; otherwise the light-mode fallback so
+      // light users don't flash dark green before the app CSS loads.
+      // (The desktop app never paints this frame at all — its window
+      // starts hidden.)
+      try {
+        if (window.__folioBootBg) {
+          document.body.style.backgroundColor = window.__folioBootBg;
+        } else if (!document.documentElement.classList.contains('dark')) {
+          document.body.style.backgroundColor = '#f2f3ee';
+        }
+      } catch (e) {}
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

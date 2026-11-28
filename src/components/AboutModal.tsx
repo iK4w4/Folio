@@ -1,6 +1,7 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import { X, Send, HardDrive, Zap, Lock } from 'lucide-react';
 import { isTauri } from '../lib/storage';
+import { useModalFocus } from '../hooks/useModalFocus';
 
 interface AboutModalProps {
   isOpen: boolean;
@@ -8,71 +9,9 @@ interface AboutModalProps {
 }
 
 export const AboutModal: React.FC<AboutModalProps> = ({ isOpen, onClose }) => {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  // Element that opened the dialog — focus returns to it on close.
-  const triggerRef = useRef<HTMLElement | null>(null);
-  // Only capture the trigger on the closed -> open transition.
-  const wasOpenRef = useRef(false);
-  // Latest close callback: the key handler below subscribes once per open
-  // instead of re-subscribing on every parent render.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  // Move focus into the dialog on open, so Tab starts inside it instead of
-  // walking the app behind the modal and activating background controls.
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = isOpen;
-    if (isOpen) {
-      if (!wasOpen) {
-        triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      }
-      dialogRef.current?.focus();
-    }
-  }, [isOpen]);
-
-  // Focus restore: when the dialog closes, focus goes back to the element
-  // that opened it instead of staying on the background.
-  useEffect(() => {
-    if (!isOpen && triggerRef.current) {
-      triggerRef.current.focus();
-      triggerRef.current = null;
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
-      // Trap Tab inside the dialog while open. The containment check keeps
-      // this inert when focus sits in a dialog stacked above this one.
-      if (e.key === 'Tab' && dialogRef.current) {
-        if (!dialogRef.current.contains(document.activeElement)) return;
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'
-          )
-        ).filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!first || !last) return;
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen]);
+  // Focus management (trigger capture, focus-in, Tab trap, Escape,
+  // restore on close) is the shared useModalFocus hook.
+  const dialogRef = useModalFocus(isOpen, onClose);
 
   if (!isOpen) return null;
 

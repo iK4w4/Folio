@@ -5,12 +5,82 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-28
+
+### Added
+
+- Previous versions: every note keeps earlier versions of itself —
+  open a note's Previous Versions to read or restore one
+- Crash recovery: work in progress is parked on disk as you type and
+  offered back after a crash, a power cut, or a forced close
+- Quick switcher: press Ctrl+O and type part of a title or folder
+  name to jump straight to a note
+- Find & Replace in the find bar (Ctrl+F) — and find now matches
+  like search does, so "cafe" finds "café"
+- Live updates: notes changed on disk by another program show up
+  right away, and launching Folio with a note file opens that note
+- Notes saved in other encodings (UTF-16, legacy Persian/Arabic
+  code pages) open correctly and convert to UTF-8 when saved
+- If something goes wrong, a `folio.log` next to the exe records
+  what happened, so problems can actually be diagnosed
+
+### Changed
+
+- Search rebuilt: titles rank above body matches, "quoted phrases"
+  and -word exclusions work, a small typo still finds the note, and
+  it stays fast on large libraries
+- Saving now warns instead of overwriting when the file changed on
+  disk after you opened it
+- The window appears only once notes, theme, and zoom are ready —
+  no pop-in, color snap, or size jump at launch
+- Editor and preview panes are solid instead of frosted, so
+  resizing and scrolling stay smooth (menus and dialogs keep the
+  glass)
+- Every menu works fully from the keyboard
+
+### Fixed
+
+- The backup could stop updating after notes were deleted, and a
+  damaged backup could bring deleted notes back; the backup now
+  tracks deletions and checks its own integrity before a restore
+- Settings could reset to defaults if a save was cut off mid-write;
+  the previous settings copy is now restored instead
+- Renaming a folder no longer unpins the notes inside it or strands
+  their recovery drafts
+- Code colors in the preview now meet the readability target on the
+  real code-block background in every palette and mode
+- A note that fails to load is now truly read-only — no edit path
+  can change its text on screen
+- Deleting, restoring, or deleting forever from the right-click
+  menu now always acts on the exact copy you clicked, even when
+  another folder holds a note with the same name — and the
+  confirmation dialog quotes that copy's text
+- A right-click menu opened with the mouse no longer pulls keyboard
+  focus out of the editor when it closes
+- Red, green, and amber status text inside dialogs now meets the
+  readability target in every palette and mode — it could sink
+  below it on a dialog's glass surface
+- Keyword and function-name colors in code blocks are now clearly
+  different from each other in every palette — in a few palettes
+  they rendered as nearly the same color
+- The ring around a selected control inside a dialog now meets the
+  visibility target against the dialog surface too
+- Arrow-key navigation in search follows the query you just typed
+  instead of the previous one during the brief filter delay
+- Escape closes the top dialog even when focus has fallen outside
+  it (after clicking a non-focusable part of the dialog)
+- The glassiness scale labels in Preferences now sit at the
+  positions their values occupy on the track
+- Unselected option cards in Preferences use the plain raised
+  surface, matching the settings rows
+
 ## [1.0.17] - 2026-11-17
 
 - Backup export now resolves Documents through the Windows
-  known-folders API, so OneDrive folder redirection is respected;
+  known-folders API, so cloud folder redirection is respected;
   the app-folder fallback only triggers if Documents cannot be used
-- About dialog now says Folio color themes (it said Pico)
+- About dialog now says Folio color themes (it showed another
+  app's name)
 - Release checksums are SHA-256 from this release on
 
 ## [1.0.16] - 2026-11-17

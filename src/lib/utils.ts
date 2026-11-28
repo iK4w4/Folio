@@ -21,7 +21,7 @@ export function generateNoteFileName(content: string): string {
   // and control characters become a SPACE so the words stay separate.
   // Code points are sliced, so no surrogate pair is split mid-way.
   const cleaned = firstLine
-    .replace(/[<>:"/\\|?*\x00-\x1F\x7F-\x9F]/g, ' ')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F-\x9F\uFEFF]/g, ' ')
     .replace(/\./g, ' ')
     .trim();
   const words = cleaned.split(/\s+/).filter((w) => w.length > 0);
@@ -189,49 +189,129 @@ export function formatNoteDate(isoString: string): string {
 }
 
 /**
+ * FNV-1a (64-bit) over the UTF-8 bytes of `text`, as 16 lowercase hex
+ * chars — the exact mirror of the Rust writer's fnv1a_hex (same offset
+ * basis, same prime), so a hash computed here verifies there.
+ */
+function fnv1aHex(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let hash = 0xcbf29ce484222325n;
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+/**
  * Build the 'All Notes.txt' atomic backup content.
  *
- * Framing matches the Rust writer byte for byte:
- * "divider\n<header>\ndivider\n\n{content}\n\n" with no separator between
- * entries, so a backup written by one side and restored by the other keeps
- * its exact byte count.
+ * Framing matches the Rust writer:
+ * "divider\n<header>\nLINES: n\ndivider\n\n{content}\n\n" with no separator
+ * between entries, so a backup written by one side and restored by the
+ * other keeps its exact byte count. The LINES count frames the body
+ * section (the blank line after the divider, the content, the trailing
+ * blank line): the parser reads exactly that many lines and never scans
+ * inside the body, so a divider + FILE: + divider triplet in a note's own
+ * text cannot split it into phantom entries on restore.
+ *
+ * The integrity trailer is included, exactly as the Rust writer appends
+ * it: a final `# Entries-FNV1a: <hex>` line holding FNV-1a 64 over the
+ * exact bytes of the entries section, so a backup written here passes
+ * the restore-side integrity check there. Notes that failed to load
+ * (loadError) are excluded from the file and from the `# Total Notes`
+ * count, like the Rust writer's writable set. (The `# Exported At`
+ * timestamp's format differs cosmetically from the Rust writer's;
+ * nothing parses it.)
  */
 export function generateBackupText(notes: Note[]): string {
+  const writable = notes.filter((note) => !note.loadError);
   const divider = '='.repeat(80);
-  const header = `# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: ${notes.length}\n# Exported At: ${new Date().toISOString()}\n# Format: Plain Markdown with dividers\n\n`;
+  const header = `# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: ${writable.length}\n# Exported At: ${new Date().toISOString()}\n# Format: Plain Markdown with dividers\n\n`;
 
-  const entries = notes
-    .map(
-      (note) =>
-        `${divider}\nFILE: ${note.fileName} | FOLDER: ${note.folder || 'Root'} | CREATED: ${note.createdAt} | MODIFIED: ${note.modifiedAt}\n${divider}\n\n${note.content}\n\n`
-    )
+  const entries = writable
+    .map((note) => {
+      const section = `\n${note.content}\n\n`;
+      const bodyLines = (section.match(/\n/g) ?? []).length;
+      return `${divider}\nFILE: ${note.fileName} | FOLDER: ${note.folder || 'Root'} | CREATED: ${note.createdAt} | MODIFIED: ${note.modifiedAt}\nLINES: ${bodyLines}\n${divider}\n${section}`;
+    })
     .join('');
 
-  return header + entries;
+  return `${header}${entries}# Entries-FNV1a: ${fnv1aHex(entries)}\n`;
 }
 
 /**
  * Parse 'All Notes.txt' for the restore functionality.
  *
- * Only a complete `divider + FILE: header + divider` triplet starts a new
- * entry, so a note body containing a line of 40+ '=' characters (a Markdown
- * setext underline or a horizontal divider) is never cut in half. The Rust
- * parser matches the same triplets.
+ * Mirrors the Rust parser. Current backups frame each entry as
+ * `divider + FILE: header + LINES: n + divider` and the body is the n
+ * lines that follow — read by count, never scanned, so a triplet inside
+ * a note's own text stays body text. Backups written before the LINES
+ * framing fall back to the triplet scan: only a complete
+ * `divider + FILE: header + divider` triplet starts a new entry.
  */
 export function parseBackupText(backupText: string): Partial<Note>[] {
   if (!backupText || !backupText.trim()) return [];
 
-  const headerRe = /^={40,}\r?\n(FILE:\s*[^\r\n]+)\r?\n={40,}\r?\n/gm;
-  const matches = Array.from(backupText.matchAll(headerRe));
+  // Split into lines with byte offsets, mirroring the Rust single pass.
+  const rawLines: { text: string; start: number; end: number }[] = [];
+  let pos = 0;
+  while (pos < backupText.length) {
+    const nl = backupText.indexOf('\n', pos);
+    const end = nl === -1 ? backupText.length : nl + 1;
+    rawLines.push({ text: backupText.slice(pos, end).replace(/\r?\n$/, ''), start: pos, end });
+    pos = end;
+  }
+  const isDivider = (t: string) => t.length >= 40 && /^=+$/.test(t);
+  const isHeader = (t: string) => t.trimStart().slice(0, 5).toLowerCase() === 'file:';
+  const linesCount = (t: string): number | null => {
+    const m = t.trimStart().match(/^LINES:\s*(\d+)\s*$/);
+    return m ? Number(m[1]) : null;
+  };
+
+  const entries: { headerLine: string; bodyStart: number; bodyEnd: number }[] = [];
+  let pendingLegacy = -1;
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i]!;
+    const header = rawLines[i + 1];
+    if (isDivider(line.text) && header && isHeader(header.text)) {
+      const count = rawLines[i + 2] ? linesCount(rawLines[i + 2]!.text) : null;
+      const closing = rawLines[i + 3];
+      if (count !== null && closing && isDivider(closing.text)) {
+        if (pendingLegacy >= 0) {
+          entries[pendingLegacy]!.bodyEnd = line.start;
+          pendingLegacy = -1;
+        }
+        const bodyStart = closing.end;
+        let bodyEnd: number;
+        if (count === 0) bodyEnd = bodyStart;
+        else if (i + 4 + count <= rawLines.length) bodyEnd = rawLines[i + 4 + count - 1]!.end;
+        else bodyEnd = backupText.length; // truncated backup: take the rest
+        entries.push({ headerLine: header.text.trim(), bodyStart, bodyEnd });
+        i = i + 4 + count;
+        continue;
+      }
+      const legacyClosing = rawLines[i + 2];
+      if (legacyClosing && isDivider(legacyClosing.text)) {
+        if (pendingLegacy >= 0) {
+          entries[pendingLegacy]!.bodyEnd = line.start;
+          pendingLegacy = -1;
+        }
+        entries.push({ headerLine: header.text.trim(), bodyStart: legacyClosing.end, bodyEnd: backupText.length });
+        pendingLegacy = entries.length - 1;
+        i += 3;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
   const parsedNotes: Partial<Note>[] = [];
   const seen = new Set<string>();
 
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    if (!match || match.index === undefined) continue;
-    const headerLine = (match[1] ?? '').trim();
-    const bodyStart = match.index + match[0].length;
-    const bodyEnd = i + 1 < matches.length ? (matches[i + 1]?.index ?? backupText.length) : backupText.length;
+  for (const entry of entries) {
+    const { headerLine, bodyStart, bodyEnd } = entry;
 
     // Header line: FILE: ... | FOLDER: ... | CREATED: ... | MODIFIED: ...
     // Each value runs up to the next '|' (folders may contain spaces).
@@ -247,15 +327,29 @@ export function parseBackupText(backupText: string): Partial<Note>[] {
     if (!fileMatch) continue;
 
     const fileName = fileMatch.trim();
-    const folder = folderRaw === 'Root' ? '' : folderRaw;
+    // The Rust restore compares the Root label case-insensitively
+    // (eq_ignore_ascii_case), so a hand-written "FOLDER: root" lands
+    // in the root here too, not in a folder literally named "root".
+    const folder = folderRaw.toLowerCase() === 'root' ? '' : folderRaw;
     const createdAt = createdRaw && createdRaw.trim() ? createdRaw.trim() : new Date().toISOString();
     const modifiedAt = modifiedRaw && modifiedRaw.trim() ? modifiedRaw.trim() : new Date().toISOString();
 
-    // Strip EXACTLY the writer's framing: ONE leading newline and ONE
-    // trailing newline pair. The note's own leading/trailing blank lines
-    // survive, because the framing is removed by count and not by trimming.
+    // Strip EXACTLY the writer's framing, mirroring the Rust
+    // strip_backup_framing: ONE leading newline, then the trailing
+    // newlines removed ONE AT A TIME (up to two). The note's own
+    // leading/trailing blank lines survive, because the framing is
+    // removed by count and not by trimming. The old single regex
+    // needed the full trailing pair, so a body ending in one lone
+    // newline kept it here while the desktop restore stripped it —
+    // the two restores disagreed on such a body.
     let content = backupText.slice(bodyStart, bodyEnd);
-    content = content.replace(/^\r?\n/, '').replace(/\r?\n\r?\n$/, '');
+    if (content.startsWith('\r\n')) content = content.slice(2);
+    else if (content.startsWith('\n')) content = content.slice(1);
+    for (let k = 0; k < 2; k++) {
+      if (content.endsWith('\r\n')) content = content.slice(0, -2);
+      else if (content.endsWith('\n')) content = content.slice(0, -1);
+      else break;
+    }
 
     // Case-insensitive: the filesystem is case-insensitive on Windows, so
     // "NOTE.MD" and "note.md" are the same note.
@@ -298,193 +392,11 @@ export function isValidBareMdName(name: string): boolean {
   const stem = name.slice(0, -3);
   if (!stem || stem.startsWith('.') || stem.endsWith('.') || stem.endsWith(' ')) return false;
   if (stem === '..') return false;
-  const reserved = ['CON','PRN','AUX','NUL','COM1','COM2','COM3','COM4','COM5','COM6','COM7','COM8','COM9','LPT1','LPT2','LPT3','LPT4','LPT5','LPT6','LPT7','LPT8','LPT9'];
+  const reserved = ['CON','PRN','AUX','NUL','COM1','COM2','COM3','COM4','COM5','COM6','COM7','COM8','COM9','LPT1','LPT2','LPT3','LPT4','LPT5','LPT6','LPT7','LPT8','LPT9','COM¹','COM²','COM³','LPT¹','LPT²','LPT³'];
   // Windows reserves these with or without an extension — "CON.foo.md"
   // is reserved just like "CON.md".
   if (reserved.includes(stem.split('.')[0]?.toUpperCase() ?? '')) return false;
   return true;
-}
-
-// --- HTML sanitization -----------------------------------------------------
-//
-// marked output is rendered via dangerouslySetInnerHTML in Editor.tsx, so
-// sanitizeMarkdownHtml() runs first. The sanitizer is a DOM-based allowlist
-// (parse → walk → rebuild, never regex): it models what the browser will
-// actually parse, so mXSS, nested foreign content, and entity-encoded
-// schemes cannot slip past.
-//
-// Rules:
-// 1. Hostile elements (script/style/iframe/object/embed/form/base/… and
-//    declarative-hostile svg/math) are dropped with their contents.
-// 2. Only safe presentational/semantic tags pass; everything else is
-//    escaped to text, so no raw author HTML reaches innerHTML except
-//    markdown's own generated elements.
-// 3. Attributes: only href/src/alt/title on a/img survive, and the URL is
-//    entity-decoded + scheme-checked. Remote images are blocked unless
-//    data:image/*, so the app stays offline (no IP leak, no tracking pixels).
-// 4. All links get rel="noopener noreferrer" — external navigation is
-//    intercepted in Editor.tsx's click handler (Tauri opener).
-
-const SAFE_TAGS = new Set([
-  'p', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
-  'blockquote', 'pre', 'code', 'em', 'strong', 'a', 'img', 'hr',
-  'table', 'thead', 'tbody', 'tr', 'th', 'td', 'span',
-  // Strikethrough (~~text~~) renders as <del>.
-  'del', 's',
-]);
-
-const DROPPED_TAGS = new Set([
-  'script', 'style', 'iframe', 'object', 'embed', 'form', 'applet',
-  'frame', 'frameset', 'base', 'link', 'meta', 'title', 'noscript',
-  'template', 'slot', 'portal', 'svg', 'math', 'video', 'audio',
-  'button', 'input', 'select', 'textarea', 'details', 'dialog', 'body',
-  'head', 'html', 'canvas', 'map', 'area', 'aside', 'fieldset', 'legend',
-  'summary', 'source', 'track', 'bgsound',
-]);
-
-function decodeUrl(value: string): string {
-  // Decode numeric/hex entities the way the browser does before scheme
-  // resolution, so "java&#115;cript:" cannot hide a javascript: URL.
-  return value
-    .replace(/&#(x?[0-9a-fA-F]+);?/g, (_m, entity: string) => {
-      const code = entity.toLowerCase().startsWith('x')
-        ? parseInt(entity.slice(1), 16)
-        : parseInt(entity, 10);
-      return Number.isFinite(code) ? String.fromCharCode(Math.max(0, Math.min(0x10FFFF, code))) : '';
-    })
-    .trim()
-    .replace(/[\u0000-\u0020\u007F-\u009F\u200B-\u200D\uFEFF]+/g, '')
-    .toLowerCase();
-}
-
-function isSafeUrl(value: string, kind: 'href' | 'src'): boolean {
-  const v = decodeUrl(value);
-  if (!v) return false;
-
-  if (kind === 'src') {
-    if (v.startsWith('data:')) {
-      // Only raster images, and only with a real `;` or `,` after the
-      // media type — "data:image/pngfoo" is not a PNG.
-      return /^data:image\/(?:png|jpeg|jpg|gif|webp)(?:;|,)/.test(v);
-    }
-    if (v.startsWith('http://') || v.startsWith('https://') || v.startsWith('//')) {
-      return false;
-    }
-    // Only relative non-scheme paths for local assets.
-    return !/^[a-z][a-z0-9+.-]*:/i.test(v);
-  }
-
-  // Strict allowlist for href: safe web/contact protocols, anchors, or
-  // relative paths. Any other scheme (smb://, ms-msdt:, custom OS handlers)
-  // is rejected.
-  if (
-    v.startsWith('https://') ||
-    v.startsWith('http://') ||
-    v.startsWith('mailto:') ||
-    v.startsWith('tel:') ||
-    v.startsWith('#')
-  ) {
-    return true;
-  }
-  return !/^[a-z][a-z0-9+.-]*:/i.test(v) && !v.startsWith('//');
-}
-
-function escText(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function escAttr(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-}
-
-function sanitizeNode(node: Node, out: string[], state: { taskIndex: number }): void {
-  if (node.nodeType === Node.TEXT_NODE) {
-    out.push(escText(node.textContent ?? ''));
-    return;
-  }
-  if (node.nodeType !== Node.ELEMENT_NODE) {
-    // Comments / processing instructions: drop silently.
-    return;
-  }
-  const el = node as Element;
-  const tag = el.tagName.toLowerCase();
-
-  // Task lists only. marked (GFM) renders "- [ ]" / "- [x]" as a DISABLED
-  // checkbox inside the <li> — that `disabled` is marked's signature, so
-  // only a checkbox carrying it is a real task item. It comes back as a
-  // LIVE checkbox: no `disabled` (a disabled box can't be clicked, which
-  // is the whole point), plus a `data-task` index in document order so
-  // the preview click handler can flip the matching source line. Only
-  // `type`, `checked` and the generated `data-task` survive; every other
-  // <input> stays dropped.
-  if (tag === 'input') {
-    const type = (el.getAttribute('type') ?? '').toLowerCase();
-    if (type === 'checkbox' && el.hasAttribute('disabled')) {
-      const idx = state.taskIndex++;
-      out.push(`<input type="checkbox" data-task="${idx}"${el.hasAttribute('checked') ? ' checked' : ''}>`);
-    }
-    return;
-  }
-
-  if (DROPPED_TAGS.has(tag)) return; // drop element + contents
-
-  if (!SAFE_TAGS.has(tag)) {
-    // Unknown tag: escape its markup as text, keep its children as text.
-    // No element is ever emitted for it.
-    for (const child of Array.from(el.childNodes)) sanitizeNode(child, out, state);
-    return;
-  }
-
-  const attrs: string[] = [];
-  if (tag === 'a') {
-    const href = el.getAttribute('href') ?? '';
-    if (href && isSafeUrl(href, 'href')) {
-      attrs.push(`href="${escAttr(href)}"`);
-    } else if (!href) {
-      attrs.push('href="#"');
-    }
-    attrs.push('rel="noopener noreferrer"');
-  } else if (tag === 'img') {
-    const src = el.getAttribute('src') ?? '';
-    if (!src || !isSafeUrl(src, 'src')) return; // drop remote/unsafe image
-    attrs.push(`src="${escAttr(src)}"`);
-    const alt = el.getAttribute('alt');
-    if (alt !== null) attrs.push(`alt="${escAttr(alt)}"`);
-    const title = el.getAttribute('title');
-    if (title !== null) attrs.push(`title="${escAttr(title)}"`);
-  }
-  // No other tag keeps any attribute (no style, no on*, no colspan tricks).
-
-  const voidTag = tag === 'br' || tag === 'hr' || tag === 'img';
-  out.push(`<${tag}${attrs.length ? ' ' + attrs.join(' ') : ''}>`);
-  for (const child of Array.from(el.childNodes)) sanitizeNode(child, out, state);
-  if (!voidTag) out.push(`</${tag}>`);
-}
-
-/**
- * Sanitize markdown-compiled HTML for safe innerHTML preview rendering.
- *
- * Intended usage in Editor.tsx:
- *   const renderedHtml = sanitizeMarkdownHtml(
- *     marked.parse(content || '*No content yet*', { async: false }) as string
- *   );
- * Returns '' for non-string / empty inputs or on any failure.
- */
-export function sanitizeMarkdownHtml(html: string): string {
-  if (typeof html !== 'string' || !html) return html || '';
-  try {
-    const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
-    const body = doc.body;
-    if (!body) return '';
-    const out: string[] = [];
-    const state = { taskIndex: 0 };
-    for (const child of Array.from(body.childNodes)) sanitizeNode(child, out, state);
-    return out.join('');
-  } catch {
-    // On any unexpected failure, return a safe empty string rather than
-    // passing unsanitized markup through to innerHTML.
-    return '';
-  }
 }
 
 // --- Clipboard helper ------------------------------------------------------

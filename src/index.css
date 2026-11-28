@@ -1,15 +1,98 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* --- Theme fade ------------------------------------------------------------
+   Every color token applyTheme() sets is registered as a typed <color>
+   property, so when applyTheme swaps the values on <html> the browser
+   can INTERPOLATE them instead of snapping. The .theme-fade class
+   (added by applyTheme for the duration of a swap, never at startup)
+   arms the transition; each token's initial value is its Forest (dark)
+   derivation — the same defaults the :root block in the base layer
+   carries. --blur / --saturate are deliberately NOT registered or
+   transitioned: they feed backdrop-filter, and animating them would
+   re-raster every glass surface per frame. */
+@property --bg { syntax: "<color>"; inherits: true; initial-value: #0F1F17; }
+@property --surface { syntax: "<color>"; inherits: true; initial-value: #0F1F17; }
+@property --raised { syntax: "<color>"; inherits: true; initial-value: #172d23; }
+@property --border { syntax: "<color>"; inherits: true; initial-value: #29372e; }
+@property --border-strong { syntax: "<color>"; inherits: true; initial-value: #627765; }
+@property --text { syntax: "<color>"; inherits: true; initial-value: #C7CBB8; }
+@property --muted { syntax: "<color>"; inherits: true; initial-value: #abb4a0; }
+@property --faint { syntax: "<color>"; inherits: true; initial-value: #94a18b; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #677a63; }
+@property --accent-2 { syntax: "<color>"; inherits: true; initial-value: #3E5A3F; }
+@property --accent-text { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --accent-text-color { syntax: "<color>"; inherits: true; initial-value: #83977e; }
+@property --ring { syntax: "<color>"; inherits: true; initial-value: #677a63; }
+@property --danger { syntax: "<color>"; inherits: true; initial-value: #f87171; }
+@property --danger-text { syntax: "<color>"; inherits: true; initial-value: #000000; }
+@property --ok { syntax: "<color>"; inherits: true; initial-value: #4ade80; }
+@property --warn { syntax: "<color>"; inherits: true; initial-value: #fbbf24; }
+@property --shadow { syntax: "<color>"; inherits: true; initial-value: rgba(103, 122, 99, 0.25); }
+@property --code-kw { syntax: "<color>"; inherits: true; initial-value: #80947c; }
+@property --code-str { syntax: "<color>"; inherits: true; initial-value: #4ade80; }
+@property --code-num { syntax: "<color>"; inherits: true; initial-value: #fbbf24; }
+@property --code-com { syntax: "<color>"; inherits: true; initial-value: #94a18b; }
+@property --code-fn { syntax: "<color>"; inherits: true; initial-value: #6a996c; }
+@property --selection-bg { syntax: "<color>"; inherits: true; initial-value: #374839; }
+@property --selection-text { syntax: "<color>"; inherits: true; initial-value: #C7CBB8; }
+@property --glass { syntax: "<color>"; inherits: true; initial-value: rgba(20, 39, 30, 0.62); }
+@property --glass-strong { syntax: "<color>"; inherits: true; initial-value: rgba(23, 46, 36, 0.84); }
+@property --glass-solid { syntax: "<color>"; inherits: true; initial-value: #14271e; }
+@property --glass-border { syntax: "<color>"; inherits: true; initial-value: rgba(199, 203, 184, 0.16); }
+@property --glass-highlight { syntax: "<color>"; inherits: true; initial-value: rgba(199, 203, 184, 0.10); }
+@property --aurora-a { syntax: "<color>"; inherits: true; initial-value: rgba(107, 127, 103, 0.16); }
+@property --aurora-b { syntax: "<color>"; inherits: true; initial-value: rgba(62, 90, 63, 0.14); }
+
+html.theme-fade {
+  transition:
+    --bg 300ms var(--ease-out),
+    --surface 300ms var(--ease-out),
+    --raised 300ms var(--ease-out),
+    --border 300ms var(--ease-out),
+    --border-strong 300ms var(--ease-out),
+    --text 300ms var(--ease-out),
+    --muted 300ms var(--ease-out),
+    --faint 300ms var(--ease-out),
+    --accent 300ms var(--ease-out),
+    --accent-2 300ms var(--ease-out),
+    --accent-text 300ms var(--ease-out),
+    --accent-text-color 300ms var(--ease-out),
+    --ring 300ms var(--ease-out),
+    --danger 300ms var(--ease-out),
+    --danger-text 300ms var(--ease-out),
+    --ok 300ms var(--ease-out),
+    --warn 300ms var(--ease-out),
+    --shadow 300ms var(--ease-out),
+    --code-kw 300ms var(--ease-out),
+    --code-str 300ms var(--ease-out),
+    --code-num 300ms var(--ease-out),
+    --code-com 300ms var(--ease-out),
+    --code-fn 300ms var(--ease-out),
+    --selection-bg 300ms var(--ease-out),
+    --selection-text 300ms var(--ease-out),
+    --glass 300ms var(--ease-out),
+    --glass-strong 300ms var(--ease-out),
+    --glass-solid 300ms var(--ease-out),
+    --glass-border 300ms var(--ease-out),
+    --glass-highlight 300ms var(--ease-out);
+  /* --aurora-a / --aurora-b are deliberately NOT transitioned: they
+     tint the backdrop blobs behind the glass, so a snap there is
+     invisible — and leaving them out keeps the fade list to tokens
+     whose change a user can actually see. */
+}
+
 /* ==========================================================================
    Folio — liquid glass design system ("premium glassmorphism").
    Colors come from the 16 Folio palettes (src/lib/themes.ts): applyTheme()
-   sets --bg / --surface / --raised / --border / --text / --muted /
-   --faint / --accent / --accent-2 / --accent-text / --danger / --ok /
-   --warn / --shadow PLUS the glass material tokens --glass /
-   --glass-strong / --glass-border / --glass-highlight / --aurora-a /
-   --aurora-b / --blur / --saturate on <html>. The defaults below are the
-   Forest (dark) derivation, so the app looks right before settings load.
+   sets --bg / --surface / --raised / --border / --border-strong /
+   --text / --muted / --faint / --accent / --accent-2 / --accent-text /
+   --accent-text-color / --danger / --ok / --warn / --shadow /
+   --code-kw / --code-str / --code-num / --code-com / --code-fn PLUS the
+   glass material tokens --glass / --glass-strong / --glass-solid /
+   --glass-border / --glass-highlight / --aurora-a / --aurora-b / --blur /
+   --saturate on <html>. The defaults below are the Forest (dark)
+   derivation, so the app looks right before settings load.
    Glass surfaces are translucent so the aurora backdrop (#aurora) and
    accent-tinted light bleed through; backdrop-filter (with -webkit-
    prefix for WKWebView) does the frosting. 100% offline: system font
@@ -23,40 +106,54 @@
     --font-sans: 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
     --font-mono: 'Cascadia Mono', Consolas, 'Courier New', monospace;
 
-    /* Forest (dark) defaults — replaced by applyTheme() at runtime. */
+    /* Forest (dark) defaults — replaced by applyTheme() at runtime.
+       These are the exact deriveTheme() outputs for Forest dark at
+       glassiness 70 (muted / faint / accent are stepped by the
+       contrast-guaranteed derivation in themes.ts). */
     --bg: #0F1F17;
     --surface: #0F1F17;
-    --raised: #17291f;
-    --border: #2b3f31;
+    --raised: #172d23;
+    --border: #29372e;
+    --border-strong: #627765;
     --text: #C7CBB8;
-    --muted: #a8ad97;
-    --faint: #8b917e;
-    --accent: #6B7F67;
+    --muted: #abb4a0;
+    --faint: #94a18b;
+    --accent: #677a63;
     --accent-2: #3E5A3F;
     --accent-text: #ffffff;
+    --accent-text-color: #83977e;
+    --ring: #677a63;
     --danger: #f87171;
-    --danger-text: #0F1F17;
+    --danger-text: #000000;
     --ok: #4ade80;
     --warn: #fbbf24;
-    --shadow: rgba(107, 127, 103, 0.25);
+    --shadow: rgba(103, 122, 99, 0.25);
+    --code-kw: #80947c;
+    --code-str: #4ade80;
+    --code-num: #fbbf24;
+    --code-com: #94a18b;
+    --code-fn: #6a996c;
 
     /* Forest (dark) selection pair — the selectionPair() derivation in
-       themes.ts (wash over bg, 5.73:1 vs the text). The ::selection rule
-       below carries fallbacks, but these are the real defaults. */
-    --selection-bg: #384a3b;
-    --selection-text: #c7cbb8;
+       themes.ts (wash over bg, >= 4.5:1 vs the text). The ::selection
+       rule below carries fallbacks, but these are the real defaults. */
+    --selection-bg: #374839;
+    --selection-text: #C7CBB8;
 
     /* Glass material tokens (Forest dark derivation).
        --glass* are full rgba() colors (translucent surfaces), --blur and
-       --saturate feed backdrop-filter, --aurora-* tint the backdrop glow. */
+       --saturate feed backdrop-filter, --aurora-* tint the backdrop glow.
+       --glass-solid is the same fill as a solid hex, for surfaces that
+       must not pay for backdrop-filter (note cards, chips). */
     --glass: rgba(20, 39, 30, 0.62);
     --glass-strong: rgba(23, 46, 36, 0.84);
+    --glass-solid: #14271e;
     --glass-border: rgba(199, 203, 184, 0.16);
     --glass-highlight: rgba(199, 203, 184, 0.10);
     --aurora-a: rgba(107, 127, 103, 0.16);
     --aurora-b: rgba(62, 90, 63, 0.14);
-    --blur: 16px;
-    --saturate: 180%;
+    --blur: 19px;
+    --saturate: 179%;
 
     /* Shared motion curves. */
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -101,11 +198,13 @@
     color: var(--selection-text, #c7cbb8);
   }
 
-  /* --- Focus rings: visible, accent-based, keyboard-only --------------- */
+  /* --- Focus rings: visible, accent-based, keyboard-only ---------------
+     The ring color is --ring: the accent STEPPED to >= 3:1 on the
+     background (themes.ts), so the indicator stays visible in every
+     palette — the raw accent at 75% alpha could sink under 3:1. */
   :focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
-    border-radius: 4px;
   }
 
   /* --- Slim glass scrollbars, tinted by the theme ---------------------- */
@@ -183,14 +282,19 @@
   /* --- Checkboxes: soft rounded squares, not hard OS squares ----------
      The native checkbox renders as a harsh solid square in WebView2,
      so it is custom-drawn: 18px, 6px radius, soft theme border on a
-     surface fill; checked = accent fill with a white check, no hard
-     edge. */
+     surface fill; checked = accent fill with the check drawn in
+     --accent-text. The check is a ::before MASK, not a baked-color
+     background image: the old data-URI hard-coded a white stroke,
+     which vanished on palettes whose accent is pale (their
+     --accent-text is dark). The mask takes its color from
+     background-color, so the glyph always contrasts the fill. */
   input[type='checkbox'] {
     -webkit-appearance: none;
     appearance: none;
     width: 18px;
     height: 18px;
     flex-shrink: 0;
+    position: relative;
     border-radius: 6px;
     /* The border is text-tinted so the unchecked box reads in both
        modes — a --border edge on a --surface fill is nearly invisible
@@ -205,17 +309,27 @@
   }
   input[type='checkbox']:checked {
     background-color: var(--accent);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6L9 17l-5-5'/%3E%3C/svg%3E");
-    background-size: 12px;
-    background-position: center;
-    background-repeat: no-repeat;
     border-color: var(--accent);
+  }
+  input[type='checkbox']:checked::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-color: var(--accent-text);
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6L9 17l-5-5'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6L9 17l-5-5'/%3E%3C/svg%3E");
+    -webkit-mask-size: 12px;
+    mask-size: 12px;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
   }
   input[type='checkbox']:active {
     transform: scale(0.92);
   }
   input[type='checkbox']:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
 }
@@ -228,7 +342,7 @@
 .theme-text { color: var(--text); }
 .theme-muted { color: var(--muted); }
 .theme-faint { color: var(--faint); }
-.theme-accent { color: var(--accent); }
+.theme-accent { color: var(--accent-text-color); }
 .theme-danger { color: var(--danger); }
 
 /* ==========================================================================
@@ -262,11 +376,15 @@
   color: var(--text);
 }
 
-/* Large glass surface (panels, modals, editor chrome). */
+/* Large panel surface (editor/preview panes, editor chrome).
+   Revamp3: SOLID — the fill is the --glass-solid hex and there is no
+   backdrop-filter. The panes are the app's biggest surfaces and they
+   sit over the scrolling editor/preview: a backdrop blur there
+   re-rasters on every scroll frame. Menus and modals (.glass,
+   .glass-strong, .glass-menu) keep the real blur — they are small and
+   transient. The class name stays for compatibility. */
 .glass-panel {
-  background: var(--glass);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(var(--saturate));
-  backdrop-filter: blur(var(--blur)) saturate(var(--saturate));
+  background: var(--glass-solid);
   border: 1px solid var(--glass-border);
   border-radius: 18px;
   box-shadow:
@@ -302,9 +420,10 @@
 /* --- Visible control borders -------------------------------------------- */
 /* --border is too pale in light mode for anything the user must see and
    tap (rows, buttons, inputs, swatches): it reads as a white card on a
-   white modal with a hairline edge. Text-tinted borders read in both
-   modes (dark ink on light, pale ink on dark). */
-.control-border { border-color: color-mix(in srgb, var(--text) 22%, transparent); }
+   white modal with a hairline edge. Controls consume --border-strong,
+   the first-class token themes.ts derives for exactly this (text
+   stepped 25% over bg, solid) — one recipe, decided in one place. */
+.control-border { border-color: var(--border-strong); }
 
 /* Palette bar: one solid bar, not six dots. The bar IS the preview, so
    it is substantial: 20px tall, 72px wide, a single framed strip. Each
@@ -321,7 +440,7 @@
   gap: 2px;
   padding: 2px;
   border-radius: 7px;
-  border: 1.5px solid color-mix(in srgb, var(--text) 30%, var(--raised));
+  border: 1.5px solid var(--border-strong);
   background-color: color-mix(in srgb, var(--text) 7%, var(--raised));
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
@@ -329,7 +448,7 @@
   flex: 1;
   min-width: 0;
   border-radius: 3px;
-  border: 1px solid color-mix(in srgb, var(--text) 25%, var(--raised));
+  border: 1px solid color-mix(in srgb, var(--border-strong) 80%, var(--raised));
 }
 
 /* Solid control card: a background step AND a border, both tinted from
@@ -338,13 +457,17 @@
    the background step makes it a solid card even if the border were
    removed. */
 .control-card {
-  background-color: color-mix(in srgb, var(--text) 7%, var(--raised));
-  border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+  /* Plain raised, like .setting-row: the old 7% text tint over
+     raised was a real text surface no token was stepped against,
+     and muted/faint text on the unselected control cards dipped
+     under 4.5:1 on it in Mist and Violet. */
+  background-color: var(--raised);
+  border: 1px solid var(--border-strong);
 }
 
 .setting-row {
-  background-color: color-mix(in srgb, var(--text) 7%, var(--raised));
-  border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+  background-color: var(--raised);
+  border: 1px solid var(--border-strong);
   border-radius: 14px;
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
@@ -369,8 +492,8 @@
 }
 .folder-row.selected {
   background-color: var(--raised);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
-  color: var(--accent);
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+  color: var(--accent-text-color);
   font-weight: 600;
 }
 .folder-row.drag-over {
@@ -387,16 +510,16 @@
 .ui-bold { font-weight: 600; }
 .ui-bold .md-preview { font-weight: 400; }
 
-/* Small pill chips / badges / tag pills. */
+/* Small pill chips / badges / tag pills. Solid fill (--glass-solid):
+   chips sit inside scrolling lists and panels, where a backdrop-filter
+   per chip re-blurs on every frame for no visible gain. */
 .glass-chip {
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
   padding: 0.1875rem 0.625rem;
   border-radius: 9999px;
-  background: var(--glass);
-  -webkit-backdrop-filter: blur(10px) saturate(160%);
-  backdrop-filter: blur(10px) saturate(160%);
+  background: var(--glass-solid);
   border: 1px solid var(--glass-border);
   box-shadow: inset 0 1px 0 var(--glass-highlight);
   color: var(--muted);
@@ -426,7 +549,14 @@
    child of the app root: <div className="aurora" aria-hidden="true" />.
    z-index 0 + pointer-events:none keeps it under interactive content;
    the gradients are translucent so glass panels above it glow through.
-   Oversized (inset -10%) so the drift animation never exposes an edge.
+   The aurora is STATIC: it used to drift on a 28s infinite animation,
+   and because every glass surface's backdrop-filter samples whatever is
+   painted behind it, a moving backdrop forced every blurred surface in
+   the app to re-raster every frame, forever — constant GPU burn for an
+   effect nobody watches. A still backdrop lets the compositor cache
+   the filtered results; glass then costs paint only when content
+   actually changes. Oversized (inset -10%) so window edges always sit
+   inside the glow.
    ========================================================================== */
 
 .aurora {
@@ -439,36 +569,35 @@
     radial-gradient(42rem 42rem at 82% 18%, var(--aurora-b), transparent 65%),
     radial-gradient(34rem 34rem at 72% 88%, var(--aurora-a), transparent 65%),
     radial-gradient(30rem 30rem at 22% 85%, var(--aurora-b), transparent 65%);
-  animation: aurora-drift 28s ease-in-out infinite alternate;
-  will-change: transform, opacity;
 }
 
-/* --- Note cards: frosted glass, spring entrance with stagger ----------- */
+/* --- Note cards: solid glass-toned fill, spring entrance with stagger -- */
 /* The list sets style={{ '--i': index }} per card; the delay is clamped */
 /* so long lists never keep later cards hidden for more than ~0.5s. */
+/* Cards carry NO backdrop-filter at any count: a blur per card is the
+   most expensive paint op in the app (dozens of simultaneous filters in
+   one scroll container, re-blurred per frame while scrolling). The old
+   nth-child(n+31) cutoff admitted as much — and the code's own note said
+   the plain fill is visually identical over the aurora. So every card
+   uses the solid fill (--glass-solid), and content-visibility lets the
+   browser skip layout/paint for off-screen cards entirely. Real
+   backdrop-filter stays on the large chrome only: panels, menus,
+   modals. */
 
 .note-card {
-  background: var(--glass);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(var(--saturate));
-  backdrop-filter: blur(var(--blur)) saturate(var(--saturate));
+  background: var(--glass-solid);
   border: 1px solid var(--glass-border);
   border-radius: 14px;
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
     0 2px 10px rgba(0, 0, 0, 0.10);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 92px;
   animation: card-in 0.5s var(--ease-spring) both;
   animation-delay: calc(min(var(--i, 0), 12) * 40ms);
   transition: transform 0.18s var(--ease-out), box-shadow 0.18s var(--ease-out), border-color 0.15s ease, background-color 0.15s ease;
 }
 
-/* Large lists: backdrop-filter per card is the most expensive paint op in
-   the app (dozens of simultaneous blurs). Past the 30th card we drop the
-   filter — the card stays frosted via its translucent fill, which is
-   visually identical over the aurora backdrop. */
-.note-card:nth-child(n+31) {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
 .note-card:hover {
   transform: translateY(-2px);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--glass-border));
@@ -478,10 +607,10 @@
     0 2px 8px rgba(0, 0, 0, 0.14);
 }
 .note-card.active {
-  border-color: var(--accent);
+  border-color: var(--ring);
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
-    0 0 0 1px var(--accent),
+    0 0 0 1px var(--ring),
     0 8px 24px var(--shadow);
 }
 .note-card.active:hover {
@@ -500,7 +629,6 @@
   transition: filter 0.15s ease, transform 0.12s var(--ease-spring), box-shadow 0.18s ease;
 }
 .btn-accent:hover {
-  filter: brightness(1.10) saturate(1.08);
   transform: translateY(-1px);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.22),
@@ -509,16 +637,17 @@
 .btn-accent:active { transform: scale(0.97); }
 
 .btn-ghost {
-  background: var(--glass);
-  -webkit-backdrop-filter: blur(12px) saturate(150%);
-  backdrop-filter: blur(12px) saturate(150%);
+  /* Solid like .glass-panel (Revamp3): ghost buttons live in toolbars
+     over scrolling content, so they take the --glass-solid fill
+     instead of paying for a backdrop blur each. */
+  background: var(--glass-solid);
   color: var(--text);
   border: 1px solid var(--glass-border);
   box-shadow: inset 0 1px 0 var(--glass-highlight);
   transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s var(--ease-out);
 }
 .btn-ghost:hover {
-  background: var(--glass-strong);
+  background: color-mix(in srgb, var(--glass-solid) 90%, var(--accent));
   border-color: color-mix(in srgb, var(--accent) 40%, var(--glass-border));
 }
 .btn-ghost:active { transform: scale(0.97); }
@@ -543,13 +672,13 @@
 .md-preview li { margin: 0.25em 0; }
 .md-preview li > p { margin: 0; }
 .md-preview :is(ol, ul) :is(ol, ul) { margin: 0.25em 0; }
-.md-preview li::marker { color: var(--accent); font-weight: 600; }
+.md-preview li::marker { color: var(--accent-text-color); font-weight: 600; }
 /* Strikethrough: the sanitizer allowlist keeps <del> and <s>. */
 .md-preview :is(del, s) { text-decoration: line-through; }
 /* Task lists: the disabled checkbox marked emits, spaced from
    its label like the custom checkbox elsewhere. */
 .md-preview li input[type='checkbox'] { margin-right: 0.5rem; vertical-align: -2px; }
-.md-preview a { color: var(--accent); text-decoration: none; border-bottom: 1px dashed color-mix(in srgb, var(--accent) 50%, transparent); }
+.md-preview a { color: var(--accent-text-color); text-decoration: none; border-bottom: 1px dashed color-mix(in srgb, var(--accent) 50%, transparent); }
 .md-preview a:hover { border-bottom-style: solid; }
 .md-preview code {
   font-family: var(--font-mono);
@@ -564,13 +693,45 @@
   padding: 1rem 1.125rem;
   border-radius: 14px;
   overflow-x: auto;
-  background: color-mix(in srgb, var(--bg) 72%, transparent);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  /* Solid fill, no backdrop-filter: a code block inside the scrolling
+     preview is another filtered surface re-blurred on every scroll
+     frame and every re-parse. The raised-over-bg mix reads the same. */
+  background: color-mix(in srgb, var(--raised) 85%, var(--bg));
   border: 1px solid var(--glass-border);
   box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 .md-preview pre code { background: transparent; border: none; padding: 0; }
+
+/* Syntax highlighting (highlight.js token classes). Every color is a
+   palette token that themes.ts derives to >= 4.5:1 on the code-block
+   background — the raised-85%-over-bg mix the pre rule above paints —
+   so code reads in all 16 palettes in both modes: keywords take the
+   stepped accent,
+   strings the ok green, numbers the warn amber, comments the faint
+   text, and function/type names the stepped accent-2. */
+.md-preview .hljs-keyword,
+.md-preview .hljs-selector-tag,
+.md-preview .hljs-built_in,
+.md-preview .hljs-tag { color: var(--code-kw); }
+.md-preview .hljs-string,
+.md-preview .hljs-regexp,
+.md-preview .hljs-meta .hljs-string { color: var(--code-str); }
+.md-preview .hljs-number,
+.md-preview .hljs-literal { color: var(--code-num); }
+.md-preview .hljs-comment,
+.md-preview .hljs-quote { color: var(--code-com); font-style: italic; }
+.md-preview .hljs-title,
+.md-preview .hljs-title.function_,
+.md-preview .hljs-title.class_,
+.md-preview .hljs-section,
+.md-preview .hljs-name,
+.md-preview .hljs-attr,
+.md-preview .hljs-attribute,
+.md-preview .hljs-variable,
+.md-preview .hljs-template-variable,
+.md-preview .hljs-type { color: var(--code-fn); }
+.md-preview .hljs-emphasis { font-style: italic; }
+.md-preview .hljs-strong { font-weight: 700; }
 .md-preview blockquote {
   border-left: 3px solid var(--accent);
   padding: 0.25rem 0 0.25rem 1rem;
@@ -632,22 +793,10 @@
 
 
 
-@keyframes float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-6px); }
-}
-.animate-float { animation: float 5s ease-in-out infinite; }
-
-
 /* Note-card entrance: overshoot spring, used with --i stagger (see above). */
 @keyframes card-in {
   from { opacity: 0; transform: translateY(10px) scale(0.98); }
   to { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-@keyframes aurora-drift {
-  from { transform: translate3d(-2%, -1%, 0) scale(1); opacity: 0.9; }
-  to { transform: translate3d(2%, 2%, 0) scale(1.06); opacity: 1; }
 }
 
 /* Honor users who prefer reduced motion: kill entrances/transitions but */
@@ -662,7 +811,6 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-  .aurora { animation: none; }
 }
 
 @media (forced-colors: active) {

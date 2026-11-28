@@ -26,7 +26,6 @@ export default defineConfig(() => {
     },
     build: {
       target: 'es2022',
-      chunkSizeWarningLimit: 1200,
     },
     // Expose the Tauri CLI's devUrl port to Vite's server.
     clearScreen: false,

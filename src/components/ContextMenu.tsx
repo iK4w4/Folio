@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Pin, PinOff, FolderInput, Copy, Trash2, Edit2, Files, Download, RotateCcw } from 'lucide-react';
 import { Folder } from '../types/note';
+import { useMenuKeys } from '../hooks/useMenuKeys';
 
 interface ContextMenuProps {
   isOpen: boolean;
@@ -16,13 +17,28 @@ interface ContextMenuProps {
   onPinToggle?: (fileName: string) => void;
   onDuplicateNote?: (fileName: string) => void;
   onExportNote?: (fileName: string) => void;
-  onMoveToFolder?: (fileName: string, folderName: string) => void;
+  /** (fileName, destination folder, the note's current folder) — the
+   *  source folder lets the caller key its optimistic update by the
+   *  composite note key instead of the bare file name. */
+  onMoveToFolder?: (fileName: string, folderName: string, sourceFolder?: string) => void;
   onCopyContent?: (fileName: string) => void;
-  onDeleteNote?: (fileName: string) => void;
-  onRestoreNote?: (fileName: string) => void;
-  onDeleteForever?: (fileName: string) => void;
+  /** (fileName, the note's folder) — the folder lets the caller key
+   *  its target lookup by the composite note key: same-named notes
+   *  in different folders are different notes, and a bare-name
+   *  lookup can confirm/delete the wrong copy. */
+  onDeleteNote?: (fileName: string, folder: string) => void;
+  onRestoreNote?: (fileName: string, folder: string) => void;
+  onDeleteForever?: (fileName: string, folder: string) => void;
   onRenameFolder?: (oldName: string) => void;
   onDeleteFolder?: (folderName: string) => void;
+  /** Element that opened the menu; focus returns to it when the menu closes. */
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
+  /**
+   * Whether this open was keyboard-driven (Shift+F10 / Menu key).
+   * Keyboard opens move focus into the menu; mouse opens don't steal
+   * focus from where the user is working.
+   */
+  openedByKeyboard?: boolean;
 }
 
 const ITEM =
@@ -51,6 +67,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onDeleteForever,
   onRenameFolder,
   onDeleteFolder,
+  returnFocusRef,
+  openedByKeyboard,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [showFolderSubmenu, setShowFolderSubmenu] = useState(false);
@@ -67,6 +85,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // The menu's own keyboard engine (useMenuKeys) owns Escape
+        // when the event target is inside the menu — it closes one
+        // layer at a time (submenu first). This window listener is
+        // only the backstop for focus sitting outside the menu; if
+        // it fired for in-menu targets too, one Escape would
+        // collapse both layers at once.
+        if (
+          menuRef.current &&
+          e.target instanceof Node &&
+          menuRef.current.contains(e.target)
+        ) {
+          return;
+        }
         closeRef.current();
       }
     };
@@ -81,6 +112,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   useEffect(() => {
     if (!isOpen) setShowFolderSubmenu(false);
   }, [isOpen]);
+
+  // Keyboard support (focus-in on open, arrows/Home/End, typeahead,
+  // Escape layering, Tab-closes, focus return) is the shared menu
+  // engine — see src/hooks/useMenuKeys.ts.
+  const menuKeys = useMenuKeys({
+    menuRef,
+    open: isOpen,
+    onClose,
+    returnFocusRef,
+    openedByKeyboard,
+    submenu: {
+      open: showFolderSubmenu,
+      onOpen: () => setShowFolderSubmenu(true),
+      onClose: () => setShowFolderSubmenu(false),
+    },
+  });
 
   // Measure the rendered menu and clamp it inside the viewport (no hardcoded
   // heights that drift when items are added).
@@ -110,24 +157,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       ? `right-full pr-1.5`
       : `left-full pl-1.5`;
 
-  // Escape is handled by the outer window listener, but the submenu needs
-  // its own dismissal so keyboard users can step out of it first.
-  const handleMenuKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape' && showFolderSubmenu) {
-      e.stopPropagation();
-      setShowFolderSubmenu(false);
-    }
-  };
-
   return createPortal(
     <div
       ref={menuRef}
-      onKeyDown={handleMenuKeyDown}
+      onKeyDown={menuKeys.onKeyDown}
       style={{
         position: 'fixed',
         left: `${px}px`,
         top: `${py}px`,
         zIndex: 99999,
+        // First paint stays invisible until the layout effect has
+        // measured the real menu and clamped it into the viewport —
+        // no one-frame flash at the guessed position near edges.
+        visibility: pos ? 'visible' : 'hidden',
       }}
       className="glass-menu w-52 p-1.5 text-xs select-none animate-menu-in"
       role="menu"
@@ -136,10 +178,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {type === 'trash-note' && targetFileName && (
         <div className="flex flex-col gap-0.5">
           {onRestoreNote && (
-            <button
+            <button role="menuitem"
               className={ITEM}
               onClick={() => {
-                onRestoreNote(targetFileName);
+                onRestoreNote(targetFileName, targetFolder ?? '');
                 onClose();
               }}
             >
@@ -148,10 +190,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
           )}
           {onDeleteForever && (
-            <button
+            <button role="menuitem"
               className={`${ITEM} theme-danger hover:bg-[var(--danger)]/10`}
               onClick={() => {
-                onDeleteForever(targetFileName);
+                onDeleteForever(targetFileName, targetFolder ?? '');
                 onClose();
               }}
             >
@@ -165,7 +207,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {type === 'note' && targetFileName && (
         <div className="flex flex-col gap-0.5">
           {onPinToggle && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onPinToggle(targetFileName);
                 onClose();
@@ -178,7 +220,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           )}
 
           {onDuplicateNote && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onDuplicateNote(targetFileName);
                 onClose();
@@ -191,7 +233,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           )}
 
           {onCopyContent && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onCopyContent(targetFileName);
                 onClose();
@@ -204,7 +246,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           )}
 
           {onExportNote && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onExportNote(targetFileName);
                 onClose();
@@ -230,9 +272,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 }
               }}
             >
-              <button
+              <button role="menuitem"
+                data-menu-move=""
+                aria-haspopup="true"
+                aria-expanded={showFolderSubmenu}
                 className={`${ITEM} justify-between`}
-                onFocus={() => setShowFolderSubmenu(true)}
+                onFocus={() => {
+                  // A focus RETURN from the keyboard engine (ArrowLeft
+                  // / Escape out of the submenu) is not an open
+                  // request: the hook flags it, and the submenu it
+                  // just closed must stay closed.
+                  if (menuKeys.suppressSubmenuFocusOpenRef.current) {
+                    menuKeys.suppressSubmenuFocusOpenRef.current = false;
+                    return;
+                  }
+                  setShowFolderSubmenu(true);
+                }}
                 // Open-only, never a toggle: hover already opens the submenu,
                 // so a toggle would close it on the very click that should
                 // open it for touch / click users.
@@ -246,11 +301,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               </button>
 
               {showFolderSubmenu && (
-                <div className={`absolute ${submenuWrap} top-0 z-50`}>
+                <div data-submenu="" role="menu" aria-label="Move to folder" className={`absolute ${submenuWrap} top-0 z-50`}>
                   <div className="w-48 glass-menu p-1.5 flex flex-col gap-0.5 animate-menu-in max-h-64 overflow-y-auto">
-                  <button
+                  <button role="menuitem"
                     onClick={() => {
-                      onMoveToFolder(targetFileName, '');
+                      onMoveToFolder(targetFileName, '', targetFolder ?? '');
                       onClose();
                     }}
                     className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-[var(--raised)] text-left text-xs transition-all duration-100 active:scale-[0.98]"
@@ -258,10 +313,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                     <span>Root (No folder)</span>
                   </button>
                   {folders.map((f) => (
-                    <button
+                    <button role="menuitem"
                       key={f.name}
                       onClick={() => {
-                        onMoveToFolder(targetFileName, f.name);
+                        onMoveToFolder(targetFileName, f.name, targetFolder ?? '');
                         onClose();
                       }}
                       className="flex items-center justify-between px-2.5 py-1.5 rounded-xl hover:bg-[var(--raised)] text-left text-xs truncate transition-all duration-100 active:scale-[0.98]"
@@ -279,9 +334,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <div className="my-1 border-t theme-border" />
 
           {onDeleteNote && (
-            <button
+            <button role="menuitem"
               onClick={() => {
-                onDeleteNote(targetFileName);
+                onDeleteNote(targetFileName, targetFolder ?? '');
                 onClose();
               }}
               className={`${ITEM} theme-danger hover:bg-[var(--danger)]/10`}
@@ -296,7 +351,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       {type === 'folder' && targetFolder && (
         <div className="flex flex-col gap-0.5">
           {onRenameFolder && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onRenameFolder(targetFolder);
                 onClose();
@@ -309,7 +364,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           )}
 
           {onDeleteFolder && (
-            <button
+            <button role="menuitem"
               onClick={() => {
                 onDeleteFolder(targetFolder);
                 onClose();

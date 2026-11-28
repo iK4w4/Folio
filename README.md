@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Tauri_2_·_Rust_·_React-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~4.6_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~10.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -48,8 +48,13 @@ USB drive. Everything it needs lives next to the exe.
 | **Undo that lasts** | Undo/redo survives autosave — saving never resets the stack |
 | **Folders** | Real subfolders under `Notes/` — drag a note onto a folder to move it |
 | **Right-click actions** | Pin, move, duplicate, export, and trash, all in the note's menu |
-| **Search & sort** | Live search over title and body; sort by Created, Newest, Oldest, or A–Z |
-| **Backup file** | `All Notes.txt` next to the exe holds the whole collection, rewritten after every change — the previous copy is kept as `All Notes.previous.txt` |
+| **Search & sort** | Live search over title and body with phrase, exclusion, and typo-tolerant matching; sort by Created, Newest, Oldest, or A–Z |
+| **Quick switcher** | Ctrl+O jumps to any note by part of its title or folder name |
+| **Find & Replace** | In the editor's find bar, with the same forgiving matching as search |
+| **Previous versions** | Every note keeps earlier versions of itself, restorable from the note's menu |
+| **Crash recovery** | Work in progress is parked on disk as you type and offered back after a crash or power cut |
+| **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
+| **Backup file** | `All Notes.txt` next to the exe holds the whole collection, rewritten after every change — the previous copy is kept as `All Notes.previous.txt`, and every backup carries an integrity check |
 | **Themes** | Dark and Light mode, sixteen color palettes, zoom 90–150% |
 | **Formatting toolbar** | Bold, italic, code, headings, lists, quote, link, image, divider |
 | **Single instance** | Opening Folio again focuses the running window instead of a second copy |
@@ -63,12 +68,18 @@ Everything sits next to the exe — the app is fully portable:
 Folio.exe
 Notes/            your notes, plain .md files (folders are subfolders)
 settings.json     theme, palette, zoom, font
+settings.previous.json  the previous settings, restored if a save is cut off
 pins.json         pinned notes
 folders.json      folder list
 trash.json        trash list
 Trash/            deleted notes (restorable)
+Drafts/           work-in-progress copies for crash recovery
+drafts.json       the recovery list
+History/          previous versions of your notes
+Exports/          exported notes and backups
 All Notes.txt     the whole collection, as one backup file
 All Notes.previous.txt  the previous backup, kept in case the newest is lost
+folio.log         a plain log file, written only when something goes wrong
 ```
 
 The Export button also copies `All Notes.txt` to a `Folio` folder in your Documents, so a copy survives outside the app folder.

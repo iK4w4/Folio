@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { AppSettings, PaletteId } from '../types/note';
 import { PALETTES, glassFilterForIntensity } from '../lib/themes';
+import { useModalFocus } from '../hooks/useModalFocus';
 import {
   restoreFromBackup,
   exportAllNotes,
@@ -53,24 +54,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isRestoring, setIsRestoring] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
   const [backupNote, setBackupNote] = useState<string | null>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  // Element that opened the dialog — focus returns to it on close.
-  const triggerRef = useRef<HTMLElement | null>(null);
-  // Only capture the trigger on the closed -> open transition.
-  const wasOpenRef = useRef(false);
-  // Latest close callback: the key handler below subscribes once per open
-  // instead of re-subscribing on every parent render.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
 
-  // Sliders write through on every tick. The live UI updates on every tick
-  // and only the disk write is debounced, so the thumb never freezes.
+  // Sliders write through on every tick. The live preview is coalesced
+  // through requestAnimationFrame — at most one preview (and therefore
+  // one applyTheme) per frame, instead of one per input event — and
+  // only the disk write is debounced, so the thumb never freezes.
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestSettingsRef = useRef(settings);
-  latestSettingsRef.current = settings;
+  // The ref tracks the settings prop from an effect, never during
+  // render: a render-body assignment runs before the event handlers
+  // that follow it in the same commit, but a stale-prop re-render
+  // could equally clobber a value schedulePersist just accepted.
+  // schedulePersist/schedulePreview update the ref themselves the
+  // moment they accept a newer value, so the ref is only ever behind
+  // by a prop that is itself newer.
+  useEffect(() => {
+    latestSettingsRef.current = settings;
+  }, [settings]);
+  const onPreviewSettingsRef = useRef(onPreviewSettings);
+  // Same rule as latestSettingsRef above: the ref syncs from an
+  // effect, never during render — a discarded concurrent render
+  // could otherwise leave the preview callback pointing at a stale
+  // closure.
+  useEffect(() => {
+    onPreviewSettingsRef.current = onPreviewSettings;
+  }, [onPreviewSettings]);
+  const previewRafRef = useRef<number | null>(null);
+  const pendingPreviewRef = useRef<AppSettings | null>(null);
+
+  const schedulePreview = (next: AppSettings) => {
+    latestSettingsRef.current = next;
+    pendingPreviewRef.current = next;
+    if (previewRafRef.current !== null) return;
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = null;
+      const pending = pendingPreviewRef.current;
+      pendingPreviewRef.current = null;
+      if (pending) onPreviewSettingsRef.current?.(pending);
+    });
+  };
 
   useEffect(() => {
     return () => {
+      if (previewRafRef.current !== null) cancelAnimationFrame(previewRafRef.current);
       if (persistTimerRef.current) {
         clearTimeout(persistTimerRef.current);
         // Persist the final slider position instead of dropping it.
@@ -90,7 +116,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const schedulePersist = (next: AppSettings) => {
     latestSettingsRef.current = next;
-    onPreviewSettings?.(next);
+    schedulePreview(next);
     if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
     persistTimerRef.current = setTimeout(() => {
       persistTimerRef.current = null;
@@ -120,67 +146,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // One close path — every exit flushes the pending slider persist first.
   const close = useCallback(() => {
     flushPersist();
-    onCloseRef.current();
-  }, [flushPersist]);
+    onClose();
+  }, [flushPersist, onClose]);
 
-  // Move focus into the dialog on open, so Tab starts inside it instead of
-  // walking the app behind the modal and activating background controls.
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = isOpen;
-    if (isOpen) {
-      if (!wasOpen) {
-        triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      }
-      dialogRef.current?.focus();
-    }
-  }, [isOpen]);
-
-  // Focus restore: when the dialog closes, focus goes back to the element
-  // that opened it instead of staying on the background.
-  useEffect(() => {
-    if (!isOpen && triggerRef.current) {
-      triggerRef.current.focus();
-      triggerRef.current = null;
-    }
-  }, [isOpen]);
-
-  // Escape closes the modal (the global shortcut handler deliberately
-  // ignores keys while a modal is open, so each modal owns this).
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        close();
-        return;
-      }
-      // Trap Tab inside the dialog while open. The containment check keeps
-      // this inert while the confirm dialog stacked above this one owns Tab:
-      // focus then sits inside that dialog, not inside this one.
-      if (e.key === 'Tab' && dialogRef.current) {
-        if (!dialogRef.current.contains(document.activeElement)) return;
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'
-          )
-        ).filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!first || !last) return;
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, close]);
+  // Focus management — capture the trigger on open, focus the first
+  // control, trap Tab, restore focus on close, Escape closes — is the
+  // shared useModalFocus hook (the four modals used to hand-roll copies
+  // of it). Escape routes through `close`, so a pending slider persist
+  // still flushes before the modal goes away. The hook's Tab trap stays
+  // inert while the confirm dialog is stacked above this one (focus
+  // then sits outside this dialog), and that dialog owns Escape in the
+  // capture phase, so the two never fight.
+  const dialogRef = useModalFocus(isOpen, close);
 
   if (!isOpen) return null;
 
@@ -189,16 +166,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const glassDesc =
     glassiness <= 20 ? 'Solid' : glassiness <= 55 ? 'Soft frost' : glassiness <= 85 ? 'Frosted' : 'Full frost';
 
+  // Discrete controls merge from latestSettingsRef — the SAME merge
+  // point the sliders use. Spreading the `settings` prop here lost a
+  // slider drag that landed within the persist debounce: the prop
+  // still held the pre-drag value, App persisted it, and the ref
+  // re-synced from that prop, snapping the thumb back.
+  const applyDiscrete = (patch: Partial<AppSettings>) => {
+    // A slider preview may still be queued in the rAF: it parks the
+    // full PRE-patch settings object, and if it fired after this
+    // discrete change it would preview the stale object over the top
+    // of it — App's state would revert to it, and a later slider
+    // persist would write the stale object to disk, silently undoing
+    // this click. Drop the pending preview first.
+    pendingPreviewRef.current = null;
+    if (previewRafRef.current !== null) {
+      cancelAnimationFrame(previewRafRef.current);
+      previewRafRef.current = null;
+    }
+    const next = { ...latestSettingsRef.current, ...patch };
+    latestSettingsRef.current = next;
+    onUpdateSettings(next);
+  };
+
   const handleThemeChange = (theme: 'dark' | 'light') => {
-    onUpdateSettings({ ...settings, theme });
+    applyDiscrete({ theme });
   };
 
   const handlePaletteChange = (palette: PaletteId) => {
-    onUpdateSettings({ ...settings, palette });
+    applyDiscrete({ palette });
   };
 
-  const handleZoomChange = (zoom: number) => {
-    schedulePersist({ ...latestSettingsRef.current, zoom });
+  // Zoom is a normal preview slider like glassiness: every tick rides
+  // schedulePersist (rAF-coalesced preview + debounced disk write), so
+  // the app zooms live under the thumb — no draft, no commit-on-release.
+  const handleZoomChange = (value: number) => {
+    schedulePersist({ ...latestSettingsRef.current, zoom: value });
   };
 
   const handleGlassinessChange = (value: number) => {
@@ -325,7 +327,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onClick={() => handlePaletteChange(p.id)}
                     className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition-all duration-150 hover:scale-[1.02] active:scale-95 ${
                       selected
-                        ? 'border-[var(--accent)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--accent)]'
+                        ? 'border-[var(--ring)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--ring)]'
                         : 'control-card hover:bg-[var(--raised)]'
                     }`}
                     title={p.name}
@@ -351,7 +353,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleThemeChange('dark')}
                 className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-xs font-medium transition-all duration-150 hover:scale-[1.02] active:scale-95 ${
                   settings.theme === 'dark'
-                    ? 'border-[var(--accent)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--accent)]'
+                    ? 'border-[var(--ring)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--ring)]'
                     : 'control-card theme-muted hover:text-[var(--text)]'
                 }`}
               >
@@ -363,7 +365,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleThemeChange('light')}
                 className={`flex items-center justify-center gap-2 p-3 rounded-xl border text-xs font-medium transition-all duration-150 hover:scale-[1.02] active:scale-95 ${
                   settings.theme === 'light'
-                    ? 'border-[var(--accent)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--accent)]'
+                    ? 'border-[var(--ring)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--ring)]'
                     : 'control-card theme-muted hover:text-[var(--text)]'
                 }`}
               >
@@ -385,7 +387,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {settings.zoom !== 100 && (
                   <button
                     onClick={() => handleZoomChange(100)}
-                    className="text-[10px] theme-muted hover:text-[var(--accent)] underline transition-colors"
+                    className="text-[10px] theme-muted hover:text-[var(--accent-text-color)] underline transition-colors"
                   >
                     Reset
                   </button>
@@ -399,13 +401,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               step="5"
               value={settings.zoom}
               onChange={(e) => handleZoomChange(Number(e.target.value))}
-              className="w-full cursor-pointer h-2 rounded-lg"
-              style={{ accentColor: 'var(--accent)' }}
+              className="w-full cursor-pointer rounded-lg"
             />
-            <div className="flex justify-between text-[10px] theme-faint font-mono">
+            {/* End labels only: on a 90–150 scale the 100% mark sits
+                at 16.7% of the track, where its label would collide
+                with the 90% label — and the current value already
+                reads out next to the title above. */}
+            <div className="relative text-[10px] theme-faint font-mono">
               <span>90% (Compact)</span>
-              <span>100% (Default)</span>
-              <span>150% (Comfortable)</span>
+              <span className="absolute top-0 right-0">150% (Comfortable)</span>
             </div>
           </div>
 
@@ -424,7 +428,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {glassiness !== 70 && (
                   <button
                     onClick={() => handleGlassinessChange(70)}
-                    className="text-[10px] theme-muted hover:text-[var(--accent)] underline transition-colors"
+                    className="text-[10px] theme-muted hover:text-[var(--accent-text-color)] underline transition-colors"
                   >
                     Reset
                   </button>
@@ -438,14 +442,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               step="5"
               value={glassiness}
               onChange={(e) => handleGlassinessChange(Number(e.target.value))}
-              className="w-full cursor-pointer h-2 rounded-lg"
-              style={{ accentColor: 'var(--accent)' }}
+              className="w-full cursor-pointer rounded-lg"
               aria-label="Glassiness"
             />
-            <div className="flex justify-between text-[10px] theme-faint font-mono">
+            {/* Same true-position rule as the zoom scale: on a 0–100
+                scale the 70 label belongs at 70% of the track. */}
+            <div className="relative text-[10px] theme-faint font-mono">
               <span>0 (Solid)</span>
-              <span>70 (Frosted)</span>
-              <span>100 (Full frost)</span>
+              <span
+                className="absolute top-0 -translate-x-1/2"
+                style={{ left: '70%' }}
+              >
+                70 (Frosted)
+              </span>
+              <span className="absolute top-0 right-0">100 (Full frost)</span>
             </div>
             <p className="text-[11px] theme-muted leading-relaxed">
               How frosted the glass panels look. The preview updates live across the whole app.
@@ -459,7 +469,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <input
               type="checkbox"
               checked={settings.uiBold}
-              onChange={(e) => onUpdateSettings({ ...settings, uiBold: e.target.checked })}
+              onChange={(e) => applyDiscrete({ uiBold: e.target.checked })}
             />
           </label>
 
@@ -486,8 +496,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   step="1"
                   value={settings.editorFontSize}
                   onChange={(e) => handleFontSizeChange(Number(e.target.value))}
-                  className="w-full cursor-pointer h-2 rounded-lg"
-                  style={{ accentColor: 'var(--accent)' }}
+                  className="w-full cursor-pointer rounded-lg"
                   aria-label="Editor text size"
                 />
               </div>
@@ -511,10 +520,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     return (
                       <button
                         key={opt.id}
-                        onClick={() => onUpdateSettings({ ...settings, editorFontFamily: opt.id })}
+                        onClick={() => applyDiscrete({ editorFontFamily: opt.id })}
                         className={`flex flex-col items-center gap-0.5 px-2 py-2 rounded-xl border text-xs transition-all duration-150 hover:scale-[1.02] active:scale-95 ${
                           selected
-                            ? 'border-[var(--accent)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--accent)]'
+                            ? 'border-[var(--ring)] bg-[var(--raised)] font-semibold shadow-[0_0_0_1px_var(--ring)]'
                             : 'control-card theme-muted hover:text-[var(--text)]'
                         }`}
                         title={opt.label}
@@ -534,16 +543,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="checkbox"
                   checked={settings.spellCheck}
-                  onChange={(e) => onUpdateSettings({ ...settings, spellCheck: e.target.checked })}
+                  onChange={(e) => applyDiscrete({ spellCheck: e.target.checked })}
                 />
               </label>
 
               <label className="flex items-center justify-between p-3 setting-row cursor-pointer hover:border-[var(--accent)] transition-all duration-150 active:scale-[0.99]">
-                <span className="text-xs">Line numbers in editor</span>
+                <span className="text-xs">Line numbers (turns off wrapping)</span>
                 <input
                   type="checkbox"
                   checked={settings.lineNumbers}
-                  onChange={(e) => onUpdateSettings({ ...settings, lineNumbers: e.target.checked })}
+                  onChange={(e) => applyDiscrete({ lineNumbers: e.target.checked })}
                 />
               </label>
             </div>
@@ -566,7 +575,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={handleRestoreBackup}
                 disabled={isRestoring}
                 className="flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-medium transition-all duration-150 hover:scale-105 active:scale-95 disabled:opacity-50 disabled:hover:scale-100"
-                style={{ backgroundColor: 'color-mix(in srgb, var(--ok) 15%, transparent)', borderColor: 'color-mix(in srgb, var(--ok) 30%, transparent)', color: 'var(--ok)' }}
+                style={{ borderColor: 'color-mix(in srgb, var(--ok) 30%, transparent)', color: 'var(--ok)' }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isRestoring ? 'animate-spin' : ''}`} />
                 <span>Restore Missing from Backup</span>

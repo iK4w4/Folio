@@ -51,6 +51,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
   const [createError, setCreateError] = useState('');
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const newFolderButtonRef = useRef<HTMLButtonElement>(null);
   const lastTriggerRef = useRef(createTrigger);
 
   useEffect(() => {
@@ -89,18 +90,26 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
     }
   };
 
+  // Cancelling the create form returns focus to the "New folder"
+  // button that opened it — otherwise focus drops to <body> when the
+  // form unmounts and keyboard users lose their place.
+  const cancelCreate = () => {
+    setIsCreating(false);
+    setNewFolderName('');
+    setCreateError('');
+    requestAnimationFrame(() => newFolderButtonRef.current?.focus());
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.stopPropagation();
-      setIsCreating(false);
-      setNewFolderName('');
-      setCreateError('');
+      cancelCreate();
     }
   };
 
   const handleDragOver = (e: React.DragEvent, folderTarget: string) => {
     // Only note drags (application/json, set by the note list) highlight a
-    // drop target — dragging files in from Explorer must not.
+    // drop target — dragging files in from the file manager must not.
     if (!e.dataTransfer.types.includes('application/json')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
@@ -163,6 +172,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
         </div>
         {!isCreating && (
           <button
+            ref={newFolderButtonRef}
             onClick={() => setIsCreating(true)}
             className="flex items-center gap-1.5 px-2 py-1 rounded-lg btn-ghost theme-accent border border-[var(--glass-border)] text-[11px] font-medium transition-all duration-150 hover:scale-105 active:scale-95"
             title="Create a new folder"
@@ -202,11 +212,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setIsCreating(false);
-                setNewFolderName('');
-                setCreateError('');
-              }}
+              onClick={cancelCreate}
               className="p-1 rounded-lg theme-faint hover:text-[var(--text)] transition-all hover:scale-105 active:scale-95 shrink-0"
               title="Cancel (Esc)"
             >
@@ -225,6 +231,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
         {/* All notes — a valid drop target (no-op move back to the filter). */}
         <button
           onClick={() => onSelectFolder(null)}
+          aria-current={selectedFolder === null && !isTrashScope ? 'true' : undefined}
           onDragOver={(e) => handleDragOver(e, ALL_SENTINEL)}
           onDragLeave={(e) => handleDragLeave(e, ALL_SENTINEL)}
           onDrop={(e) => handleDrop(e, ALL_SENTINEL)}
@@ -241,6 +248,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
 
         <button
           onClick={() => onSelectFolder('')}
+          aria-current={selectedFolder === '' && !isTrashScope ? 'true' : undefined}
           onDragOver={(e) => handleDragOver(e, UNFILED_SENTINEL)}
           onDragLeave={(e) => handleDragLeave(e, UNFILED_SENTINEL)}
           onDrop={(e) => handleDrop(e, UNFILED_SENTINEL)}
@@ -262,9 +270,29 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
             <button
               key={f.name}
               onClick={() => onSelectFolder(f.name)}
+              aria-current={isSelected ? 'true' : undefined}
               onContextMenu={(e) => {
                 e.preventDefault();
                 onFolderContextMenu(e, f.name);
+              }}
+              onKeyDown={(e) => {
+                // Shift+F10 / Menu key opens the same context menu, so
+                // rename and delete are reachable without a mouse (the
+                // NotesList note-card pattern): synthesize a mouse
+                // event anchored at the row's top-left.
+                if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const synthetic = {
+                    clientX: rect.left + 12,
+                    clientY: rect.top + 12,
+                    currentTarget: e.currentTarget,
+                    preventDefault: () => {},
+                    // Marker App reads for the menu's openedByKeyboard.
+                    folioKeyboardOpen: true,
+                  } as unknown as React.MouseEvent;
+                  onFolderContextMenu(synthetic, f.name);
+                }
               }}
               onDragOver={(e) => handleDragOver(e, f.name)}
               onDragLeave={(e) => handleDragLeave(e, f.name)}
@@ -300,6 +328,7 @@ export const FolderPanel: React.FC<FolderPanelProps> = ({
         <div className="my-1 border-t border-[var(--glass-border)]" aria-hidden="true" />
         <button
           onClick={onSelectTrash}
+          aria-current={isTrashScope ? 'true' : undefined}
           title="Trash — deleted notes, restorable"
           className={rowClass(isTrashScope)}
         >
