@@ -54,9 +54,10 @@ USB drive. Everything it needs lives next to the exe.
 | **Previous versions** | Every note keeps earlier versions of itself, restorable from the note's menu |
 | **Crash recovery** | Work in progress is parked on disk as you type and offered back after a crash or power cut |
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
+| **Opens any encoding** | Notes saved as UTF-16 or in legacy Persian/Arabic code pages open correctly, and convert to UTF-8 when saved |
 | **Backup file** | `All Notes.txt` next to the exe holds the whole collection, rewritten after every change — the previous copy is kept as `All Notes.previous.txt`, and every backup carries an integrity check |
-| **Themes** | Dark and Light mode, sixteen color palettes, zoom 90–150% |
-| **Formatting toolbar** | Bold, italic, code, headings, lists, quote, link, image, divider |
+| **Themes** | Dark and Light mode, sixteen color palettes, an adjustable glass effect, zoom 90–150% |
+| **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Single instance** | Opening Folio again focuses the running window instead of a second copy |
 | **Fully offline** | No accounts, no cloud, no tracking, no network calls |
 
@@ -80,13 +81,14 @@ Exports/          exported notes and backups
 All Notes.txt     the whole collection, as one backup file
 All Notes.previous.txt  the previous backup, kept in case the newest is lost
 folio.log         a plain log file, written only when something goes wrong
+folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
 The Export button also copies `All Notes.txt` to a `Folio` folder in your Documents, so a copy survives outside the app folder.
 
 ## Build from source
 
-You need Node.js 18+, Rust (stable, MSVC), and WebView2
+You need Node.js 22+, Rust (stable, MSVC), and WebView2
 (preinstalled on Windows 10/11).
 
 ```bash
