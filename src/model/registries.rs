@@ -62,7 +62,9 @@ pub fn is_valid_pin_entry(entry: &str) -> bool {
     match entry.split_once('\n') {
         Some((folder, file_name)) => {
             is_safe_bare_md_name(file_name)
-                && (folder.is_empty() || clean_folder_name(folder).as_deref() == Some(folder))
+                && (folder.is_empty()
+                    || (!folder.eq_ignore_ascii_case("root")
+                        && clean_folder_name(folder).as_deref() == Some(folder)))
         }
         None => is_safe_bare_md_name(entry),
     }
