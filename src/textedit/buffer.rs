@@ -11,11 +11,32 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 /// One note being edited: its text and where the caret and selection are.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Buffer {
     text: String,
     anchor: usize,
     caret: usize,
+    /// A number no other text state of any buffer has had: it changes
+    /// with every edit, so work derived from the text (find matches,
+    /// line starts) is reused until the text really changes.
+    revision: u64,
+}
+
+/// Two buffers are equal when their text and selection are; the revision
+/// only says when the text last changed.
+impl PartialEq for Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.anchor == other.anchor && self.caret == other.caret
+    }
+}
+
+impl Eq for Buffer {}
+
+/// The next revision number, unique for the life of the program.
+fn next_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Buffer {
@@ -29,11 +50,17 @@ impl Buffer {
             text: text.into(),
             anchor: 0,
             caret: 0,
+            revision: next_revision(),
         }
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The text's revision: equal revisions mean equal text.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Length in bytes.
@@ -73,6 +100,7 @@ impl Buffer {
     /// Caret goes to the start and the selection clears.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
+        self.revision = next_revision();
         self.anchor = 0;
         self.caret = 0;
     }
@@ -81,6 +109,7 @@ impl Buffer {
     /// reloaded under the user, keeping their place).
     pub fn set_text_at(&mut self, text: impl Into<String>, caret: usize) {
         self.text = text.into();
+        self.revision = next_revision();
         self.caret = snap(&self.text, caret);
         self.anchor = self.caret;
     }
@@ -138,6 +167,7 @@ impl Buffer {
         let start = snap(&self.text, start);
         let end = snap(&self.text, end).max(start);
         self.text.replace_range(start..end, insert);
+        self.revision = next_revision();
         self.caret = start + insert.len();
         self.anchor = self.caret;
     }
@@ -149,6 +179,7 @@ impl Buffer {
             return false;
         }
         self.text.replace_range(start..end, "");
+        self.revision = next_revision();
         self.anchor = start;
         self.caret = start;
         true
@@ -165,6 +196,7 @@ impl Buffer {
             return false;
         }
         self.text.replace_range(start..self.caret, "");
+        self.revision = next_revision();
         self.anchor = start;
         self.caret = start;
         true
@@ -180,6 +212,7 @@ impl Buffer {
             return false;
         }
         self.text.replace_range(self.caret..end, "");
+        self.revision = next_revision();
         true
     }
 
@@ -194,6 +227,7 @@ impl Buffer {
             return false;
         }
         self.text.replace_range(start..self.caret, "");
+        self.revision = next_revision();
         self.anchor = start;
         self.caret = start;
         true
@@ -210,6 +244,7 @@ impl Buffer {
             return false;
         }
         self.text.replace_range(self.caret..end, "");
+        self.revision = next_revision();
         true
     }
 
@@ -253,15 +288,13 @@ impl Buffer {
 
     /// Home: to the start of the caret's line.
     pub fn move_line_start(&mut self, extend: bool) {
-        let line = self.line_of(self.caret);
-        let (start, _) = self.line_range(line);
+        let (start, _) = self.line_bounds(self.caret);
         self.move_to(start, extend);
     }
 
     /// End: to the end of the caret's line, before its line break.
     pub fn move_line_end(&mut self, extend: bool) {
-        let line = self.line_of(self.caret);
-        let (_, end) = self.line_range(line);
+        let (_, end) = self.line_bounds(self.caret);
         self.move_to(end, extend);
     }
 
@@ -278,29 +311,49 @@ impl Buffer {
     /// The editor's rows are wrapped paragraphs, so the app moves by row
     /// through the layout; this is the plain-text fallback (and what a
     /// single-line field wants). On the first line the caret goes to the
-    /// start of the line.
+    /// start of the line. Only the two lines involved are looked at.
     pub fn move_up(&mut self, extend: bool) {
-        let line = self.line_of(self.caret);
-        if line == 0 {
-            self.move_line_start(extend);
+        let (start, _) = self.line_bounds(self.caret);
+        if start == 0 {
+            self.move_to(0, extend);
             return;
         }
-        let column = self.column_of(self.caret);
-        let pos = self.position_at(line - 1, column);
+        let column = self.text[start..snap(&self.text, self.caret).max(start)]
+            .graphemes(true)
+            .count();
+        let (above_start, above_end) = self.line_bounds(start - 1);
+        let pos = column_in(&self.text, above_start, above_end, column);
         self.move_to(pos, extend);
     }
 
     /// Down one line, keeping the column. On the last line the caret goes
     /// to the end of the line.
     pub fn move_down(&mut self, extend: bool) {
-        let line = self.line_of(self.caret);
-        if line + 1 >= self.line_count() {
-            self.move_line_end(extend);
+        let (start, end) = self.line_bounds(self.caret);
+        let Some(next) = self.text[end..].find('\n').map(|i| end + i + 1) else {
+            self.move_to(end, extend);
             return;
-        }
-        let column = self.column_of(self.caret);
-        let pos = self.position_at(line + 1, column);
+        };
+        let column = self.text[start..snap(&self.text, self.caret).max(start)]
+            .graphemes(true)
+            .count();
+        let (below_start, below_end) = self.line_bounds(next);
+        let pos = column_in(&self.text, below_start, below_end, column);
         self.move_to(pos, extend);
+    }
+
+    /// The byte range of the line `pos` is on, without its break; found
+    /// by looking outward from `pos`, not by splitting the whole text.
+    pub fn line_bounds(&self, pos: usize) -> (usize, usize) {
+        let pos = snap(&self.text, pos);
+        let start = self.text[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let mut end = self.text[pos..]
+            .find('\n')
+            .map_or(self.text.len(), |i| pos + i);
+        if end > start && self.text.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        (start, end.max(start))
     }
 
     // --- lines ---------------------------------------------------------
@@ -344,24 +397,6 @@ impl Buffer {
     /// The byte offset each line starts at; one entry per line.
     pub fn line_starts(&self) -> Vec<usize> {
         line_starts(&self.text)
-    }
-
-    /// The column of `pos` in its line, counted in visible characters.
-    pub fn column_of(&self, pos: usize) -> usize {
-        let line = self.line_of(pos);
-        let (start, _) = self.line_range(line);
-        let pos = snap(&self.text, pos).max(start);
-        self.text[start..pos].graphemes(true).count()
-    }
-
-    /// The byte offset at `column` visible characters into line `line`,
-    /// clamped to the line's end.
-    pub fn position_at(&self, line: usize, column: usize) -> usize {
-        let (start, end) = self.line_range(line);
-        match self.text[start..end].grapheme_indices(true).nth(column) {
-            Some((offset, _)) => start + offset,
-            None => end,
-        }
     }
 
     // --- UTF-16 --------------------------------------------------------
@@ -455,15 +490,18 @@ pub fn prev_word(text: &str, pos: usize) -> usize {
 pub fn next_word(text: &str, pos: usize) -> usize {
     let mut pos = snap(text, pos);
     let mut class = None;
+    // By whole visible characters, as `prev_word` goes: a mark or a
+    // zero-width joiner belongs to the letter before it.
     while pos < text.len() {
-        let character = text[pos..].chars().next().unwrap_or(' ');
+        let end = next_grapheme(text, pos);
+        let character = text[pos..end].chars().next().unwrap_or(' ');
         match class {
             None if class_of(character) == Class::Space => {}
             None => class = Some(class_of(character)),
             Some(wanted) if class_of(character) == wanted => {}
             Some(_) => break,
         }
-        pos += character.len_utf8();
+        pos = end;
     }
     pos
 }
@@ -492,13 +530,22 @@ pub fn word_range(text: &str, pos: usize) -> (usize, usize) {
     }
     let mut end = probe;
     while end < text.len() {
-        let character = text[end..].chars().next().unwrap_or(' ');
-        if class_of(character) != class {
+        let after = next_grapheme(text, end);
+        if class_of(text[end..after].chars().next().unwrap_or(' ')) != class {
             break;
         }
-        end += character.len_utf8();
+        end = after;
     }
     (start, end)
+}
+
+/// The byte offset `column` visible characters into `start..end`,
+/// clamped to `end`.
+fn column_in(text: &str, start: usize, end: usize, column: usize) -> usize {
+    match text[start..end].grapheme_indices(true).nth(column) {
+        Some((offset, _)) => start + offset,
+        None => end,
+    }
 }
 
 /// The byte offset each line of `text` starts at.
@@ -510,6 +557,66 @@ pub fn line_starts(text: &str) -> Vec<usize> {
         }
     }
     starts
+}
+
+/// One Tab / Shift+Tab over a block of lines: replace `start..end`
+/// with `text`. `first_shift` is how far the first line's start
+/// moved (the selection start follows it), `delta` the block's whole
+/// length change (the selection end follows that).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reindent {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    pub first_shift: i64,
+    pub delta: i64,
+}
+
+/// Indent (`shift` false, two spaces a line) or outdent (`shift`
+/// true, two spaces, a tab, or one space a line) every line from the
+/// line `start` sits on through `block_end`. `None` when nothing
+/// would change — Shift+Tab on lines with no indent — so the caller
+/// leaves the buffer (and its dirty flag) alone instead of replacing
+/// the block with itself.
+pub fn reindent_block(text: &str, start: usize, block_end: usize, shift: bool) -> Option<Reindent> {
+    let start = snap(text, start);
+    let block_end = snap(text, block_end).max(start);
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let mut block = String::with_capacity(block_end - line_start + 16);
+    let mut first_shift = 0i64;
+    for (i, line) in text[line_start..block_end]
+        .split_inclusive('\n')
+        .enumerate()
+    {
+        if shift {
+            let stripped = line
+                .strip_prefix("  ")
+                .or_else(|| line.strip_prefix('\t'))
+                .or_else(|| line.strip_prefix(' '))
+                .unwrap_or(line);
+            if i == 0 {
+                first_shift = -((line.len() - stripped.len()) as i64);
+            }
+            block.push_str(stripped);
+        } else {
+            if i == 0 {
+                first_shift = 2;
+            }
+            block.push_str("  ");
+            block.push_str(line);
+        }
+    }
+    if block == text[line_start..block_end] {
+        return None;
+    }
+    let delta = block.len() as i64 - (block_end - line_start) as i64;
+    Some(Reindent {
+        start: line_start,
+        end: block_end,
+        text: block,
+        first_shift,
+        delta,
+    })
 }
 
 /// UTF-16 units before byte `pos` in `text` (snapped down first).
@@ -714,13 +821,67 @@ mod tests {
     }
 
     #[test]
-    fn columns_count_visible_characters() {
-        let buffer = Buffer::from_text("e\u{301}🇫🇷x\ny");
-        assert_eq!(buffer.column_of(0), 0);
-        assert_eq!(buffer.column_of(3), 1);
-        assert_eq!(buffer.position_at(0, 2), 3 + "🇫🇷".len());
-        assert_eq!(buffer.position_at(0, 99), buffer.line_range(0).1);
-        assert_eq!(buffer.position_at(1, 0), buffer.line_range(1).0);
+    fn revision_bumps_on_edit_and_only_on_edit() {
+        let mut buffer = Buffer::from_text("abc");
+        let opened = buffer.revision();
+        buffer.move_to(2, false);
+        buffer.select_all();
+        assert_eq!(buffer.revision(), opened, "moving is not editing");
+        buffer.move_to(3, false);
+        buffer.insert("d");
+        let typed = buffer.revision();
+        assert_ne!(typed, opened);
+        assert!(buffer.backspace());
+        assert_ne!(buffer.revision(), typed);
+        // A no-op edit at the edge changes nothing, revision included:
+        // callers read the revision to tell whether a key dirtied the
+        // note.
+        buffer.move_to(0, false);
+        let at_start = buffer.revision();
+        assert!(!buffer.backspace());
+        assert_eq!(buffer.revision(), at_start);
+        buffer.set_text("abc");
+        assert_ne!(buffer.revision(), at_start, "a reload is a new text");
+    }
+
+    #[test]
+    fn word_movement_stops_on_grapheme_edges_not_inside_them() {
+        // The combining mark belongs to the `e`; Ctrl+Right over the
+        // word lands after the whole visible character, and
+        // Ctrl+Left comes back to its start, never between the letter
+        // and its mark.
+        let text = "cafe\u{301} bar";
+        let word_end = "cafe\u{301}".len();
+        assert_eq!(next_word(text, 0), word_end);
+        assert_eq!(prev_word(text, word_end), 0);
+        let mut buffer = Buffer::from_text(text);
+        buffer.move_word_right(false);
+        assert_eq!(buffer.caret(), word_end);
+        buffer.move_word_left(false);
+        assert_eq!(buffer.caret(), 0);
+        // A joined family is one visible character: word movement
+        // treats it as one stop, not one per person.
+        let family = "a 👨‍👩‍👧‍👦 b";
+        let family_start = 2;
+        let family_end = family_start + "👨‍👩‍👧‍👦".len();
+        assert_eq!(next_word(family, family_start), family_end);
+        assert_eq!(prev_word(family, family_end), family_start);
+    }
+
+    #[test]
+    fn shift_tab_on_unindented_lines_changes_nothing() {
+        // The caller replaces only on `Some`, so an unchanged block
+        // never reaches replace_range and the note stays clean.
+        assert_eq!(reindent_block("one\ntwo", 0, 7, true), None);
+        assert_eq!(reindent_block("one\ntwo", 5, 7, true), None);
+        let outdented = reindent_block("  one\n\ttwo\nthree", 0, 17, true).expect("indented");
+        assert_eq!(outdented.text, "one\ntwo\nthree");
+        assert_eq!(outdented.first_shift, -2);
+        assert_eq!(outdented.delta, -3);
+        let indented = reindent_block("one\ntwo", 0, 7, false).expect("indent always changes");
+        assert_eq!(indented.text, "  one\n  two");
+        assert_eq!(indented.first_shift, 2);
+        assert_eq!(indented.delta, 4);
     }
 
     #[test]
