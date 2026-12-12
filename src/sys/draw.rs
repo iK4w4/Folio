@@ -295,7 +295,10 @@ fn direct_rect(rect: Rect) -> D2D_RECT_F {
 }
 
 fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-    let radius = radius.clamp(0.0, rect.width.min(rect.height) / 2.0);
+    // `max` then `min`, never `clamp`: an empty or NaN rect must not panic.
+    let radius = radius
+        .max(0.0)
+        .min((rect.width.min(rect.height) / 2.0).max(0.0));
     D2D1_ROUNDED_RECT {
         rect: direct_rect(rect),
         radiusX: radius,
