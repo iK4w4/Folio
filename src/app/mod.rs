@@ -82,8 +82,10 @@ impl Picture {
     }
 }
 
-/// Load a preview image: a `data:` picture, or a file beside the note.
-/// Remote pictures are never fetched. Anything else is nothing.
+/// Load a preview image: a `data:` picture, or a file inside `Notes/`
+/// (named relative to the note, or by an absolute local path that
+/// really lands there). Remote pictures are never fetched. Anything
+/// else is nothing.
 pub fn load_preview_image(state: &State, src: &str) -> Option<Picture> {
     let bytes = if let Some(rest) = src.strip_prefix("data:") {
         let (_, encoded) = rest.split_once(',')?;
@@ -93,8 +95,40 @@ pub fn load_preview_image(state: &State, src: &str) -> Option<Picture> {
     } else {
         let note = state.selected_note()?;
         let decoded = percent_decode(src);
+        // A network path (\\server\share, //server/share, and the mixed
+        // spellings) is refused before anything touches it: even
+        // canonicalising one would make Windows reach out to that
+        // server. The verbatim \\?\ form goes with it; a plain
+        // drive-absolute path says the same thing.
+        let head = decoded.as_bytes();
+        if head.len() >= 2 && matches!(head[0], b'/' | b'\\') && matches!(head[1], b'/' | b'\\') {
+            return None;
+        }
         let folder = DATA_FOLDER.with(|f| f.borrow().clone())?;
-        let path = folder.join("Notes").join(&note.folder).join(decoded);
+        let given = std::path::Path::new(&decoded);
+        let path = if given.is_absolute() {
+            // An absolute local path (C:\…\Notes\pic.png) is allowed
+            // only when its real target, checked below, sits inside
+            // Notes — a picture elsewhere on disk stays refused.
+            given.to_path_buf()
+        } else {
+            // Relative: plain names against the note's folder. A colon
+            // means drive-relative (C:pic.png) or a stream name, and
+            // neither is a plain name.
+            if decoded.contains(':')
+                || !given.components().all(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::Normal(_)
+                            | std::path::Component::CurDir
+                            | std::path::Component::ParentDir
+                    )
+                })
+            {
+                return None;
+            }
+            folder.join("Notes").join(&note.folder).join(given)
+        };
         let canonical = path.canonicalize().ok()?;
         let notes_root = folder.join("Notes").canonicalize().ok()?;
         if !canonical.starts_with(&notes_root) {
@@ -129,8 +163,9 @@ fn percent_decode(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(value);
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high * 16 + low) as u8);
                 i += 3;
                 continue;
             }
@@ -393,6 +428,8 @@ struct App {
     caret_shown: bool,
     /// Does the window have the keyboard? The caret only blinks when so.
     focused: bool,
+    /// The first half of a character typed as two UTF-16 halves.
+    high_surrogate: Option<u16>,
     /// A frame has been asked for and not drawn yet.
     frame_pending: std::cell::Cell<bool>,
     last_edit: Option<Instant>,
@@ -401,6 +438,8 @@ struct App {
     spell_dirty_since: Option<Instant>,
     spell_ranges: Vec<(usize, usize)>,
     spell_key: String,
+    /// The misspelling a suggestions menu was opened on: where and what.
+    spell_target: Option<(usize, usize, String)>,
     checker: Option<spell::Spell>,
     ime: ime::Ime,
     /// The caret rect last told to the IME candidate window, so it is
@@ -409,6 +448,13 @@ struct App {
     watcher: Option<watcher::Watcher>,
     watch_dirty: Arc<std::sync::atomic::AtomicBool>,
     jobs: Vec<Receiver<Done>>,
+    /// One worker for backups, exports and restores, kept for the life of
+    /// the window so a job never runs on the window's own thread.
+    pool: pool::Pool,
+    /// The backup being written now, if one is.
+    backup_job: Option<Receiver<Done>>,
+    /// After a failed backup, none is tried again before this.
+    backup_retry_at: Option<Instant>,
     backup_due: Instant,
     launch_args: Vec<(String, PathBuf)>,
     closing: bool,
@@ -459,6 +505,7 @@ impl App {
             caret_since: Instant::now(),
             caret_shown: true,
             focused: true,
+            high_surrogate: None,
             frame_pending: std::cell::Cell::new(false),
             last_edit: None,
             settings_dirty_since: None,
@@ -466,12 +513,16 @@ impl App {
             spell_dirty_since: None,
             spell_ranges: Vec::new(),
             spell_key: String::new(),
+            spell_target: None,
             checker: None,
             ime: ime::Ime::new(),
             ime_candidate: None,
             watcher: None,
             watch_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             jobs: Vec::new(),
+            pool: pool::Pool::new(1),
+            backup_job: None,
+            backup_retry_at: None,
             backup_due: Instant::now() + Duration::from_secs(5),
             launch_args: Vec::new(),
             closing: false,
@@ -516,6 +567,10 @@ impl App {
     fn mark_edited(&mut self) {
         self.last_edit = Some(Instant::now());
         self.spell_dirty_since = Some(Instant::now());
+        // The text just changed, so the squiggles describe a revision
+        // that no longer exists. Clear them now; the recheck 400 ms
+        // later draws the new ones.
+        self.spell_ranges.clear();
         self.caret_since = Instant::now();
         self.ask_frame();
     }
@@ -577,7 +632,7 @@ impl Events for App {
         for (arg, cwd) in args {
             self.open_launch_arg(&arg, &cwd);
         }
-        window::post(window, window::FRAME);
+        self.ask_frame();
         Ok(())
     }
 
@@ -588,6 +643,25 @@ impl Events for App {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
+        // Pointer and keyboard input can change hover, press or text
+        // anywhere, so each asks for one frame (shared by the burst).
+        if matches!(
+            message,
+            WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_MOUSEWHEEL
+                | WM_CAPTURECHANGED
+                | WM_KEYDOWN
+                | WM_SYSKEYDOWN
+                | WM_CHAR
+                | WM_COPYDATA
+        ) {
+            self.ask_frame();
+        }
         match message {
             WM_SIZE => {
                 if let (Some(gfx), Some(chain)) = (&self.gfx, &mut self.chain) {
@@ -596,19 +670,26 @@ impl Events for App {
                     }
                 }
                 self.surface = None;
-                window::post(window, window::FRAME);
+                self.ask_frame();
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
                 self.surface = None;
                 self.layouts.clear();
                 self.cache.lines.clear();
-                window::post(window, window::FRAME);
+                self.ask_frame();
                 None
             }
-            window::FRAME | WM_PAINT => {
+            WM_PAINT => {
                 window::validated(window);
                 self.draw_frame(window);
+                Some(LRESULT(0))
+            }
+            // A frame already drawn by `settled` is not drawn again.
+            window::FRAME => {
+                if self.frame_pending.get() {
+                    self.draw_frame(window);
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER => {
@@ -681,10 +762,9 @@ impl Events for App {
                 self.wheel(window, wparam, lparam, false);
                 Some(LRESULT(0))
             }
-            WM_MOUSEHWHEEL => {
-                self.wheel(window, wparam, lparam, true);
-                Some(LRESULT(0))
-            }
+            // Nothing in Folio scrolls sideways; a tilt wheel must not
+            // scroll up and down instead.
+            WM_MOUSEHWHEEL => Some(LRESULT(0)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 // Every key that does something is drawn at once, whatever
                 // it changed.
@@ -711,9 +791,18 @@ impl Events for App {
             }
             WM_IME_COMPOSITION => {
                 let composition = self.ime.on_composition(window.0, lparam.0 as u32);
+                // Finished text goes where typed letters go: the note, or
+                // the search, find or dialog field that has the keyboard.
                 if let Some(committed) = composition.committed {
-                    if !committed.is_empty() {
+                    if self.state.focus == Focus::Editor
+                        && self.state.menu.is_none()
+                        && self.state.dialog.is_none()
+                    {
                         self.insert_text(&committed);
+                    } else {
+                        for ch in committed.chars() {
+                            self.type_char(ch);
+                        }
                     }
                 }
                 self.ask_frame();
@@ -732,6 +821,12 @@ impl Events for App {
                 None
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                // Finish the word in place first, so the flush below
+                // saves it with everything else instead of the commit
+                // arriving after focus (and the save) has gone.
+                if message == WM_KILLFOCUS {
+                    self.finish_composition(window);
+                }
                 self.focused = message == WM_SETFOCUS;
                 self.caret_since = Instant::now();
                 if message == WM_KILLFOCUS {
@@ -744,8 +839,12 @@ impl Events for App {
         }
     }
 
+    /// Every message so far is handled: draw once if anything asked for a
+    /// frame. An idle window (timer ticks, nothing changing) draws nothing.
     fn settled(&mut self, window: Window) {
-        self.draw_frame(window);
+        if self.frame_pending.get() {
+            self.draw_frame(window);
+        }
     }
 }
 
@@ -826,7 +925,7 @@ impl App {
 
     /// The 100 ms heartbeat: autosave, settings, search, spelling, backup,
     /// watcher, toast and the caret blink.
-    fn tick(&mut self, window: Window) {
+    fn tick(&mut self, _window: Window) {
         let now = Instant::now();
         let mut redraw = false;
         if let Some(since) = self.last_edit {
@@ -871,6 +970,25 @@ impl App {
             self.maybe_backup();
         }
         let mut done = Vec::new();
+        if let Some(job) = &self.backup_job {
+            match job.try_recv() {
+                Ok(message) => {
+                    self.backup_job = None;
+                    done.push(message);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                // The job died without an answer: count it as a failure,
+                // and say so once per failure streak, as the Err path
+                // below does — a silent retry loop helps nobody.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.backup_job = None;
+                    if self.backup_retry_at.is_none() {
+                        self.toast("Backup failed — the backup stopped without finishing");
+                    }
+                    self.backup_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                }
+            }
+        }
         self.jobs.retain(|job| match job.try_recv() {
             Ok(message) => {
                 done.push(message);
@@ -881,8 +999,16 @@ impl App {
         });
         for message in done {
             match message {
-                Done::Backup(Ok(_)) => {}
-                Done::Backup(Err(error)) => self.toast(format!("Backup failed — {error}")),
+                Done::Backup(Ok(_)) => {
+                    self.backup_retry_at = None;
+                }
+                Done::Backup(Err(error)) => {
+                    // Said once per failure streak, not once a minute.
+                    if self.backup_retry_at.is_none() {
+                        self.toast(format!("Backup failed — {error}"));
+                    }
+                    self.backup_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                }
                 Done::Export(Ok(path)) => self.toast(format!("Exported to {path}")),
                 Done::Export(Err(error)) => self.toast(format!("Export failed — {error}")),
             }
@@ -913,16 +1039,21 @@ impl App {
             redraw = true;
         }
         if redraw {
-            window::post(window, window::FRAME);
+            self.ask_frame();
         }
     }
 
     fn maybe_backup(&mut self) {
-        if !self.store.backup_due() {
+        // One backup at a time, and a failed one waits a minute rather
+        // than retrying (and saying so) every second.
+        if self.backup_job.is_some()
+            || self.backup_retry_at.is_some_and(|at| Instant::now() < at)
+            || !self.store.backup_due()
+        {
             return;
         }
         let store = self.store.clone();
-        let receiver = pool::Pool::new(1).run(move || {
+        let receiver = self.pool.run(move || {
             let documents = shell::documents_dir();
             Done::Backup(
                 store
@@ -931,7 +1062,7 @@ impl App {
                     .map_err(|e| e.to_string()),
             )
         });
-        self.jobs.push(receiver);
+        self.backup_job = Some(receiver);
     }
 
     fn run_spell(&mut self) {
@@ -942,14 +1073,21 @@ impl App {
         let Some(note) = self.state.selected_note().cloned() else {
             return;
         };
-        let content = self
-            .state
-            .sessions
-            .get(&note.key())
-            .map(|s| s.buffer.text().to_string())
-            .unwrap_or_else(|| note.content.clone());
-        let key = format!("{}:{}", note.key(), content.len());
-        if key == self.spell_key && !self.spell_ranges.is_empty() {
+        let session = self.state.sessions.get(&note.key());
+        // Keyed by the text's revision, not its length: an edit that keeps
+        // the length (a letter typed over a selected letter) still rechecks.
+        let key = match session {
+            Some(session) => format!("{}:r{}", note.key(), session.buffer.revision()),
+            None => format!(
+                "{}:h{}",
+                note.key(),
+                crate::model::fnv::fnv1a_hex(note.content.as_bytes())
+            ),
+        };
+        let content = session.map_or_else(|| note.content.clone(), |s| s.buffer.text().to_string());
+        // Same revision, already checked — including a clean note,
+        // whose empty ranges are the answer, not a reason to recheck.
+        if key == self.spell_key {
             return;
         }
         self.spell_key = key;
@@ -1769,6 +1907,9 @@ impl App {
     }
 
     fn mouse_down(&mut self, window: Window, lparam: LPARAM, right: bool) {
+        // A word still being composed is finished where it is before the
+        // click moves the caret or opens another note.
+        self.finish_composition(window);
         self.mouse = self.point(window, lparam);
         self.mouse_down = true;
         self.down_at = self.mouse;
@@ -2562,7 +2703,10 @@ impl App {
             .iter()
             .find(|(s, e)| caret >= *s && caret <= *e)
             .copied()?;
-        let word = session.buffer.text()[start..end].to_string();
+        // The marks may be from before the last edit; a range that no
+        // longer falls on characters is not offered.
+        let word = session.buffer.text().get(start..end)?.to_string();
+        self.spell_target = Some((start, end, word.clone()));
         if self.checker.is_none() {
             self.checker = spell::Spell::new();
         }
@@ -2809,19 +2953,18 @@ impl App {
         });
     }
 
+    /// Put `word` in place of the misspelling the menu was opened on, if
+    /// that text is still exactly there.
     fn spell_fix(&mut self, word: &str) {
+        let Some((start, end, shown)) = self.spell_target.take() else {
+            return;
+        };
         let Some(session) = self.state.session() else {
             return;
         };
-        let caret = session.buffer.caret();
-        let Some((start, end)) = self
-            .spell_ranges
-            .iter()
-            .find(|(s, e)| caret >= *s && caret <= *e)
-            .copied()
-        else {
+        if session.buffer.text().get(start..end) != Some(shown.as_str()) {
             return;
-        };
+        }
         self.edit(|session| {
             session.buffer.replace_range(start, end, word);
         });
@@ -2903,7 +3046,7 @@ impl App {
             }
             DlgAct::BackupCopy => {
                 let store = self.store.clone();
-                let receiver = pool::Pool::new(1).run(move || {
+                let receiver = self.pool.run(move || {
                     Done::Export(
                         store
                             .save_backup_copy(shell::documents_dir().as_deref())
@@ -2915,7 +3058,8 @@ impl App {
             }
             DlgAct::ExportFiles => {
                 let store = self.store.clone();
-                let receiver = pool::Pool::new(1)
+                let receiver = self
+                    .pool
                     .run(move || Done::Export(store.export_all().map_err(|e| e.to_string())));
                 self.jobs.push(receiver);
             }
@@ -3027,7 +3171,8 @@ impl App {
             }
             ConfirmAction::RestoreBackup => {
                 let store = self.store.clone();
-                let receiver = pool::Pool::new(1)
+                let receiver = self
+                    .pool
                     .run(move || Done::Export(store.restore_backup().map_err(|e| e.to_string())));
                 self.jobs.push(receiver);
                 self.toast("Restoring from backup…");
@@ -3058,19 +3203,29 @@ impl App {
         if session.read_only() {
             return;
         }
-        let before_text = session.buffer.text().to_string();
+        // The revision says whether the text changed, so a keystroke costs
+        // no copies of the whole note.
+        let before_revision = session.buffer.revision();
         let before_caret = session.buffer.caret();
         change(session);
-        let after_text = session.buffer.text().to_string();
         let after_caret = session.buffer.caret();
-        if before_text != after_text {
-            session
-                .history
-                .record(&after_text, before_caret, after_caret, kind, force);
+        let changed = session.buffer.revision() != before_revision;
+        if changed {
+            session.history.record(
+                session.buffer.text(),
+                before_caret,
+                after_caret,
+                kind,
+                force,
+            );
             session.dirty_since = Some(Instant::now());
             self.mark_edited();
         }
         self.caret_since = Instant::now();
+        // Typing, pasting and every other edit keep the caret in view.
+        if changed || after_caret != before_caret {
+            self.scroll_caret_into_view();
+        }
         self.ask_frame();
     }
 
@@ -3081,26 +3236,72 @@ impl App {
         });
     }
 
+    /// Finish a composition in place, before a click or a focus loss
+    /// moves the caret: the half-typed word is inserted directly
+    /// where typing was going, then the composition is cancelled.
+    /// Asking the IME to complete instead (`CPS_COMPLETE`) only parks
+    /// the commit in a later `WM_IME_COMPOSITION`, which lands after
+    /// the click has already moved the caret — the word would arrive
+    /// at the click point, not where it was typed. Cancelling after
+    /// the direct insert tells the IME the composition is over
+    /// without asking it for a result string, so nothing is owed.
+    /// Not yet proven against a real IME on Windows.
+    fn finish_composition(&mut self, window: Window) {
+        if !self.ime.is_composing() {
+            return;
+        }
+        let text = self.ime.text().to_string();
+        self.ime.on_end();
+        self.ime_candidate = None;
+        if !text.is_empty() {
+            // The same routing a committed composition takes.
+            if self.state.focus == Focus::Editor
+                && self.state.menu.is_none()
+                && self.state.dialog.is_none()
+            {
+                self.insert_text(&text);
+            } else {
+                for ch in text.chars() {
+                    self.type_char(ch);
+                }
+            }
+        }
+        ime::cancel(window.0);
+    }
+
     fn undo(&mut self) {
+        let mut done = false;
         if let Some(session) = self.state.session() {
             if let Some((text, caret)) = session.history.undo() {
                 session.buffer.set_text(&text);
                 session.buffer.set_selection(caret, caret);
                 session.dirty_since = Some(Instant::now());
-                self.mark_edited();
+                done = true;
             }
+        }
+        if done {
+            self.mark_edited();
+            // The caret may land far from the current view (the
+            // toolbar button especially: no key handler scrolls for
+            // it), so bring it back on screen.
+            self.scroll_caret_into_view();
         }
         self.ask_frame();
     }
 
     fn redo(&mut self) {
+        let mut done = false;
         if let Some(session) = self.state.session() {
             if let Some((text, caret)) = session.history.redo() {
                 session.buffer.set_text(&text);
                 session.buffer.set_selection(caret, caret);
                 session.dirty_since = Some(Instant::now());
-                self.mark_edited();
+                done = true;
             }
+        }
+        if done {
+            self.mark_edited();
+            self.scroll_caret_into_view();
         }
         self.ask_frame();
     }
@@ -3116,7 +3317,8 @@ impl App {
         });
         if let Some(text) = selected {
             clipboard::set_text(&text);
-            self.edit_kind(crate::model::history::Kind::Delete, false, |session| {
+            // Cut is its own undo step, never merged with typing.
+            self.edit_kind(crate::model::history::Kind::Delete, true, |session| {
                 session.buffer.delete_selection();
             });
         }
@@ -3136,7 +3338,10 @@ impl App {
     fn paste(&mut self) {
         if let Some(text) = clipboard::get_text() {
             if !text.is_empty() {
-                self.insert_text(&text);
+                // Paste is its own undo step, never merged with typing.
+                self.edit_kind(crate::model::history::Kind::Other, true, |session| {
+                    session.buffer.insert(&text);
+                });
             }
         }
     }
@@ -3149,9 +3354,11 @@ impl App {
         }
         let y = point.y - rect.top() + self.cache.scroll;
         let (start, end, top, _) = editor_row_at(&self.cache.rows, y)?;
-        let content = self.state.session().map(|s| s.buffer.text().to_string())?;
-        let text = &content[start..end.min(content.len())];
         let font = editor::editor_font(&self.state, self.zoom());
+        let session = self.state.selected_session()?;
+        // Rows are from the last frame; text changed since must not be cut
+        // mid-character.
+        let text = session.buffer.text().get(start..end)?;
         let text_engine = self.text.as_ref()?;
         let layout = text_engine
             .layout_styled(
@@ -3166,10 +3373,9 @@ impl App {
             .ok()?;
         let hit = layout.hit(point.x - rect.left(), y - top).ok()?;
         // DirectWrite reports the character under the point and whether
-        // the point is on its trailing half; the caret goes after the
-        // character then. Ignoring `trailing` put the caret before the
-        // character whenever its right half was clicked.
-        let position = hit.position as usize + usize::from(hit.trailing);
+        // the point is on its trailing half; the caret then goes after the
+        // whole character, however many units it spans.
+        let position = hit.position as usize + if hit.trailing { hit.length as usize } else { 0 };
         let byte = crate::textedit::buffer::utf16_to_byte(text, position);
         Some(start + byte)
     }
@@ -3345,7 +3551,11 @@ impl App {
         let Some(session) = self.state.session() else {
             return Vec::new();
         };
-        crate::model::search::find_ranges(session.buffer.text(), &query)
+        self.cache.text_revision = Some(session.buffer.revision());
+        self.cache
+            .find_hits(session.buffer.text(), &query)
+            .ranges
+            .clone()
     }
 
     fn find_step(&mut self, forward: bool) {
@@ -3426,7 +3636,8 @@ impl App {
         let mut from = 0;
         let mut count = 0usize;
         loop {
-            let ranges = crate::model::search::find_ranges(&text[from..], &query);
+            let found = crate::model::search::find_matches(&text[from..], &query);
+            let ranges = found.ranges;
             if ranges.is_empty() {
                 break;
             }
@@ -3438,7 +3649,7 @@ impl App {
             }
             count += ranges.len();
             from += last;
-            if ranges.len() < crate::model::search::FIND_RANGES_CAP {
+            if !found.truncated {
                 break;
             }
         }
@@ -4223,10 +4434,37 @@ impl App {
         }
     }
 
+    /// `WM_CHAR`. A character past U+FFFF (an emoji, say) arrives as two
+    /// UTF-16 halves in two messages; the first is held for the second.
     fn char_input(&mut self, wparam: WPARAM) {
-        let Some(ch) = char::from_u32(wparam.0 as u32) else {
-            return;
+        let unit = wparam.0 as u32;
+        let ch = match unit {
+            0xD800..=0xDBFF => {
+                self.high_surrogate = Some(unit as u16);
+                return;
+            }
+            0xDC00..=0xDFFF => {
+                let Some(high) = self.high_surrogate.take() else {
+                    return;
+                };
+                match char::decode_utf16([high, unit as u16]).next() {
+                    Some(Ok(ch)) => ch,
+                    _ => return,
+                }
+            }
+            _ => {
+                self.high_surrogate = None;
+                let Some(ch) = char::from_u32(unit) else {
+                    return;
+                };
+                ch
+            }
         };
+        self.type_char(ch);
+    }
+
+    /// One typed character, sent to whatever has the keyboard.
+    fn type_char(&mut self, ch: char) {
         if ch.is_control() {
             return;
         }
@@ -4325,7 +4563,27 @@ fn next_menu_index(menu: &Menu, step: i32) -> usize {
 }
 
 impl App {
+    /// A key in the editor. Whatever it did, the caret stays in view.
     fn editor_key(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let mark = |app: &mut App| {
+            app.state
+                .session()
+                .map(|s| (s.buffer.caret(), s.buffer.revision()))
+        };
+        let before = mark(self);
+        let handled = self.editor_key_inner(vk, ctrl, shift, alt);
+        // Only when the caret moved or the text changed: saving or copying
+        // must not pull a scrolled-away view back. Select All is the
+        // exception: its caret is the document end by definition, and
+        // scrolling there would throw away the place being read.
+        let select_all = ctrl && !alt && vk == 0x41;
+        if handled && !select_all && mark(self) != before {
+            self.scroll_caret_into_view();
+        }
+        handled
+    }
+
+    fn editor_key_inner(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
         let read_only =
             self.state.session().is_some_and(|s| s.read_only()) || self.state.scope == Scope::Trash;
         if ctrl && !alt {
@@ -4503,46 +4761,44 @@ impl App {
         });
     }
 
+    /// Tab indents and Shift+Tab outdents every line the selection
+    /// touches, by two spaces (or one tab when outdenting). With nothing
+    /// selected Tab types two spaces and Shift+Tab outdents the caret's
+    /// whole line, wherever the caret sits in it.
     fn tab_key(&mut self, shift: bool) {
         self.edit(|session| {
             let (start, end) = session.buffer.selection();
-            let text = session.buffer.text().to_string();
-            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
             if start == end && !shift {
                 session.buffer.insert("  ");
                 return;
             }
-            // Indent or outdent every touched line.
-            let mut out = String::with_capacity(text.len() + 16);
-            out.push_str(&text[..line_start]);
-            let mut caret_shift = 0i64;
-            for (i, line) in text[line_start..end.max(start)]
-                .split_inclusive('\n')
-                .enumerate()
-            {
-                if shift {
-                    let stripped = line
-                        .strip_prefix("  ")
-                        .or_else(|| line.strip_prefix('\t'))
-                        .unwrap_or(line);
-                    if i == 0 {
-                        caret_shift -= (line.len() - stripped.len()) as i64;
-                    }
-                    out.push_str(stripped);
-                } else {
-                    if i == 0 {
-                        caret_shift += 2;
-                    }
-                    out.push_str("  ");
-                    out.push_str(line);
-                }
+            let collapsed = start == end;
+            let block_end = if collapsed {
+                session.buffer.line_bounds(start).1
+            } else {
+                end
+            };
+            // `None` is an unchanged block (Shift+Tab with nothing to
+            // outdent): replacing it with itself would bump the
+            // revision and mark the note dirty for no edit.
+            let Some(change) = crate::textedit::buffer::reindent_block(
+                session.buffer.text(),
+                start,
+                block_end,
+                shift,
+            ) else {
+                return;
+            };
+            session
+                .buffer
+                .replace_range(change.start, change.end, &change.text);
+            let new_start = (start as i64 + change.first_shift).max(change.start as i64) as usize;
+            if collapsed {
+                session.buffer.set_selection(new_start, new_start);
+            } else {
+                let new_end = (end as i64 + change.delta).max(new_start as i64) as usize;
+                session.buffer.set_selection(new_start, new_end);
             }
-            out.push_str(&text[end.max(start)..]);
-            session.buffer.set_text(&out);
-            let new_start = (start as i64 + caret_shift).max(line_start as i64) as usize;
-            let delta = out.len() as i64 - text.len() as i64;
-            let new_end = (end as i64 + delta).max(new_start as i64) as usize;
-            session.buffer.set_selection(new_start, new_end);
         });
     }
 
@@ -4568,34 +4824,43 @@ impl App {
         });
     }
 
+    /// Alt+Up / Alt+Down: swap the caret's line with the one above or
+    /// below. The break between them keeps its own form (CR LF stays
+    /// CR LF), and the caret stays at its column in the moved line.
     fn move_line(&mut self, up: bool) {
         self.edit(|session| {
             let caret = session.buffer.caret();
-            let text = session.buffer.text().to_string();
-            let starts = crate::textedit::buffer::line_starts(&text);
-            let line = starts.iter().rposition(|&s| s <= caret).unwrap_or(0);
-            if up && line == 0 {
-                return;
-            }
-            if !up && line + 1 >= starts.len() {
-                return;
-            }
-            let other = if up { line - 1 } else { line + 1 };
-            let (a, b) = (line.min(other), line.max(other));
-            let a_start = starts[a];
-            let b_start = starts[b];
-            let b_end = starts.get(b + 1).map_or(text.len(), |s| s - 1);
-            let first = &text[a_start..b_start - 1];
-            let second = &text[b_start..b_end];
-            let swapped = format!("{second}\n{first}");
-            session.buffer.replace_range(a_start, b_end, &swapped);
-            let column = caret - starts[line];
-            let new_start = if up {
-                a_start
+            let (line_start, line_end) = session.buffer.line_bounds(caret);
+            let text = session.buffer.text();
+            let (first, second) = if up {
+                if line_start == 0 {
+                    return;
+                }
+                (
+                    session.buffer.line_bounds(line_start - 1),
+                    (line_start, line_end),
+                )
             } else {
-                a_start + second.len() + 1
+                let Some(next) = text[line_end..].find('\n').map(|i| line_end + i + 1) else {
+                    return;
+                };
+                ((line_start, line_end), session.buffer.line_bounds(next))
             };
-            let new_caret = (new_start + column).min(new_start + (b_end - b_start));
+            let separator = text[first.1..second.0].to_string();
+            let swapped = format!(
+                "{}{separator}{}",
+                &text[second.0..second.1],
+                &text[first.0..first.1]
+            );
+            let column = caret.saturating_sub(line_start);
+            let moved_len = line_end - line_start;
+            let new_start = if up {
+                first.0
+            } else {
+                first.0 + (second.1 - second.0) + separator.len()
+            };
+            session.buffer.replace_range(first.0, second.1, &swapped);
+            let new_caret = new_start + column.min(moved_len);
             session.buffer.set_selection(new_caret, new_caret);
         });
     }
