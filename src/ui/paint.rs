@@ -111,13 +111,13 @@ impl Style {
         }
     }
 
-    /// A note card at rest: solid glass, radius 14, light top line, and a
-    /// black 10% shadow just under it.
+    /// A note card at rest: solid glass, radius 12, light top line, and a
+    /// black 5% shadow (`0 1 4`) just under it.
     pub fn card(fill: Color, highlight: Color) -> Style {
         Style {
             highlight: Some(highlight),
-            shadows: vec![Shadow::down(Color::BLACK.fade(0.10), 2.0, 10.0)],
-            ..Style::base(Fill::Solid(fill), 14.0)
+            shadows: vec![Shadow::down(Color::BLACK.fade(0.05), 1.0, 4.0)],
+            ..Style::base(Fill::Solid(fill), 12.0)
         }
     }
 
@@ -127,11 +127,13 @@ impl Style {
         Style {
             border: Some(border),
             highlight: Some(highlight),
+            // Short and soft: a raised card must not throw a dark band
+            // onto the card below it.
             shadows: vec![
-                Shadow::down(shadow, 10.0, 28.0),
-                Shadow::down(Color::BLACK.fade(0.14), 2.0, 8.0),
+                Shadow::down(shadow, 3.0, 12.0),
+                Shadow::down(Color::BLACK.fade(0.06), 1.0, 4.0),
             ],
-            ..Style::base(Fill::Solid(fill), 14.0)
+            ..Style::base(Fill::Solid(fill), 12.0)
         }
     }
 
