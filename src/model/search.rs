@@ -1007,7 +1007,9 @@ pub const FIND_RANGES_CAP: usize = 5000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindRanges {
-    /// Byte ranges into the original text, sorted and merged.
+    /// Byte ranges into the original text. [`find_ranges_terms`]
+    /// sorts them and merges overlaps; [`find_matches`] returns one
+    /// range per match, left to right and never overlapping.
     pub ranges: Vec<(usize, usize)>,
     /// Collection stopped at the cap with more to find.
     pub truncated: bool,
@@ -1032,54 +1034,7 @@ fn extend_past_zero_fold(text: &str, mut end: usize) -> usize {
 /// extended past trailing combining marks, sorted, overlaps merged.
 /// Terms may be raw query words; they are folded here.
 pub fn find_ranges_terms(text: &str, terms: &[&str]) -> FindRanges {
-    let mut folded_terms: Vec<String> = Vec::new();
-    for term in terms {
-        let folded = fold(term);
-        if !folded.is_empty() && !folded_terms.contains(&folded) {
-            folded_terms.push(folded);
-        }
-    }
-    if text.is_empty() || folded_terms.is_empty() {
-        return FindRanges {
-            ranges: Vec::new(),
-            truncated: false,
-        };
-    }
-    let folded_map = fold_with_map(text);
-    // Folded byte offset -> folded character index.
-    let char_index_of_byte: HashMap<usize, usize> = folded_map
-        .folded
-        .char_indices()
-        .enumerate()
-        .map(|(i, (b, _))| (b, i))
-        .collect();
-    let mut raw: Vec<(usize, usize)> = Vec::new();
-    let mut truncated = false;
-    'outer: for term in &folded_terms {
-        let mut from = 0;
-        while let Some(found) = folded_map.folded[from..].find(term.as_str()) {
-            let at = from + found;
-            let end_at = at + term.len();
-            if let (Some(&first), Some(&last)) = (
-                char_index_of_byte.get(&at),
-                char_index_of_byte.get(&(end_at - term.chars().last().map_or(1, char::len_utf8))),
-            ) {
-                let start = folded_map.map[first];
-                let end = folded_map.map[last] + folded_map.orig_lens[last];
-                raw.push((start, extend_past_zero_fold(text, end)));
-                if raw.len() > FIND_RANGES_CAP {
-                    truncated = true;
-                    raw.truncate(FIND_RANGES_CAP);
-                    break 'outer;
-                }
-            }
-            from = at
-                + folded_map.folded[at..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
-        }
-    }
+    let (mut raw, truncated) = collect_matches(text, terms, true);
     raw.sort();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for range in raw {
@@ -1097,10 +1052,115 @@ pub fn find_ranges_terms(text: &str, terms: &[&str]) -> FindRanges {
     }
 }
 
-/// [`find_ranges_terms`] for one query string, as the editor's find
-/// bar uses it: the whole query is one term, spaces included.
-pub fn find_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
-    find_ranges_terms(text, &[query]).ranges
+/// Every match of `query` for Find and Replace: one range per match, left
+/// to right, never overlapping and never merged, so `ab` in `abab` is two
+/// matches and replacing both gives two replacements. A character that
+/// folds to several (`ﬀ` to `ff`) is one match however much of its
+/// folding the query covers, never one match per folded letter.
+pub fn find_matches(text: &str, query: &str) -> FindRanges {
+    let (ranges, truncated) = collect_matches(text, &[query], false);
+    FindRanges { ranges, truncated }
+}
+
+/// The matches of `terms` as byte ranges into `text`, in the order found.
+/// With `overlapping` a search resumes one character after each match
+/// start; without, it resumes at the match end.
+fn collect_matches(text: &str, terms: &[&str], overlapping: bool) -> (Vec<(usize, usize)>, bool) {
+    let mut folded_terms: Vec<String> = Vec::new();
+    for term in terms {
+        let folded = fold(term);
+        if !folded.is_empty() && !folded_terms.contains(&folded) {
+            folded_terms.push(folded);
+        }
+    }
+    if text.is_empty() || folded_terms.is_empty() {
+        return (Vec::new(), false);
+    }
+    let folded_map = fold_with_map(text);
+    // Folded byte offset of each folded character, in order, so a byte
+    // offset finds its character index by binary search.
+    let char_starts: Vec<usize> = folded_map.folded.char_indices().map(|(b, _)| b).collect();
+    let index_of = |byte: usize| char_starts.binary_search(&byte).ok();
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut truncated = false;
+    'outer: for term in &folded_terms {
+        let last_len = term.chars().last().map_or(1, char::len_utf8);
+        let mut from = 0;
+        while let Some(found) = folded_map.folded[from..].find(term.as_str()) {
+            let at = from + found;
+            let end_at = at + term.len();
+            if let (Some(first), Some(last)) = (index_of(at), index_of(end_at - last_len)) {
+                let start = folded_map.map[first];
+                let end = folded_map.map[last] + folded_map.orig_lens[last];
+                let end = extend_past_zero_fold(text, end);
+                // Non-overlapping mode resumes at the folded match end,
+                // but a character that folds to several letters (`ﬀ`
+                // to `ff`) maps every folded match inside it back to
+                // the same original range. A match starting inside the
+                // last range handed out is that same character again,
+                // not a new match: skip it, or Replace All would be
+                // handed the same range twice and slice backwards.
+                let overlaps_last = !overlapping && raw.last().is_some_and(|last| start < last.1);
+                if !overlaps_last {
+                    raw.push((start, end));
+                    if raw.len() > FIND_RANGES_CAP {
+                        truncated = true;
+                        raw.truncate(FIND_RANGES_CAP);
+                        break 'outer;
+                    }
+                }
+            }
+            from = if overlapping {
+                at + folded_map.folded[at..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8)
+            } else {
+                end_at.max(at + 1)
+            };
+        }
+    }
+    if !overlapping {
+        raw.sort();
+    }
+    (raw, truncated)
+}
+
+#[cfg(test)]
+mod find_matches_tests {
+    use super::find_matches;
+
+    #[test]
+    fn touching_matches_stay_separate() {
+        assert_eq!(find_matches("abab", "ab").ranges, vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn overlapping_matches_do_not_overlap() {
+        assert_eq!(find_matches("aaaa", "aa").ranges, vec![(0, 2), (2, 4)]);
+        assert_eq!(find_matches("---", "-").ranges.len(), 3);
+    }
+
+    #[test]
+    fn folding_still_applies() {
+        assert_eq!(find_matches("Café cafe", "cafe").ranges.len(), 2);
+    }
+
+    #[test]
+    fn a_ligature_is_one_match_not_one_per_folded_letter() {
+        // `ﬀ` folds to `ff` and `ﬃ` to `ffi`, each a single 3-byte
+        // character. Every folded `f` inside maps back to that one
+        // character's range, so handing them all out would give
+        // Replace All the same range twice and slice backwards.
+        assert_eq!(find_matches("ﬀ", "f").ranges, vec![(0, 3)]);
+        assert_eq!(find_matches("ﬀ", "ff").ranges, vec![(0, 3)]);
+        assert_eq!(find_matches("ﬃ", "f").ranges, vec![(0, 3)]);
+        assert_eq!(find_matches("ﬃ", "fi").ranges, vec![(0, 3)]);
+        assert_eq!(find_matches("ﬃ", "ffi").ranges, vec![(0, 3)]);
+        // The next real character still matches after the ligature.
+        assert_eq!(find_matches("ﬀf", "f").ranges, vec![(0, 3), (3, 4)]);
+        assert_eq!(find_matches("ﬀﬀ", "f").ranges, vec![(0, 3), (3, 6)]);
+    }
 }
 
 /// The best matching line of `body` for `query`'s highlight terms:
