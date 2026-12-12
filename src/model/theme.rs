@@ -181,9 +181,20 @@ impl Rgb {
         }
     }
 
-    /// [`Rgb::ensure_contrast`] against the worst of several
-    /// backgrounds — the binding constraint for the whole set.
+    /// [`Rgb::ensure_contrast`] against several backgrounds at
+    /// once: the result clears `target` on every one of them, or
+    /// is the best the lightness range can do. Stepping away from
+    /// the single worst background is not enough when the set
+    /// straddles the colour — that step can walk into another
+    /// background — so the whole lightness range is searched,
+    /// nearest the original first.
     pub fn ensure_contrast_multi(self, bgs: &[Rgb], target: f64) -> Rgb {
+        let clears = |c: Rgb| bgs.iter().all(|&b| c.contrast(b) >= target);
+        if clears(self) {
+            return self;
+        }
+        // The common case keeps the colour the worst-background
+        // step already chose, when it clears the whole set.
         let mut worst = bgs.first().copied().unwrap_or(BLACK);
         let mut worst_ratio = f64::INFINITY;
         for &b in bgs {
@@ -193,7 +204,34 @@ impl Rgb {
                 worst = b;
             }
         }
-        self.ensure_contrast(worst, target)
+        let stepped = self.ensure_contrast(worst, target);
+        if clears(stepped) {
+            return stepped;
+        }
+        let (h, s, l) = self.to_hsl();
+        let mut best = stepped;
+        let mut best_worst = bgs
+            .iter()
+            .map(|&b| stepped.contrast(b))
+            .fold(f64::INFINITY, f64::min);
+        for i in 1..=100 {
+            for dir in [1.0, -1.0] {
+                let nl = (l + dir * f64::from(i) * 0.01).clamp(0.0, 1.0);
+                let candidate = Rgb::from_hsl(h, s, nl);
+                if clears(candidate) {
+                    return candidate;
+                }
+                let candidate_worst = bgs
+                    .iter()
+                    .map(|&b| candidate.contrast(b))
+                    .fold(f64::INFINITY, f64::min);
+                if candidate_worst > best_worst {
+                    best_worst = candidate_worst;
+                    best = candidate;
+                }
+            }
+        }
+        best
     }
 }
 
@@ -1689,5 +1727,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn contrast_multi_clears_straddling_backgrounds() {
+        // Black and white straddle any mid colour: stepping away
+        // from one walks into the other, so the search has to
+        // find the middle that clears both.
+        let seed = Rgb::rgb(0x77, 0x77, 0x77);
+        let out = seed.ensure_contrast_multi(&[BLACK, WHITE], 3.0);
+        assert!(out.contrast(BLACK) >= 3.0, "{out:?} on black");
+        assert!(out.contrast(WHITE) >= 3.0, "{out:?} on white");
     }
 }
