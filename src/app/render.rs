@@ -140,8 +140,14 @@ fn row_button_width(label_w: f32, tail_w: f32, zoom: f32) -> f32 {
 /// (the pin badge centres on it) and the meta line's centre (the
 /// error icon and the Repair button centre on it).
 fn card_centres(card: Rect, zoom: f32) -> (f32, f32) {
-    (card.top() + 17.0 * zoom, card.bottom() - 16.0 * zoom)
+    (card.top() + 19.0 * zoom, card.bottom() - 15.0 * zoom)
 }
+
+/// The sidebar's grid: one control height for the search field and the
+/// button row, one gap between every block, one inset inside a card.
+const CONTROL_H: f32 = 34.0;
+const GAP: f32 = 8.0;
+const CARD_PAD: f32 = 14.0;
 
 pub fn frame_layout(window: Rect, state: &State, zoom: f32) -> Frame {
     let z = |v: f32| v * zoom;
@@ -391,7 +397,7 @@ fn draw_sidebar(
     draw.painter.clip(inner);
     // Search field. The clear slot is always reserved so the text never
     // jumps when a query appears.
-    let search_rect = Rect::new(inner.left(), inner.top(), inner.width, draw.z(36.0));
+    let search_rect = Rect::new(inner.left(), inner.top(), inner.width, draw.z(CONTROL_H));
     let focused = state.focus == Focus::Search;
     let h = draw.hover("search", search_rect, true);
     let f = draw.spring(
@@ -399,7 +405,7 @@ fn draw_sidebar(
         if focused { 1.0 } else { 0.0 },
         half::SLIDE,
     );
-    let radius = draw.z(11.0);
+    let radius = draw.z(10.0);
     if f > 0.01 {
         // A soft accent halo while the field has the keyboard.
         let _ = draw.painter.stroke_rounded(
@@ -512,7 +518,7 @@ fn draw_sidebar(
         draw.icon_button(clear, Icon::X, false, true);
         hits.add(clear.intersect(inner), Hit::ClearSearch);
     }
-    let mut y = search_rect.bottom() + draw.z(8.0);
+    let mut y = search_rect.bottom() + draw.z(GAP);
     // Result line.
     let visible = visible_indices(state);
     if !state.search_applied.trim().is_empty() || state.scope != Scope::All {
@@ -531,12 +537,12 @@ fn draw_sidebar(
             draw.font(10.0),
             t.faint,
         );
-        y += draw.z(18.0);
+        y += draw.z(14.0 + GAP);
     }
     // Folders toggle + new folder (left job) and sort (right job), widths
     // measured from their labels. When the row is narrow the sort shrinks
     // to its icon first, then the toggle; nothing overlaps.
-    let row_h = draw.z(32.0);
+    let row_h = draw.z(CONTROL_H);
     let row = Rect::new(inner.left(), y, inner.width, row_h);
     let folder_count = state.folders.len().to_string();
     let count_w = draw.measure(&folder_count, draw.mono(10.0)) + draw.z(10.0);
@@ -553,7 +559,7 @@ fn draw_sidebar(
         draw.zoom,
     );
     let plus_w = row_h;
-    let gap = draw.z(6.0);
+    let gap = draw.z(GAP);
     let mut toggle_w = toggle_full;
     let mut sort_w = sort_full;
     if toggle_w + gap + plus_w + gap + sort_w > row.width {
@@ -567,15 +573,14 @@ fn draw_sidebar(
     let toggle = Rect::new(row.left(), row.top(), toggle_w, row.height);
     if toggle_w >= toggle_full - 0.5 {
         let open = state.drawer_open;
-        let kind = if open {
-            ButtonKind::Accent
-        } else {
-            ButtonKind::Ghost
-        };
         let h = draw.hover("folders", toggle, true);
         let p = draw.press("folders-press", toggle, true);
-        draw.button_surface(toggle, kind, h, p, true);
-        let fg = if open { t.on_accent } else { t.text };
+        let on = draw.spring(
+            motion::key_of("folders-on", 0u8),
+            if open { 1.0 } else { 0.0 },
+            half::SLIDE,
+        );
+        let fg = draw.choice_surface(toggle, on, h, p);
         let side = draw.z(14.0);
         draw.icon(
             if open { Icon::FolderOpen } else { Icon::Folder },
@@ -606,11 +611,7 @@ fn draw_sidebar(
             count_w,
             draw.z(18.0),
         );
-        let chip_fill = if open {
-            t.on_accent.fade(0.18)
-        } else {
-            t.text.fade(0.08)
-        };
+        let chip_fill = blend(t.text.fade(0.08), t.accent.fade(0.16), on);
         let _ = draw
             .painter
             .fill_rounded(chip, chip.height / 2.0, color(chip_fill));
@@ -624,7 +625,7 @@ fn draw_sidebar(
             ),
             &folder_count,
             draw.mono(10.0),
-            if open { t.on_accent } else { t.muted },
+            blend(t.muted, t.accent_text, on),
         );
     } else {
         draw.icon_button(toggle, Icon::Folder, state.drawer_open, true);
@@ -668,7 +669,7 @@ fn draw_sidebar(
         draw.icon_button(sort_rect, Icon::ArrowUpDown, false, true);
     }
     hits.add(sort_rect.intersect(inner), Hit::SortMenu);
-    y = row.bottom() + draw.z(8.0);
+    y = row.bottom() + draw.z(GAP);
     // Folder drawer: desired height from its rows, capped so the list
     // keeps a usable minimum; the rows scroll inside what remains.
     if state.drawer_open {
@@ -697,7 +698,7 @@ fn draw_sidebar(
         if let Some(region) = draw_drawer(draw, state, drawer, hits) {
             regions.push(region);
         }
-        y = drawer.bottom() + draw.z(8.0);
+        y = drawer.bottom() + draw.z(GAP);
     }
     // Notes list takes whatever height is left, never negative.
     let list = Rect::new(
@@ -822,7 +823,7 @@ fn draw_drawer(
             ),
             icon_color,
         );
-        let fg = if selected { t.accent_text } else { t.text };
+        let fg = blend(t.text, t.accent_text, on);
         draw.label(
             Rect::new(
                 rect.left() + draw.z(32.0),
@@ -880,7 +881,7 @@ fn draw_drawer(
             Some(folder.count),
             selected,
             Hit::ScopeFolder(folder.name.clone()),
-            if selected { t.accent_text } else { t.faint },
+            t.faint,
         );
     }
     row(
@@ -925,8 +926,8 @@ fn draw_list(
     } else {
         &state.notes
     };
-    let card_h = draw.z(86.0);
-    let gap = draw.z(6.0);
+    let card_h = draw.z(84.0);
+    let gap = draw.z(GAP);
     let content_h = visible.len() as f32 * (card_h + gap) - gap;
     let scroll = Scroll::new(list, content_h, state.list_scroll);
     let lane = layout::space::SCROLL_LANE * draw.zoom;
@@ -965,7 +966,7 @@ fn draw_list(
             .is_some_and(|(f, n)| f == &note.folder && n == &note.file_name);
         let identity = (note.folder.as_str(), note.file_name.as_str());
         let arrive = crate::ui::anim::Ease::OutCubic
-            .at(((elapsed - on_screen as f32 * dur::STAGGER) / dur::LIST).clamp(0.0, 1.0));
+            .at(((elapsed - on_screen.min(8) as f32 * dur::STAGGER) / dur::LIST).clamp(0.0, 1.0));
         on_screen += 1;
         let hovered = draw.hovered(rect.intersect(list)) && !draw.mouse_down;
         let lift = draw.spring(
@@ -990,18 +991,20 @@ fn draw_list(
                 &Style::card(color(t.glass_solid), color(t.glass_highlight)),
             );
         } else {
+            // Every part of the chosen look is a short step from rest:
+            // a light accent border, a faint tint, a soft shadow.
             let border = blend(
-                blend(t.glass_border, t.glass_border.mix(t.accent, 0.45), lift),
-                t.ring,
+                blend(t.glass_border, t.accent.fade(0.22), lift),
+                t.accent.fade(0.40),
                 on,
             );
             draw.surface_scaled(
                 shown,
                 &Style::card_raised(
-                    color(blend(t.glass_solid, t.glass_solid.mix(t.accent, 0.06), on)),
+                    color(blend(t.glass_solid, t.glass_solid.mix(t.accent, 0.07), on)),
                     color(border),
                     color(t.glass_highlight),
-                    color(dim(t.shadow, 0.4 + 0.6 * raised)),
+                    color(dim(t.shadow, 0.5 * raised)),
                 ),
             );
         }
@@ -1019,7 +1022,7 @@ fn draw_list(
                 color(dim(t.accent, on)),
             );
         }
-        let pad = draw.z(12.0);
+        let pad = draw.z(CARD_PAD);
         let (title_centre, meta_centre) = card_centres(shown, draw.zoom);
         let mut text_x = shown.left() + pad;
         if note.pinned && state.scope != Scope::Trash {
@@ -1042,15 +1045,9 @@ fn draw_list(
             text_x += draw.z(22.0);
         }
         let title = display::title(&note.content);
-        let title_font = draw.font_weight(
-            12.0,
-            if selected {
-                Weight::Bold
-            } else {
-                Weight::Semibold
-            },
-        );
-        let title_color = if selected { t.accent_text } else { t.text };
+        // One weight in every state, so the title never jumps width.
+        let title_font = draw.font_weight(12.0, Weight::Semibold);
+        let title_color = blend(t.text, t.accent_text, on);
         draw.label(
             Rect::new(
                 text_x,
@@ -1071,9 +1068,9 @@ fn draw_list(
         };
         let preview_rect = Rect::new(
             shown.left() + pad,
-            shown.top() + draw.z(28.0),
+            shown.top() + draw.z(30.0),
             (shown.width - pad * 2.0).max(0.0),
-            draw.z(32.0),
+            draw.z(30.0),
         );
         draw.paragraph(preview_rect, &preview, draw.font(11.0), t.muted);
         // Meta line. A Repair button, when the card has one, takes
@@ -1131,7 +1128,7 @@ fn draw_list(
                     draw.z(16.0),
                 ),
                 &meta,
-                draw.mono(10.0),
+                draw.font(10.0),
                 t.faint,
             );
         }
