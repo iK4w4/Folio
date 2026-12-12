@@ -9,8 +9,11 @@ use folio::sys::{
     gfx::Gfx,
     window::{self, Events, Options, Window},
 };
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
 
 const GREEN: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -87,11 +90,20 @@ fn a_frame_reaches_the_window() {
         ["opened", "device", "buffers", "drawn", "shown"],
         "every step of the first frame"
     );
+    // 640 by 440 points, clamped to nine tenths of the work area on a
+    // small screen (a build server, say), as the window opens.
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+    let area = info.rcWork;
     assert_eq!(
         frame.size,
         PixelSize {
-            width: window::scale(640, frame.dpi) as u32,
-            height: window::scale(440, frame.dpi) as u32
+            width: window::scale(640, frame.dpi).min((area.right - area.left) * 9 / 10) as u32,
+            height: window::scale(440, frame.dpi).min((area.bottom - area.top) * 9 / 10) as u32
         }
     );
     assert_eq!(
