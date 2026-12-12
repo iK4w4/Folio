@@ -9,10 +9,11 @@
 //! force one (Tab, cut/paste, formatting, Enter continuation).
 //!
 //! Units: 1.1.0 counted UTF-16 code units; 2.0.0 counts Unicode
-//! scalar values for the caps and the 50-character rule, while caret positions handed in and back are byte offsets.
-//! Caps, over both stacks together: 2 MiB of stored patch text
-//! (counted in characters) and 500 steps; the oldest undo step goes
-//! first and the newest always survives.
+//! scalar values for the caps and the 50-character rule, while caret
+//! positions handed in and back are byte offsets.
+//! Caps, over both stacks together: 2M characters of stored patch
+//! text and 500 steps; the oldest undo step goes first and the
+//! newest always survives.
 
 /// What kind of edit this was. Only `Type` and `Delete` coalesce,
 /// and never with each other.
@@ -37,30 +38,41 @@ const BURST_THRESHOLD_MS: f64 = 700.0;
 const MAX_STORED_CHARS: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 500;
 
-/// Common prefix/suffix diff between two document states, in
-/// characters.
+/// Common prefix/suffix diff between two document states: where they
+/// differ (as a character offset), what was removed and what inserted.
+/// Compared byte by byte and snapped to character boundaries, which
+/// gives the same answer as comparing characters without first copying
+/// both documents into character arrays.
 fn diff_region(prev: &str, next: &str) -> (usize, String, String) {
-    let prev_chars: Vec<char> = prev.chars().collect();
-    let next_chars: Vec<char> = next.chars().collect();
-    let min_len = prev_chars.len().min(next_chars.len());
-    let mut start = 0;
-    while start < min_len && prev_chars[start] == next_chars[start] {
-        start += 1;
+    let (a, b) = (prev.as_bytes(), next.as_bytes());
+    let mut start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !prev.is_char_boundary(start) {
+        start -= 1;
     }
-    let mut prev_end = prev_chars.len();
-    let mut next_end = next_chars.len();
-    while prev_end > start
-        && next_end > start
-        && prev_chars[prev_end - 1] == next_chars[next_end - 1]
-    {
-        prev_end -= 1;
-        next_end -= 1;
+    let room = a.len().min(b.len()) - start;
+    let mut common = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(room)
+        .take_while(|(x, y)| x == y)
+        .count();
+    // A shared tail that starts inside a character starts at the next
+    // whole one; continuation bytes are the same in both texts there.
+    while common > 0 && !prev.is_char_boundary(a.len() - common) {
+        common -= 1;
     }
+    let (prev_end, next_end) = (a.len() - common, b.len() - common);
     (
-        start,
-        prev_chars[start..prev_end].iter().collect(),
-        next_chars[start..next_end].iter().collect(),
+        prev[..start].chars().count(),
+        prev[start..prev_end].to_string(),
+        next[start..next_end].to_string(),
     )
+}
+
+/// Characters a step stores, for the memory cap.
+fn step_size(step: &Step) -> usize {
+    step.removed.chars().count() + step.inserted.chars().count()
 }
 
 fn char_to_byte(text: &str, char_pos: usize) -> usize {
@@ -125,8 +137,10 @@ impl History {
 
     /// Record an edit that produced `text`. `before` and `after` are
     /// the caret (byte offset) before and after the edit; `force`
-    /// always starts a fresh step. Recording the unchanged text is a
-    /// no-op.
+    /// always starts a fresh step, and the edit after a forced step
+    /// never merges into it either (a cut is its own step, and the
+    /// Backspace right after it is another). Recording the unchanged
+    /// text is a no-op.
     pub fn record(&mut self, text: &str, before: usize, after: usize, kind: Kind, force: bool) {
         self.record_at(
             text,
@@ -202,7 +216,9 @@ impl History {
         self.redo_steps.clear();
         self.trim_to_cap();
         self.present = text.to_string();
-        self.last_kind = Some(kind);
+        // A forced step is a boundary on both sides: it merged with
+        // nothing before it, and nothing after it merges into it.
+        self.last_kind = if force { None } else { Some(kind) };
         self.last_record_ms = now_ms;
     }
 
@@ -240,20 +256,19 @@ impl History {
     }
 
     fn trim_to_cap(&mut self) {
-        let stored = |steps: &[Step]| -> usize {
-            steps
-                .iter()
-                .map(|s| s.removed.chars().count() + s.inserted.chars().count())
-                .sum()
-        };
-        let mut total = stored(&self.steps) + stored(&self.redo_steps);
+        let mut total: usize = self
+            .steps
+            .iter()
+            .chain(self.redo_steps.iter())
+            .map(step_size)
+            .sum();
         while total > MAX_STORED_CHARS || self.steps.len() + self.redo_steps.len() > MAX_STEPS {
             if self.steps.len() > 1 {
                 let dropped = self.steps.remove(0);
-                total -= dropped.removed.chars().count() + dropped.inserted.chars().count();
+                total -= step_size(&dropped);
             } else if !self.redo_steps.is_empty() {
                 let dropped = self.redo_steps.remove(0);
-                total -= dropped.removed.chars().count() + dropped.inserted.chars().count();
+                total -= step_size(&dropped);
             } else {
                 break;
             }
@@ -380,6 +395,21 @@ mod tests {
         clock.advance(50.0);
         clock.record_forced(&mut h, "ab", 1, 2, Kind::Type);
         assert_eq!(drain_undo(&mut h), 2);
+    }
+
+    #[test]
+    fn a_backspace_after_a_cut_does_not_merge_into_the_cut() {
+        // Cut records as a forced Delete; the Backspace right after
+        // it is the same kind, adjacent and inside the burst window,
+        // and still gets its own step.
+        let mut clock = Clock(1_000_000.0);
+        let mut h = History::new("abcd", 4);
+        clock.record_forced(&mut h, "ab", 4, 2, Kind::Delete);
+        clock.advance(50.0);
+        clock.record(&mut h, "a", 2, 1, Kind::Delete);
+        assert_eq!(h.undo(), Some(("ab".to_string(), 2)));
+        assert_eq!(h.undo(), Some(("abcd".to_string(), 4)));
+        assert!(!h.can_undo());
     }
 
     #[test]
