@@ -264,10 +264,15 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
-        std::fs::write(dir.join("sub").join("note.md"), "hello").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // The first read is issued on the watcher thread, so a write
+        // that lands before it can be missed; keep writing until the
+        // watch answers or the deadline passes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut round = 0;
         while wakes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            round += 1;
+            let _ = std::fs::write(dir.join("sub").join("note.md"), format!("hello {round}"));
+            std::thread::sleep(Duration::from_millis(100));
         }
         assert!(
             wakes.load(Ordering::SeqCst) > 0,
