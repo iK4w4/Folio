@@ -340,6 +340,12 @@ impl State {
             })
     }
 
+    /// The open note's editing session, read only.
+    pub fn selected_session(&self) -> Option<&NoteSession> {
+        let (folder, name) = self.selected.as_ref()?;
+        self.sessions.get(&format!("{folder}\n{name}"))
+    }
+
     pub fn session(&mut self) -> Option<&mut NoteSession> {
         let (folder, name) = self.selected.clone()?;
         self.sessions.get_mut(&format!("{folder}\n{name}"))
