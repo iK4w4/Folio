@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn a_picture_becomes_a_png_file_and_the_file_is_a_png() {
-        crate::sys::com::init().unwrap();
+        let _ = crate::sys::com::init(); // the apartment may already be set
         let picture = Picture {
             width: 2,
             height: 2,
