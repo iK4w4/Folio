@@ -94,7 +94,10 @@ pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
                 }
                 return true;
             }
-            return false;
+            // No answer yet: the first copy may have made its
+            // window but not be handling messages (it is still
+            // starting), so keep trying instead of dropping the
+            // arguments on the floor.
         }
         if attempt < 19 {
             std::thread::sleep(Duration::from_millis(100));
