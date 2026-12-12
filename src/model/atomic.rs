@@ -215,22 +215,23 @@ pub(crate) fn stage(path: &Path, bytes: &[u8], budget_ms: u64) -> Result<Staged>
         let mut temp = path.to_path_buf();
         temp.set_file_name(temp_name());
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(mut file) => {
-                let staged = Staged {
-                    temp: temp.clone(),
+            Ok(file) => {
+                // Write, flush and close inside the helper, and
+                // only then build the staged write: its drop
+                // removes the temp file, and on Windows that
+                // removal fails while any handle to the temp is
+                // still open — the same handle rule the publish
+                // rename itself obeys.
+                if let Err(cause) = write_and_close(path, file, bytes) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(cause);
+                }
+                return Ok(Staged {
+                    temp,
                     target: path.to_path_buf(),
                     budget_ms,
                     committed: false,
-                };
-                preserve_creation_time(path, &file);
-                file.write_all(bytes).map_err(|cause| {
-                    Error::caused(Kind::Io, "cannot write the file", cause).with_path(path)
-                })?;
-                file.sync_all().map_err(|cause| {
-                    Error::caused(Kind::Io, "cannot write the file", cause).with_path(path)
-                })?;
-                drop(file);
-                return Ok(staged);
+                });
             }
             Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(cause);
@@ -246,6 +247,18 @@ pub(crate) fn stage(path: &Path, bytes: &[u8], budget_ms: u64) -> Result<Staged>
         last_error.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
     )
     .with_path(path))
+}
+
+/// Write `bytes` to the open temp file, flush it to disk and
+/// close it. The handle is gone when this returns, either way.
+fn write_and_close(path: &Path, mut file: File, bytes: &[u8]) -> Result<()> {
+    preserve_creation_time(path, &file);
+    file.write_all(bytes)
+        .map_err(|cause| Error::caused(Kind::Io, "cannot write the file", cause).with_path(path))?;
+    file.sync_all()
+        .map_err(|cause| Error::caused(Kind::Io, "cannot write the file", cause).with_path(path))?;
+    drop(file);
+    Ok(())
 }
 
 /// Replace `path` with `bytes` in one rename, after flushing.
@@ -269,7 +282,10 @@ pub(crate) fn write_if_changed_with_budget(
     bytes: &[u8],
     budget_ms: u64,
 ) -> Result<bool> {
-    if let Ok(existing) = fs::read(path)
+    // Size first: a file of a different size cannot match, and
+    // reading a huge one whole just to learn that is waste.
+    if fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+        && let Ok(existing) = fs::read(path)
         && existing == bytes
     {
         return Ok(false);
@@ -359,5 +375,17 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["note.md"], "no temp file is left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_temp_write_closes_before_any_cleanup() {
+        // /dev/full fails every write: the helper must report it
+        // with the handle already closed, so the caller's temp
+        // removal can land (on Windows it could not, with the
+        // handle open).
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let err = write_and_close(Path::new("note.md"), full, b"new text").unwrap_err();
+        assert!(!err.message.is_empty());
     }
 }
