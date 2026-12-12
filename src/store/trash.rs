@@ -11,7 +11,9 @@ use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
 use crate::model::fnv::fnv1a_hex;
 use crate::model::names::{is_safe_bare_md_name, md_stem, stem_fitting};
-use crate::model::notes::{Note, has_md_extension, is_symlink_path, moment_of, read_note_file};
+use crate::model::notes::{
+    Note, has_md_extension, is_symlink_path, moment_of, name_taken_in_dir, read_note_file,
+};
 use crate::model::registries::{self, TrashEntry};
 use crate::model::time::Moment;
 use crate::store::Store;
@@ -49,7 +51,7 @@ impl Store {
             let _ = fs::create_dir_all(&trash_dir);
         }
         let dest = trash_dir.join(file_name);
-        let had_collision = dest.exists();
+        let had_collision = name_taken_in_dir(&trash_dir, file_name);
         let dest = if had_collision {
             // Never overwrite a trashed file of the same name: the
             // new one carries the time and a random suffix.
@@ -60,7 +62,10 @@ impl Store {
             let mut suffix = format!("_{stamp}_{hex:08x}.md");
             let mut candidate = trash_dir.join(format!("{}{suffix}", stem_fitting(stem, &suffix)));
             let mut n = 0u32;
-            while candidate.exists() {
+            while name_taken_in_dir(
+                &trash_dir,
+                candidate.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            ) {
                 n += 1;
                 suffix = format!("_{stamp}_{hex:08x}_{n}.md");
                 candidate = trash_dir.join(format!("{}{suffix}", stem_fitting(stem, &suffix)));
@@ -227,7 +232,9 @@ impl Store {
                 self.unpin(file_name);
                 self.remove_history_and_drafts(file_name);
             }
-            self.mark_deletions(1);
+            // No backup tally: the note left the library when it
+            // was trashed, and was tallied then. Tallying again
+            // would let a later missing note pass the guard.
             return Ok(true);
         }
         Ok(false)
@@ -259,17 +266,15 @@ impl Store {
         }
         // The registry goes only when no note remains in Trash;
         // survivors keep their folder records.
-        let any_md_remains = fs::read_dir(&dir)
-            .map(|read| {
-                read.flatten().any(|entry| {
-                    let path = entry.path();
-                    path.is_file() && has_md_extension(&path)
-                })
+        let remaining = fs::read_dir(&dir).map(|read| {
+            read.flatten().any(|entry| {
+                let path = entry.path();
+                path.is_file() && has_md_extension(&path)
             })
-            .unwrap_or(false);
-        if !any_md_remains {
+        });
+        if matches!(remaining, Ok(false)) {
             let _ = fs::remove_file(self.trash_registry_path());
-        } else {
+        } else if matches!(remaining, Ok(true)) {
             let survivors: Vec<TrashEntry> = self
                 .read_trash_entries()
                 .into_iter()
@@ -286,9 +291,7 @@ impl Store {
         for name in &orphaned {
             self.remove_history_and_drafts(name);
         }
-        if !emptied.is_empty() {
-            self.mark_deletions(emptied.len());
-        }
+        // No backup tally, for the same reason as delete_permanent.
         if failures > 0 {
             return Err(Error::new(
                 Kind::Partial,
@@ -383,5 +386,25 @@ mod tests {
         assert_eq!(store.empty_trash().unwrap(), 1);
         assert!(store.scan_trash().unwrap().is_empty());
         assert!(!store.trash_registry_path().exists());
+    }
+
+    #[test]
+    fn permanent_delete_does_not_tally_against_the_backup_guard() {
+        let scratch = Scratch::new("trash-tally");
+        let store = Store::for_test(scratch.path());
+        let keep = store.create_note("", "keeper").unwrap();
+        let drop = store.create_note("", "droppable").unwrap();
+        store.mark_changed();
+        assert!(store.flush_backup(None).unwrap());
+        assert!(store.delete_note("", &drop.file_name).unwrap());
+        assert_eq!(store.guard_deletions(), 1, "trashing tallies once");
+        assert!(store.flush_backup(None).unwrap());
+        assert_eq!(store.guard_deletions(), 0);
+        // Destroying the trashed copy is not another departure
+        // from the library.
+        assert!(store.delete_permanent(&drop.file_name).unwrap());
+        assert_eq!(store.guard_deletions(), 0);
+        assert_eq!(store.guard_count_floor(), Some(1));
+        let _ = keep;
     }
 }
