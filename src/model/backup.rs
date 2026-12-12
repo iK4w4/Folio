@@ -162,14 +162,18 @@ pub fn strip_framing(section: &str) -> &str {
     } else if let Some(rest) = out.strip_prefix('\n') {
         out = rest;
     }
-    for _ in 0..2 {
-        if let Some(rest) = out.strip_suffix("\r\n") {
-            out = rest;
-        } else if let Some(rest) = out.strip_suffix('\n') {
-            out = rest;
-        } else {
-            break;
-        }
+    // The trailing framing goes as one unit, never as two mixed
+    // endings: a body that itself ends in a lone carriage return
+    // sits before the writer's "\n\n" as "\r\n\n", and stripping
+    // "\n" then "\r\n" would eat the body's own return.
+    if let Some(rest) = out.strip_suffix("\r\n\r\n") {
+        out = rest;
+    } else if let Some(rest) = out.strip_suffix("\n\n") {
+        out = rest;
+    } else if let Some(rest) = out.strip_suffix("\r\n") {
+        out = rest;
+    } else if let Some(rest) = out.strip_suffix('\n') {
+        out = rest;
     }
     out
 }
@@ -312,6 +316,10 @@ pub struct Guard {
     refusal_streak_count: Option<usize>,
     refusal_streak: u32,
     load_error_refusal_logged: bool,
+    /// The backup a restore tally was taken from, and how much of
+    /// it is in the deletion tally, so restoring the same backup
+    /// twice before a rewrite cannot tally the same entries twice.
+    restore_tally: Option<(String, usize)>,
 }
 
 impl Guard {
@@ -365,6 +373,33 @@ impl Guard {
 
     pub fn deletions_since_write(&self) -> usize {
         self.deletions_since_write
+    }
+
+    /// Tally the entries of one backup that did not land on a
+    /// restore, keyed by that backup's signature. Restoring the
+    /// same backup again adjusts the tally to the new count
+    /// instead of adding it a second time; a landed rewrite
+    /// clears the key, because the backup it wrote no longer
+    /// holds those entries.
+    pub fn tally_restore(&mut self, signature: &str, not_landed: usize) {
+        self.mark_changed();
+        match &self.restore_tally {
+            Some((seen, tallied)) if seen == signature => {
+                if not_landed >= *tallied {
+                    self.deletions_since_write = self
+                        .deletions_since_write
+                        .saturating_add(not_landed - tallied);
+                } else {
+                    self.deletions_since_write = self
+                        .deletions_since_write
+                        .saturating_sub(tallied - not_landed);
+                }
+            }
+            _ => {
+                self.deletions_since_write = self.deletions_since_write.saturating_add(not_landed);
+            }
+        }
+        self.restore_tally = Some((signature.to_string(), not_landed));
     }
 
     /// The fewest notes the next scan may hold, when a baseline
@@ -439,6 +474,12 @@ impl Guard {
                 log,
             });
         }
+        // A scan that clears the floor breaks any refusal streak:
+        // healing needs the smaller count to hold across refusals
+        // with no healthy scan in between.
+        self.refusal_streak_count = None;
+        self.refusal_streak = 0;
+        self.load_error_refusal_logged = false;
         Ok((count, None))
     }
 
@@ -451,6 +492,7 @@ impl Guard {
         self.refusal_streak_count = None;
         self.refusal_streak = 0;
         self.load_error_refusal_logged = false;
+        self.restore_tally = None;
     }
 }
 
@@ -490,6 +532,9 @@ mod tests {
             "hello\n\n",
             "\nleading",
             "trailing\n",
+            "ends in a return\r",
+            "ends in two returns\r\r",
+            "crlf line\r\nsecond\r\n",
             "",
         ] {
             let section = format!("\n{content}\n\n");
@@ -706,5 +751,39 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].file_name, "old.md");
         assert_eq!(parsed[0].content, "legacy body");
+    }
+
+    #[test]
+    fn a_healthy_scan_breaks_the_refusal_streak() {
+        let mut guard = Guard::new();
+        guard.set_baseline(Some(2));
+        let one = [make_note("a.md", "", "body")];
+        let two = [make_note("a.md", "", "body"), make_note("b.md", "", "body")];
+        assert!(guard.check(&one).is_err());
+        assert!(guard.check(&one).is_err());
+        // The full count is back: the streak must not carry over
+        // it, or one more small scan would heal at once.
+        assert!(guard.check(&two).is_ok());
+        assert!(guard.check(&one).is_err());
+        assert!(guard.check(&one).is_err());
+        assert!(guard.check(&one).is_ok(), "the third in a row heals");
+    }
+
+    #[test]
+    fn restoring_the_same_backup_tallies_once() {
+        let mut guard = Guard::new();
+        guard.tally_restore("sig", 2);
+        guard.tally_restore("sig", 2);
+        assert_eq!(guard.deletions_since_write(), 2);
+        // A retry that lands one adjusts down, not up.
+        guard.tally_restore("sig", 1);
+        assert_eq!(guard.deletions_since_write(), 1);
+        // A different backup tallies on top.
+        guard.tally_restore("other", 3);
+        assert_eq!(guard.deletions_since_write(), 4);
+        // A landed rewrite clears the key.
+        guard.note_written(5, 4);
+        guard.tally_restore("other", 3);
+        assert_eq!(guard.deletions_since_write(), 3);
     }
 }
