@@ -109,7 +109,11 @@ pub fn highlight(code: &str, lang: &str) -> Vec<(usize, usize, Role)> {
         _ => scan(code, &config(lang)),
     };
     out.sort();
-    out.retain(|(s, e, _)| s < e);
+    // No range may point outside the code or into the middle of
+    // a character, whatever a sub-highlighter produced.
+    out.retain(|(s, e, _)| {
+        s < e && *e <= code.len() && code.is_char_boundary(*s) && code.is_char_boundary(*e)
+    });
     // Merge adjacent ranges of the same role; drop overlaps.
     let mut merged: Vec<(usize, usize, Role)> = Vec::with_capacity(out.len());
     for range in out {
