@@ -111,7 +111,11 @@ mod tests {
         assert_eq!(&bytes[12..16], b"IHDR", "the first chunk is the header");
         let size = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
         assert_eq!((size(16), size(20)), (2, 2), "two pixels by two");
-        let folder = std::env::temp_dir().join(format!("folio-png-test-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!(
+            "folio-png-test-{}-{}",
+            std::process::id(),
+            crate::model::time::Moment::now().0
+        ));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("test.png");
         picture.save_png(&path).unwrap();
