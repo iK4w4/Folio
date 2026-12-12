@@ -1,7 +1,13 @@
 //! Markdown into a document tree that cannot hold script.
 //!
 //! 1.1.0 rendered Markdown to HTML (marked, GFM, `breaks: false`)
-//! and sanitised it with DOMPurify. 2.0.0 parses straight into this
+//! and sanitised it with DOMPurify. One deliberate change from
+//! 1.1.0: a single newline in a note is a line break in the
+//! preview (`breaks: true` in marked's terms), not a space. Folio
+//! is a notes app, not a file renderer — the lines a person typed
+//! are the lines the preview shows, and joining four typed lines
+//! into one was reported as a bug. A blank line still starts a new
+//! paragraph. 2.0.0 parses straight into this
 //! tree with pulldown-cmark (tables, task lists, strikethrough) and
 //! applies the same policy to raw HTML in a note: kept tags enter
 //! the tree, unknown tags unwrap to their text, dangerous tags go
@@ -70,8 +76,10 @@ pub struct Span {
     pub sup: bool,
     pub kbd: bool,
     pub mark: bool,
-    /// A hard line break (`<br>` or a two-space/`\` ending); `text`
-    /// is empty.
+    /// A line break: a single newline in the source, a two-space
+    /// or `\` ending, or a `<br>`. `text` is `"\n"`, so joining the
+    /// span texts (what the preview lays out) breaks the line
+    /// there; an empty text would join the words either side.
     pub hard_break: bool,
     /// The link destination, when the policy kept it.
     pub link: Option<String>,
@@ -883,6 +891,17 @@ impl Builder {
         self.add_span(span, source_line);
     }
 
+    /// A line break in the preview, however the source spelled it:
+    /// a single newline, a two-space or `\` ending, or a `<br>`.
+    fn add_break(&mut self, source_line: usize) {
+        if self.skipping.is_some() {
+            return;
+        }
+        let mut span = span_from_styles("\n".to_string(), &self.current_styles());
+        span.hard_break = true;
+        self.add_span(span, source_line);
+    }
+
     /// Feed one raw-HTML tag through the sanitiser policy.
     fn html_tag(&mut self, tag: &HtmlTag, source_line: usize) {
         let name = tag.name.as_str();
@@ -928,11 +947,7 @@ impl Builder {
             return;
         }
         match name {
-            "br" => {
-                let mut span = span_from_styles(String::new(), &self.current_styles());
-                span.hard_break = true;
-                self.add_span(span, source_line);
-            }
+            "br" => self.add_break(source_line),
             "hr" => {
                 self.close_paragraph();
                 self.append_block(Block::new(BlockKind::Rule, source_line));
@@ -1190,7 +1205,7 @@ fn assign_task_indices(blocks: &mut [Block]) {
 fn slugify(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if c == ' ' {
+        if c == ' ' || c == '\n' {
             out.push('-');
         } else if c.is_alphanumeric() || c == '-' || c == '_' {
             out.extend(c.to_lowercase());
@@ -1432,17 +1447,13 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                     builder.html_tag(&tag, source_line);
                 }
             }
-            Event::SoftBreak => {
-                // breaks: false — a soft newline is a space.
+            // A single newline is a line break, not a space (see
+            // the module note): the preview shows the lines that
+            // were typed. A blank line is still a new paragraph —
+            // the parser never reports that as a soft break.
+            Event::SoftBreak | Event::HardBreak => {
                 if image_collect.is_none() {
-                    builder.add_text(" ", source_line);
-                }
-            }
-            Event::HardBreak => {
-                if image_collect.is_none() && builder.skipping.is_none() {
-                    let mut span = span_from_styles(String::new(), &builder.current_styles());
-                    span.hard_break = true;
-                    builder.add_span(span, source_line);
+                    builder.add_break(source_line);
                 }
             }
             Event::Rule => {
@@ -1751,13 +1762,22 @@ mod tests {
         assert!(spans.iter().any(|s| s.mark && s.text == "m"));
     }
 
+    // The name is 1.1.0's, kept for the test-name map
+    // (tests/guards.rs); the soft-newline half of it is the one
+    // deliberate change from 1.1.0 (see the module note): a typed
+    // newline is a line break in the preview now, where marked
+    // with `breaks: false` joined the lines with a space.
     #[test]
     fn render_markdown_renders_gfm_with_heading_ids_and_no_br_for_soft_newlines() {
         let doc = parse("# Hello World\n\nline one\nline two");
         assert_eq!(doc.blocks[0].heading_id, "hello-world");
         let para = &doc.blocks[1];
-        assert_eq!(para.text(), "line one line two");
-        assert!(para.spans.iter().all(|s| !s.hard_break));
+        assert_eq!(para.text(), "line one\nline two");
+        assert_eq!(
+            para.spans.iter().filter(|s| s.hard_break).count(),
+            1,
+            "one break span, carrying the newline the preview lays out"
+        );
     }
 
     #[test]
@@ -2023,5 +2043,114 @@ mod tests {
         assert!(!is_safe_img_src(r"C:pic.png"), "drive-relative");
         assert!(is_safe_img_src("pic.png"));
         assert!(is_safe_img_src("../pic.png"));
+    }
+
+    // Line breaks: a typed newline is a line in the preview. The
+    // preview lays out the joined span texts, so these assert on
+    // that join as much as on the tree.
+
+    fn joined(block: &Block) -> String {
+        block.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn typed_lines_stay_lines_in_a_paragraph() {
+        let doc = parse("one\ntwo\nthree\nfour\n");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(joined(&doc.blocks[0]), "one\ntwo\nthree\nfour");
+        assert_eq!(
+            doc.blocks[0].spans.iter().filter(|s| s.hard_break).count(),
+            3
+        );
+        // Spaces around the newline do not survive as stray text.
+        let doc = parse("one \n  two");
+        assert_eq!(joined(&doc.blocks[0]), "one\ntwo");
+    }
+
+    #[test]
+    fn blank_lines_still_separate_paragraphs() {
+        let doc = parse("one\n\ntwo\n\n\nthree");
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(
+            doc.blocks.iter().map(Block::text).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        assert_eq!(
+            doc.blocks.iter().map(|b| b.source_line).collect::<Vec<_>>(),
+            [1, 3, 6],
+            "split-scroll anchors unchanged"
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_a_break_breaks_the_same_way() {
+        for src in ["one\ntwo", "one  \ntwo", "one\\\ntwo", "one<br>two"] {
+            let doc = parse(src);
+            assert_eq!(joined(&doc.blocks[0]), "one\ntwo", "{src:?}");
+        }
+        // Inside emphasis and a link the break keeps the style, so
+        // the run offsets the preview styles by stay exact.
+        let doc = parse("**one\ntwo**");
+        assert_eq!(joined(&doc.blocks[0]), "one\ntwo");
+        assert!(doc.blocks[0].spans.iter().all(|s| s.bold));
+    }
+
+    #[test]
+    fn breaks_inside_lists_quotes_and_tasks() {
+        let doc = parse("- one\n  two\n- three");
+        let items = &doc.blocks[0].children;
+        assert_eq!(joined(&items[0]), "one\ntwo");
+        assert_eq!(joined(&items[1]), "three");
+        let doc = parse("- [ ] task\n  more");
+        assert_eq!(joined(&doc.blocks[0].children[0]), "task\nmore");
+        assert_eq!(doc.tasks().len(), 1);
+        let doc = parse("> one\n> two");
+        assert_eq!(doc.blocks[0].kind, BlockKind::BlockQuote);
+        assert_eq!(joined(&doc.blocks[0].children[0]), "one\ntwo");
+        // A blank quoted line is still two paragraphs.
+        let doc = parse("> one\n>\n> two");
+        assert_eq!(doc.blocks[0].children.len(), 2);
+    }
+
+    #[test]
+    fn code_is_untouched_by_breaks() {
+        let doc = parse("```\none\ntwo\n```");
+        assert_eq!(doc.blocks[0].code, "one\ntwo\n");
+        assert!(doc.blocks[0].spans.is_empty());
+        // A newline inside a code span is a space, as CommonMark
+        // has it; it is not a typed line break.
+        let doc = parse("inline `one\ntwo` code");
+        assert_eq!(joined(&doc.blocks[0]), "inline one two code");
+    }
+
+    #[test]
+    fn table_cells_and_headings() {
+        // A table row is one source line, so a cell only breaks
+        // where a <br> says so.
+        let doc = parse("| A | B |\n| --- | --- |\n| one<br>two | 2 |");
+        let cell = &doc.blocks[0].children[1].children[0];
+        assert_eq!(joined(cell), "one\ntwo");
+        // An ATX heading is one line; the next line is a paragraph.
+        let doc = parse("# Hello\nworld");
+        assert_eq!(joined(&doc.blocks[0]), "Hello");
+        assert_eq!(joined(&doc.blocks[1]), "world");
+        // A setext heading can span lines; its id joins with a
+        // hyphen, not by running the words together.
+        let doc = parse("Hello\nworld\n===");
+        assert_eq!(doc.blocks[0].kind, BlockKind::Heading);
+        assert_eq!(joined(&doc.blocks[0]), "Hello\nworld");
+        assert_eq!(doc.blocks[0].heading_id, "hello-world");
+    }
+
+    #[test]
+    fn crlf_and_trailing_newlines_add_no_empty_line() {
+        let doc = parse("one\r\ntwo\r\n");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(joined(&doc.blocks[0]), "one\ntwo");
+        for src in ["one\n", "one  \n", "one\n\n"] {
+            let doc = parse(src);
+            assert_eq!(joined(&doc.blocks[0]), "one", "{src:?}");
+            assert!(doc.blocks[0].spans.iter().all(|s| !s.hard_break));
+        }
     }
 }
