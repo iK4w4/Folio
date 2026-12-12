@@ -56,11 +56,18 @@ pub struct EditorCache {
     /// Counts and tags for the text they were taken from, so the footer
     /// and the tags row do not walk the whole note every frame.
     pub stats: Option<NoteStats>,
+    /// The revision of the note text this frame draws, when it is being
+    /// edited: work derived from the text is kept while it is unchanged.
+    pub text_revision: Option<u64>,
+    /// Find matches for (revision, query), shared by the find bar and the
+    /// pane and kept until the text or the query changes.
+    pub find: Option<(u64, String, Rc<search::FindRanges>)>,
 }
 
 /// What the footer and the tags row show about a note's text.
 pub struct NoteStats {
     source: String,
+    revision: Option<u64>,
     pub words: usize,
     pub characters: usize,
     pub read_minutes: usize,
@@ -70,10 +77,22 @@ pub struct NoteStats {
 impl EditorCache {
     /// The counts for `content`, worked out again only when it changed.
     pub fn stats(&mut self, content: &str) -> &NoteStats {
-        let fresh = self.stats.as_ref().is_some_and(|s| s.source == content);
+        let revision = self.text_revision;
+        let fresh = self
+            .stats
+            .as_ref()
+            .is_some_and(|s| match (revision, s.revision) {
+                (Some(now), Some(then)) => now == then,
+                _ => s.source == content,
+            });
         if !fresh {
             self.stats = Some(NoteStats {
-                source: content.to_string(),
+                source: if revision.is_some() {
+                    String::new()
+                } else {
+                    content.to_string()
+                },
+                revision,
                 words: stats::words(content),
                 characters: stats::characters(content),
                 read_minutes: stats::read_minutes(content),
@@ -81,6 +100,29 @@ impl EditorCache {
             });
         }
         self.stats.as_ref().expect("filled just above")
+    }
+
+    /// Find matches for `query` in `content`, searched again only when the
+    /// text's revision or the query changed. Text with no revision (a note
+    /// not open for editing) is searched each time.
+    pub fn find_hits(&mut self, content: &str, query: &str) -> Rc<search::FindRanges> {
+        if query.is_empty() {
+            return Rc::new(search::FindRanges {
+                ranges: Vec::new(),
+                truncated: false,
+            });
+        }
+        if let (Some(revision), Some((then, q, hits))) = (self.text_revision, &self.find)
+            && *then == revision
+            && q == query
+        {
+            return hits.clone();
+        }
+        let hits = Rc::new(search::find_matches(content, query));
+        if let Some(revision) = self.text_revision {
+            self.find = Some((revision, query.to_string(), hits.clone()));
+        }
+        hits
     }
 }
 
@@ -216,6 +258,7 @@ pub fn draw_editor(
     let in_trash = state.scope == Scope::Trash;
     let session = state.sessions.get(&note.key());
     let content: &str = session.map_or(note.content.as_str(), |s| s.buffer.text());
+    cache.text_revision = session.map(|s| s.buffer.revision());
     let tags = cache.stats(content).tags.clone();
 
     // Solve the stack before drawing any of it.
@@ -1133,7 +1176,12 @@ fn find_field(
     let _ = draw
         .painter
         .fill_rounded(rect, draw.z(10.0), color(t.bg.fade(0.4)));
-    let border = if focused { t.ring } else { t.glass_border };
+    let f = draw.spring(
+        crate::app::motion::key("find-ring", rect),
+        if focused { 1.0 } else { 0.0 },
+        crate::app::motion::half::SLIDE,
+    );
+    let border = blend(t.glass_border, t.ring, f);
     let _ = draw
         .painter
         .stroke_rounded(rect, draw.z(10.0), 1.0, color(border));
@@ -1213,12 +1261,8 @@ fn draw_find_bar(
     caret_on: bool,
 ) {
     let t = draw.theme;
-    let matches = if state.find_query.is_empty() {
-        Vec::new()
-    } else {
-        search::find_ranges(content, &state.find_query)
-    };
-    let total = matches.len();
+    let matches = cache.find_hits(content, &state.find_query);
+    let total = matches.ranges.len();
     let current = if total == 0 {
         0
     } else {
@@ -1417,7 +1461,12 @@ pub fn editor_rows(
     let mut rows = Vec::new();
     let mut y = 0.0f32;
     for (line, &start) in starts.iter().enumerate() {
-        let end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
+        let mut end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
+        // A Windows line ending (CR LF) ends the row at the CR: DirectWrite
+        // would break a second time on it and draw every line double.
+        if end > start && content.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
         let text = &content[start..end];
         // Estimate wrapped rows; exact layout only near the viewport.
         let est_rows = estimated_line_rows(text, width, font.size);
@@ -1592,11 +1641,12 @@ fn draw_edit_pane(
     }
     let selection = session.map(|s| s.buffer.selection()).unwrap_or((0, 0));
     let caret = session.map_or(0, |s| s.buffer.caret());
-    let find_matches = if state.find_open && !state.find_query.is_empty() {
-        search::find_ranges(content, &state.find_query)
+    let find_hits = if state.find_open {
+        cache.find_hits(content, &state.find_query)
     } else {
-        Vec::new()
+        cache.find_hits(content, "")
     };
+    let find_matches: &[(usize, usize)] = &find_hits.ranges;
     if content.is_empty() && !in_trash {
         // The placeholder is the first line of typed text that has not
         // been typed yet: same editor font (family, size, weight),
@@ -1635,7 +1685,7 @@ fn draw_edit_pane(
             continue;
         };
         // Selection and find highlights behind the text.
-        for (range, fill) in highlight_ranges(row, selection, &find_matches, state.find_current) {
+        for (range, fill) in highlight_ranges(row, selection, find_matches, state.find_current) {
             let start16 = buffer::byte_to_utf16(text, range.0 - row.start) as u32;
             let len16 = buffer::byte_to_utf16(text, range.1 - row.start) as u32 - start16;
             if let Ok(rects) = layout.rectangles(start16, len16) {
