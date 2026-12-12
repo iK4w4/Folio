@@ -97,10 +97,16 @@ impl Buffer {
     }
 
     /// Replace the whole text (a note was opened, a version restored).
-    /// Caret goes to the start and the selection clears.
+    /// Caret goes to the start and the selection clears. The same text
+    /// again is not an edit: the revision stays, so callers reading it
+    /// to tell whether the note dirtied (a replace-all that replaced
+    /// every match with itself) are not told it changed.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
-        self.revision = next_revision();
+        let text = text.into();
+        if text != self.text {
+            self.text = text;
+            self.revision = next_revision();
+        }
         self.anchor = 0;
         self.caret = 0;
     }
@@ -108,8 +114,11 @@ impl Buffer {
     /// Replace the whole text and put the caret at `caret` (a note
     /// reloaded under the user, keeping their place).
     pub fn set_text_at(&mut self, text: impl Into<String>, caret: usize) {
-        self.text = text.into();
-        self.revision = next_revision();
+        let text = text.into();
+        if text != self.text {
+            self.text = text;
+            self.revision = next_revision();
+        }
         self.caret = snap(&self.text, caret);
         self.anchor = self.caret;
     }
@@ -166,8 +175,15 @@ impl Buffer {
     pub fn replace_range(&mut self, start: usize, end: usize, insert: &str) {
         let start = snap(&self.text, start);
         let end = snap(&self.text, end).max(start);
-        self.text.replace_range(start..end, insert);
-        self.revision = next_revision();
+        // Replacing text with itself (typing a letter over the same
+        // letter selected, a spell fix that changes nothing, an empty
+        // insert) is not an edit: the caret still lands after it, but
+        // the revision stays so the note is not marked dirty and no
+        // undo step is recorded for it.
+        if &self.text[start..end] != insert {
+            self.text.replace_range(start..end, insert);
+            self.revision = next_revision();
+        }
         self.caret = start + insert.len();
         self.anchor = self.caret;
     }
@@ -574,7 +590,9 @@ pub struct Reindent {
 
 /// Indent (`shift` false, two spaces a line) or outdent (`shift`
 /// true, two spaces, a tab, or one space a line) every line from the
-/// line `start` sits on through `block_end`. `None` when nothing
+/// line `start` sits on through `block_end`. Blank lines are not
+/// indented: spaces on an empty line are trailing whitespace nobody
+/// typed, and in markdown two of them read as a hard break. `None` when nothing
 /// would change — Shift+Tab on lines with no indent — so the caller
 /// leaves the buffer (and its dirty flag) alone instead of replacing
 /// the block with itself.
@@ -598,6 +616,8 @@ pub fn reindent_block(text: &str, start: usize, block_end: usize, shift: bool) -
                 first_shift = -((line.len() - stripped.len()) as i64);
             }
             block.push_str(stripped);
+        } else if line.trim().is_empty() {
+            block.push_str(line);
         } else {
             if i == 0 {
                 first_shift = 2;
@@ -840,8 +860,40 @@ mod tests {
         let at_start = buffer.revision();
         assert!(!buffer.backspace());
         assert_eq!(buffer.revision(), at_start);
-        buffer.set_text("abc");
+        buffer.set_text("abcd");
         assert_ne!(buffer.revision(), at_start, "a reload is a new text");
+    }
+
+    #[test]
+    fn replacing_text_with_itself_is_not_an_edit() {
+        // The revision is how callers tell whether a key dirtied the
+        // note and whether to record an undo step. A replace-all that
+        // replaces every match with itself, a letter typed over the
+        // same letter selected, and an empty insert change no text,
+        // so none of them may bump it — but the caret still lands
+        // after the replaced range.
+        let mut buffer = Buffer::from_text("abc");
+        let opened = buffer.revision();
+        buffer.set_selection(1, 2);
+        buffer.insert("b");
+        assert_eq!(buffer.text(), "abc");
+        assert_eq!(buffer.caret(), 2);
+        assert_eq!(buffer.revision(), opened);
+        buffer.insert("");
+        assert_eq!(buffer.caret(), 2);
+        assert_eq!(buffer.revision(), opened);
+        buffer.replace_range(0, 3, "abc");
+        assert_eq!(buffer.caret(), 3);
+        assert_eq!(buffer.revision(), opened);
+        buffer.set_text("abc");
+        assert_eq!(buffer.caret(), 0);
+        assert_eq!(buffer.revision(), opened, "the same text reloaded");
+        buffer.set_text_at("abc", 2);
+        assert_eq!(buffer.caret(), 2);
+        assert_eq!(buffer.revision(), opened);
+        // A real change still bumps it.
+        buffer.insert("d");
+        assert_ne!(buffer.revision(), opened);
     }
 
     #[test]
@@ -882,6 +934,64 @@ mod tests {
         assert_eq!(indented.text, "  one\n  two");
         assert_eq!(indented.first_shift, 2);
         assert_eq!(indented.delta, 4);
+    }
+
+    #[test]
+    fn indenting_a_block_leaves_blank_lines_blank() {
+        let indented =
+            reindent_block("one\n\n   \ntwo", 0, 13, false).expect("indent changes the block");
+        assert_eq!(indented.text, "  one\n\n   \n  two");
+        assert_eq!(indented.delta, 4, "only the written lines grew");
+        // A block of nothing but blank lines does not change at all,
+        // so the caller leaves the note clean.
+        assert_eq!(reindent_block("\n\n", 0, 2, false), None);
+        assert_eq!(reindent_block("   ", 0, 3, false), None);
+        // The selection start sits on a blank first line: it does not
+        // move, because that line did not.
+        let indented = reindent_block("\ntwo", 0, 4, false).expect("second line indents");
+        assert_eq!(indented.text, "\n  two");
+        assert_eq!(indented.first_shift, 0);
+    }
+
+    #[test]
+    fn boundaries_do_not_panic() {
+        // Empty, one character, emoji only, right-to-left only, no
+        // trailing break, and a lone break: every movement and
+        // deletion at both ends.
+        for text in ["", "x", "👨‍👩‍👧‍👦", "سلام", "abc", "\r\n", "\n", "🇫🇷"]
+        {
+            let mut buffer = Buffer::from_text(text);
+            buffer.move_left(false);
+            buffer.move_word_left(true);
+            buffer.move_up(false);
+            buffer.move_line_start(false);
+            assert_eq!(buffer.caret(), 0, "{text:?} at the start");
+            buffer.select_all();
+            assert_eq!(buffer.selected_text(), text);
+            buffer.move_document_end(false);
+            buffer.move_right(false);
+            buffer.move_word_right(true);
+            buffer.move_down(false);
+            buffer.move_line_end(false);
+            assert_eq!(buffer.caret(), buffer.len(), "{text:?} at the end");
+            buffer.select_word_at(usize::MAX);
+            buffer.select_line_at(usize::MAX);
+            buffer.set_selection(usize::MAX, usize::MAX);
+            assert_eq!(buffer.selection(), (buffer.len(), buffer.len()));
+            assert_eq!(buffer.line_of(usize::MAX), buffer.line_count() - 1);
+            let _ = buffer.line_range(usize::MAX);
+            let _ = buffer.byte_to_utf16(usize::MAX);
+            assert_eq!(buffer.utf16_to_byte(usize::MAX), buffer.len());
+        }
+        // Deleting everything, one visible character at a time, from
+        // both ends.
+        let mut buffer = Buffer::from_text("a👨‍👩‍👧‍👦سلام\r\n🇫🇷");
+        buffer.move_document_end(false);
+        while buffer.backspace() {}
+        assert_eq!(buffer.text(), "");
+        let mut buffer = Buffer::from_text("a👨‍👩‍👧‍👦سلام\r\n🇫🇷");
+        while buffer.delete_forward() {}
+        assert_eq!(buffer.text(), "");
     }
 
     #[test]
