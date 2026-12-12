@@ -477,6 +477,31 @@ impl<'a> Draw<'a> {
         enabled && hover && self.clicked
     }
 
+    /// A toggle or choice button: a ghost that eases into a soft accent
+    /// tint as `on` goes 0 to 1, never a jump to a solid fill. Returns
+    /// the foreground colour for the same `on`.
+    pub fn choice_surface(&mut self, rect: Rect, on: f32, h: f32, p: f32) -> Rgb {
+        let t = self.theme;
+        let radius = self.z(10.0);
+        let rest = blend(t.glass_solid, t.accent, 0.04 + 0.08 * h + 0.06 * p);
+        let chosen = blend(t.glass_solid, t.accent, 0.14 + 0.06 * h + 0.06 * p);
+        let border = blend(
+            blend(t.glass_border, t.accent, 0.40 * h),
+            t.accent.fade(0.45 + 0.15 * f64::from(h)),
+            on,
+        );
+        self.surface(
+            rect,
+            &Style::ghost(
+                color(blend(rest, chosen, on)),
+                color(border),
+                color(t.glass_highlight),
+                radius,
+            ),
+        );
+        blend(t.text, t.accent_text, on)
+    }
+
     /// The body of a button of `kind`, at hover `h` and press `p` (both
     /// 0..=1). Shared by every button-shaped control so they all answer
     /// the pointer the same way.
