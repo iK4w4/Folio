@@ -8,7 +8,9 @@ use std::fs;
 
 use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
-use crate::model::names::{clean_folder_name, md_stem, stem_fitting, validate_folder_name};
+use crate::model::names::{
+    clean_folder_name, md_stem, name_identity, stem_fitting, validate_folder_name,
+};
 use crate::model::notes::{
     FolderInfo, has_md_extension, is_symlink_path, note_names_except, read_note_file,
 };
@@ -28,7 +30,7 @@ impl Store {
                 continue;
             }
             if clean_folder_name(&name).as_deref() == Some(name.as_str())
-                && seen.insert(name.to_lowercase())
+                && seen.insert(name_identity(&name))
             {
                 names.push(name);
             }
@@ -41,7 +43,7 @@ impl Store {
                     if name.eq_ignore_ascii_case("root") {
                         continue;
                     }
-                    if seen.insert(name.to_lowercase()) {
+                    if seen.insert(name_identity(&name)) {
                         names.push(name);
                     }
                 }
@@ -50,7 +52,9 @@ impl Store {
         let mut folders = Vec::new();
         for name in names {
             let mut count = 0;
-            let dir = notes_dir.join(&name);
+            let dir = self
+                .resolve_folder_dir(&name)
+                .unwrap_or_else(|_| notes_dir.join(&name));
             if dir.is_dir()
                 && !is_symlink_path(&dir)
                 && let Ok(subs) = fs::read_dir(&dir)
@@ -76,12 +80,20 @@ impl Store {
         }
         let clean_name = name.trim().to_string();
         let path = self.notes_dir().join(&clean_name);
-        if path.exists() && is_symlink_path(&path) {
+        if path.symlink_metadata().is_ok() && (is_symlink_path(&path) || !path.is_dir()) {
             return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
         }
         let _guard = self.lock_registry();
         let mut names = registries::read_folders(&self.folders_path());
-        if names.iter().any(|n| n.eq_ignore_ascii_case(&clean_name)) {
+        if names
+            .iter()
+            .any(|n| name_identity(n) == name_identity(&clean_name))
+            || crate::model::notes::sorted_subfolders(&self.notes_dir())
+                .iter()
+                .any(|(disk, _)| {
+                    name_identity(disk) == name_identity(&clean_name) && disk != &clean_name
+                })
+        {
             return Err(Error::new(
                 Kind::NameExists,
                 "A folder with that name already exists.",
@@ -126,88 +138,96 @@ impl Store {
             return Err(Error::new(Kind::InvalidName, message));
         }
         let clean_new = new_name.trim().to_string();
-        let clean_old = clean_folder_name(old_name)
+        let clean_old = clean_folder_name(old_name.trim())
+            .filter(|clean| clean == old_name.trim())
+            .filter(|clean| !clean.eq_ignore_ascii_case("root"))
             .ok_or_else(|| Error::new(Kind::InvalidName, "Invalid folder name"))?;
-        if clean_old.eq_ignore_ascii_case(&clean_new) && clean_old != clean_new {
+        if clean_old == clean_new {
+            return Ok(true);
+        }
+        if name_identity(&clean_old) == name_identity(&clean_new) {
             return Err(Error::new(
                 Kind::InvalidName,
                 "Case-only folder renames are not supported.",
             ));
         }
         let notes_dir = self.notes_dir();
-        let old_path = notes_dir.join(&clean_old);
+        // The directory as it is spelled on disk, which may differ
+        // from the registry spelling in case or normalisation.
+        let old_path = self
+            .resolve_folder_dir(&clean_old)
+            .unwrap_or_else(|_| notes_dir.join(&clean_old));
         let new_path = notes_dir.join(&clean_new);
-        if new_path.exists() && old_path.exists() {
+        let _guard = self.lock_registry();
+        let mut names = registries::read_folders(&self.folders_path());
+        let registered = names
+            .iter()
+            .any(|n| name_identity(n) == name_identity(&clean_old));
+        let old_on_disk = old_path.is_dir() && !is_symlink_path(&old_path);
+        if is_symlink_path(&old_path) {
+            return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
+        }
+        // Nothing to rename: a new name that already sits on disk
+        // is not adopted, and no records are retagged to it.
+        if !registered && !old_on_disk {
+            return Ok(false);
+        }
+        if names
+            .iter()
+            .any(|n| name_identity(n) == name_identity(&clean_new))
+        {
             return Err(Error::new(
                 Kind::NameExists,
                 "A folder with that name already exists.",
             ));
         }
-        if (new_path.exists() && is_symlink_path(&new_path))
-            || (old_path.exists() && is_symlink_path(&old_path))
-        {
-            return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
-        }
-        let _guard = self.lock_registry();
-        let mut names = registries::read_folders(&self.folders_path());
-        if names.iter().any(|n| n.eq_ignore_ascii_case(&clean_new)) {
+        if new_path.symlink_metadata().is_ok() {
             return Err(Error::new(
                 Kind::NameExists,
                 "A folder with that name already exists.",
             ));
         }
         let mut dir_renamed = false;
-        if old_path.exists() {
+        if old_on_disk {
             atomic::rename_with_retry_locked(&old_path, &new_path).map_err(|cause| {
                 Error::caused(Kind::Io, "Could not rename folder directory", cause)
                     .with_path(&old_path)
             })?;
             dir_renamed = true;
         }
-        let mut changed = false;
-        for name in names.iter_mut() {
-            if *name == clean_old {
-                *name = clean_new.clone();
-                changed = true;
-            }
-        }
-        if changed {
-            if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
-                if dir_renamed {
-                    let _ = atomic::rename_with_retry_locked(&new_path, &old_path);
-                }
-                return Err(cause);
-            }
-            self.rename_trash_folder(&clean_old, &clean_new);
-            self.rename_pins_folder(&clean_old, &clean_new);
-            self.retag_folder_drafts(&clean_old, &clean_new);
-            if dir_renamed {
-                self.retag_folder_writes(&old_path, &new_path);
-            }
-            self.mark_changed();
-            return Ok(true);
-        }
-        // A disk-only folder: register the new name.
-        if new_path.exists() {
-            self.rename_trash_folder(&clean_old, &clean_new);
-            self.rename_pins_folder(&clean_old, &clean_new);
-            self.retag_folder_drafts(&clean_old, &clean_new);
-            if dir_renamed {
-                self.retag_folder_writes(&old_path, &new_path);
-            }
-            if !names.contains(&clean_new) {
-                names.push(clean_new);
-                if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
-                    if dir_renamed {
-                        let _ = atomic::rename_with_retry_locked(&new_path, &old_path);
-                    }
-                    return Err(cause);
+        if registered {
+            for name in names.iter_mut() {
+                if name_identity(name) == name_identity(&clean_old) {
+                    *name = clean_new.clone();
                 }
             }
-            self.mark_changed();
-            return Ok(true);
+        } else {
+            // A disk-only folder: register the new name.
+            names.push(clean_new.clone());
         }
-        Ok(false)
+        if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
+            if dir_renamed {
+                let _ = atomic::rename_with_retry_locked(&new_path, &old_path);
+            }
+            return Err(cause);
+        }
+        // Records follow only once the registry has landed, so a
+        // rolled-back rename leaves them naming the old folder.
+        let old_label = if dir_renamed {
+            self.folder_label_of_dir(&old_path)
+        } else {
+            clean_old.clone()
+        };
+        for from in [&clean_old, &old_label] {
+            self.rename_trash_folder(from, &clean_new);
+            self.rename_pins_folder(from, &clean_new);
+            self.retag_folder_drafts(from, &clean_new);
+        }
+        if dir_renamed {
+            self.retag_folder_writes(&old_path, &new_path);
+        }
+        self.mark_changed();
+        Ok(true)
     }
 
     fn retag_folder_writes(&self, old_dir: &std::path::Path, new_dir: &std::path::Path) {
@@ -255,7 +275,7 @@ impl Store {
                         let stem = md_stem(file_name);
                         let mut candidate = file_name.to_string();
                         let mut n = 1u32;
-                        while taken.contains(&candidate.to_lowercase())
+                        while taken.contains(&name_identity(&candidate))
                             || notes_dir.join(&candidate).exists()
                         {
                             let suffix = format!("_{n}.md");
@@ -267,7 +287,7 @@ impl Store {
                             }
                             n += 1;
                         }
-                        taken.insert(candidate.to_lowercase());
+                        taken.insert(name_identity(&candidate));
                         let new_dest = notes_dir.join(&candidate);
                         if atomic::rename_with_retry_locked(&path, &new_dest).is_err() {
                             move_failures += 1;
@@ -567,5 +587,43 @@ mod tests {
             .move_notes(&[(String::new(), "not a note.txt".to_string())], "")
             .unwrap();
         assert!(!moved, "an invalid name reports moved=false");
+    }
+
+    #[test]
+    fn rename_folder_never_adopts_an_existing_folder() {
+        let scratch = Scratch::new("rename-ghost");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("realfolder").unwrap());
+        // The old name never existed: the real folder must not be
+        // registered or retagged as the rename's result.
+        assert!(!store.rename_folder("ghostfolder", "realfolder").unwrap());
+        assert!(!store.rename_folder("ghostfolder", "newfolder").unwrap());
+        assert!(store.rename_folder("realfolder", "realfolder").unwrap());
+    }
+
+    #[test]
+    fn a_folder_label_with_a_slash_resolves_nowhere() {
+        let scratch = Scratch::new("folder-slash");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("ab").unwrap());
+        assert!(store.resolve_folder_dir("a/b").is_err());
+        assert!(store.create_note("a/b", "wrong folder").is_err());
+        assert!(store.scan_notes().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_is_not_a_folder() {
+        let scratch = Scratch::new("folder-broken-link");
+        let store = Store::for_test(scratch.path());
+        let outside = scratch.path().join("outside-target");
+        std::os::unix::fs::symlink(&outside, store.notes_dir().join("linked")).unwrap();
+        assert!(store.resolve_folder_dir("linked").is_err());
+        assert!(store.create_folder("linked").is_err());
+        assert!(store.create_note("linked", "escape").is_err());
+        assert!(!outside.exists(), "nothing may be created through the link");
+        // A plain file at the folder path is not a folder either.
+        fs::write(store.notes_dir().join("afile"), "x").unwrap();
+        assert!(store.create_folder("afile").is_err());
     }
 }
