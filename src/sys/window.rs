@@ -152,8 +152,14 @@ fn settle(window: Window) {
 /// Make the program sharp on every screen: each window is drawn at the
 /// pixels of the screen it is on. Call before the first window exists.
 pub fn sharp_on_every_screen() -> Result<()> {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }?;
-    Ok(())
+    // Windows refuses to change the awareness once a window exists
+    // (ERROR_ACCESS_DENIED); that only means it was already set, by an
+    // earlier call or the manifest, so it is not a failure.
+    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        Ok(()) => Ok(()),
+        Err(error) if error.code().0 as u32 & 0xFFFF == 5 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The pixels per inch a point of 96 becomes on this window's screen.
