@@ -5,6 +5,26 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-12
+
+A deep bug-fix release: the preview shows your lines as you typed them, and a long list of quiet bugs is gone.
+
+### Changed
+- Lines in the preview stay lines: pressing Enter ends the line, and a blank line starts a new paragraph
+- Preview text uses the full text colour instead of a faded one
+
+### Fixed
+- Blockquotes, code blocks, and loose list items were missing from the preview
+- The quick switcher could open a different note than the one shown, and search in Trash could open the wrong note
+- Backups, trash, restore, and drafts had counting and collision bugs that could lose track of notes
+- Typing the same letter over itself marked the note changed and saved it again
+- The current find match now stands out, and its counter is exact
+- Composition text (Persian, Chinese, Japanese) now shows in the find and replace fields while typing
+- Messages no longer claim success when an action failed
+- Opening Folio a second time no longer un-maximizes the window
+- Cut keeps the text when the clipboard refuses it
+- Many smaller fixes across the editor, search, folders, and dialogs
+
 ## [2.0.2] - 2026-12-12
 
 A deep bug-fix and efficiency release: crashes hunted down, typing made exact, and the app now does no work when nothing is happening.
