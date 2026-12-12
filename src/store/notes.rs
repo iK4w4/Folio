@@ -13,7 +13,9 @@ use crate::model::names::{
     MAX_CONTENT_BYTES, created_moment_from_name, generated_name, is_safe_bare_md_name, md_stem,
     sanitize_bare_md_name, stem_fitting,
 };
-use crate::model::notes::{Note, collect_notes, moment_of, note_from_path, read_note_file};
+use crate::model::notes::{
+    Note, collect_notes, moment_of, name_taken_in_dir, note_from_path, read_note_file,
+};
 use crate::model::registries;
 use crate::model::time::Moment;
 use crate::store::Store;
@@ -246,13 +248,13 @@ impl Store {
             {
                 continue;
             }
-            if new_path.exists() {
+            if name_taken_in_dir(&dest_dir, &disk_name) {
                 let stem = md_stem(&disk_name);
                 let mut suffix = "_moved.md".to_string();
                 let mut candidate_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
                 let mut candidate = dest_dir.join(&candidate_name);
                 let mut n = 0u32;
-                while candidate.exists() {
+                while name_taken_in_dir(&dest_dir, &candidate_name) {
                     n += 1;
                     suffix = format!("_moved_{n}.md");
                     candidate_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
@@ -298,20 +300,41 @@ impl Store {
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
-        if !folder.is_empty()
-            && crate::model::names::clean_folder_name(folder).as_deref() != Some(folder)
+        if folder.eq_ignore_ascii_case("root")
+            || (!folder.is_empty()
+                && crate::model::names::clean_folder_name(folder).as_deref() != Some(folder))
         {
             return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
         }
         let _guard = self.lock_registry();
-        if !self.note_exists_anywhere(file_name) {
-            return Err(Error::new(Kind::NotFound, "Note not found."));
-        }
+        // The pin is keyed by the copy that is actually there, in
+        // the folder named: a name that lives only in another
+        // folder (or in Trash under another folder) is not this
+        // note, and pinning it would pin nothing the scan shows.
+        let (pin_folder, pin_name) = match self.locate_in_folder(folder, file_name) {
+            Some((path, label)) => (
+                label,
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(file_name)
+                    .to_string(),
+            ),
+            None if self
+                .read_trash_entries()
+                .iter()
+                .any(|e| e.file_name == file_name && e.folder == folder)
+                && self.trash_dir().join(file_name).is_file() =>
+            {
+                (folder.to_string(), file_name.to_string())
+            }
+            None => return Err(Error::new(Kind::NotFound, "Note not found.")),
+        };
         let mut pins = registries::read_pins(&self.pins_path());
         if pinned {
-            pins.insert(registries::pin_key(folder, file_name));
+            pins.insert(registries::pin_key(&pin_folder, &pin_name));
         } else {
-            pins.remove(&registries::pin_key(folder, file_name));
+            pins.remove(&registries::pin_key(&pin_folder, &pin_name));
+            pins.remove(&pin_name);
             pins.remove(file_name);
         }
         registries::write_pins(&self.pins_path(), &pins)?;
@@ -366,6 +389,9 @@ impl Store {
         self.note_written(&dest, &read_note_file(&dest).content);
         self.mark_changed();
         let metadata = fs::metadata(&dest).ok();
+        // The pin moved with the name; read it back so the
+        // returned note does not report itself unpinned.
+        let pins = registries::read_pins(&self.pins_path());
         Ok(note_from_path(
             &dest,
             &target_name,
@@ -376,21 +402,29 @@ impl Store {
     }
 
     pub(crate) fn export_path_for(dir: &Path, file_name: &str, content: &str) -> PathBuf {
+        // A name is free only when nothing sits there; a file is
+        // reused only when it is readable and holds exactly this
+        // content — an unreadable or oversized file reads as
+        // empty, and must never be reused for an empty note.
+        let reusable = |candidate: &Path| {
+            let read = read_note_file(candidate);
+            read.load_error.is_none() && read.content == content
+        };
         let candidate = dir.join(file_name);
-        if !candidate.exists() {
+        if candidate.symlink_metadata().is_err() {
             return candidate;
         }
-        if crate::model::notes::read_note_content(&candidate) == content {
+        if reusable(&candidate) {
             return candidate;
         }
         let stem = md_stem(file_name);
         let mut n = 1u32;
         loop {
             let candidate = dir.join(format!("{stem}_{n}.md"));
-            if !candidate.exists() {
+            if candidate.symlink_metadata().is_err() {
                 return candidate;
             }
-            if crate::model::notes::read_note_content(&candidate) == content {
+            if reusable(&candidate) {
                 return candidate;
             }
             if n == u32::MAX {
@@ -457,7 +491,7 @@ mod tests {
         bytes.extend_from_slice(&[0xFF, 0xFE, 0x80]);
         bytes.extend_from_slice(b" world");
         fs::write(&path, &bytes).unwrap();
-        let content = crate::model::notes::read_note_content(&path);
+        let content = read_note_file(&path).content;
         assert!(content.starts_with("hello "), "{content:?}");
         assert!(content.ends_with(" world"), "{content:?}");
         assert!(!content.is_empty());
@@ -768,5 +802,51 @@ mod tests {
         store.mark_changed();
         assert!(store.flush_backup(None).is_err());
         assert!(!store.backup_path().exists());
+    }
+
+    #[test]
+    fn toggle_pin_needs_the_copy_in_the_named_folder() {
+        let scratch = Scratch::new("pin-wrong-folder");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "pin copy").unwrap();
+        assert!(store.create_folder("elsewhere").unwrap());
+        assert!(
+            store
+                .toggle_pin("elsewhere", &note.file_name, true)
+                .is_err(),
+            "the note does not live in that folder"
+        );
+        assert!(store.toggle_pin("Root", &note.file_name, true).is_err());
+        assert!(store.toggle_pin("", &note.file_name, true).unwrap());
+    }
+
+    #[test]
+    fn move_notes_keeps_identity_collisions_apart() {
+        let scratch = Scratch::new("move-identity");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("destfolder").unwrap());
+        fs::write(
+            store.notes_dir().join("destfolder").join("Café.md"),
+            "IN FOLDER",
+        )
+        .unwrap();
+        fs::write(store.notes_dir().join("cafe\u{301}.md"), "IN ROOT").unwrap();
+        assert!(
+            store
+                .move_notes(
+                    &[(String::new(), "cafe\u{301}.md".to_string())],
+                    "destfolder"
+                )
+                .unwrap()
+        );
+        let notes = store.scan_notes().unwrap();
+        let moved: Vec<_> = notes.iter().filter(|n| n.content == "IN ROOT").collect();
+        assert_eq!(moved.len(), 1);
+        assert!(
+            moved[0].file_name.contains("_moved"),
+            "identity collision must suffix: {}",
+            moved[0].file_name
+        );
+        assert!(moved[0].load_error.is_none(), "{:?}", moved[0].load_error);
     }
 }
