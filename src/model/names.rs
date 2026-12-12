@@ -50,6 +50,8 @@ pub fn is_reserved_device_name(base: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -100,7 +102,7 @@ pub fn clean_folder_name(raw: &str) -> Option<String> {
     if is_reserved_device_name(cleaned.split('.').next().unwrap_or("")) {
         return None;
     }
-    if cleaned.chars().count() > 100 {
+    if cleaned.chars().count() > 100 || cleaned.len() > 255 {
         return None;
     }
     Some(cleaned)
@@ -137,6 +139,11 @@ pub fn validate_folder_name(raw: &str) -> Option<String> {
     }
     if name.chars().count() > 100 {
         return Some("Folder names cannot be longer than 100 characters.".to_string());
+    }
+    // One path component holds at most 255 bytes, however few
+    // characters that is in a wide script.
+    if name.len() > 255 {
+        return Some("That folder name is too long.".to_string());
     }
     let base = name.split('.').next().unwrap_or("");
     if is_reserved_device_name(base) {
@@ -471,6 +478,19 @@ mod tests {
         // usable folder name looks like once cleaned.
         assert_eq!(clean_folder_name(" Work ").as_deref(), Some("Work"));
         assert_eq!(clean_folder_name("CON"), None);
+    }
+
+    #[test]
+    fn console_device_names_and_wide_folder_names_are_refused() {
+        assert!(!is_safe_bare_md_name("CONIN$.md"));
+        assert!(!is_safe_bare_md_name("conout$.md"));
+        assert!(validate_folder_name("CONIN$").is_some());
+        // 86 three-byte characters pass the character cap and
+        // still cannot be one path component.
+        let wide = "あ".repeat(86);
+        assert!(validate_folder_name(&wide).is_some());
+        assert_eq!(clean_folder_name(&wide), None);
+        assert!(validate_folder_name(&"あ".repeat(85)).is_none());
     }
 
     #[test]
