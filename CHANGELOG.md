@@ -5,6 +5,43 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-12
+
+A deep bug-fix and efficiency release: crashes hunted down, typing made exact, and the app now does no work when nothing is happening.
+
+### Added
+- Emoji from the emoji panel (Win+.) now type into the note
+
+### Changed
+- No more hard colour jumps: the open note, the Folders button, Preferences pages, colour themes and choice buttons ease into a soft accent tint instead of switching to a solid fill or a strong ring
+- The open note's shadow is short and soft, note titles keep one weight when chosen so they never jump in width, and secondary text is a calm grey
+- The left column sits on one grid: search and the button row share one height and corner, cards have even padding and rounder corners
+- Backups run in the background instead of freezing the window, and after a failure they wait a minute before retrying, saying so once
+- An idle window does no drawing work until something changes
+- Find matches, word counts and tags are worked out once per change of the text instead of every frame, and a keystroke no longer copies the whole note
+- Cut and paste are their own undo steps instead of merging with the typing around them
+- Pictures in a note are only opened from inside the notes folder, so a note can never point Windows at a network share
+
+### Fixed
+- A crash anywhere in the window no longer closes Folio and loses unsaved text; it is logged and Folio keeps running
+- Notes with an HTML entity at the end of a link, or non-English text right after an HTML tag, crashed the preview
+- Replace and Replace All lost text when matches touched each other: replacing `ab` in `abab` now gives two replacements, not one
+- Text finished with an input method (Persian, Chinese, Japanese) went into the note even while you were typing in search, find, or a dialog; it now goes where you are typing, and a half-typed word is finished in place before a click moves the caret
+- An input method's half-typed text could stay on screen after it was finished or cancelled
+- Right-clicking a word marked as misspelled right after an edit could crash, and spelling marks went stale after an edit that kept the note's length the same
+- The view now follows the caret when typing, pasting, undoing, and with Ctrl+End, Ctrl+Home and every other key that moves it
+- Notes saved with Windows line endings (Notepad's default) showed every line double-spaced
+- Clicking the right half of an emoji or an accented letter put the caret inside it
+- Ctrl+Right, Ctrl+Delete and double-click stopped in the middle of a letter with marks or a zero-width joiner (common in Persian)
+- Alt+Down left the caret at the wrong column, and moving lines broke Windows line endings
+- Shift+Tab with nothing selected did nothing at the start of a line
+- A click right after the note changed could crash
+- A malformed `%` escape in a picture path could crash the preview
+- A backup file with a broken line count could crash restore
+- File names like `CON .md` slipped past the reserved-name check
+- The cards after the first eight stayed faded after the list animation
+- The tilt wheel scrolled up and down
+
 ## [2.0.1] - 2026-12-12
 
 An alignment and bug-fix release. Everything that was off by a little — caret, text, icons, cards, dialogs — now sits where it should, at every zoom.
