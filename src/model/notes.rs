@@ -95,8 +95,16 @@ pub(crate) fn moment_of(time: SystemTime) -> Moment {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(since) => Moment::from_unix(since.as_secs() as i64, since.subsec_nanos() / 100),
         Err(before) => {
+            // Before the epoch the fraction counts back from the
+            // whole second below: half a second before is
+            // -1 second plus half, not 0 plus half.
             let since = before.duration();
-            Moment::from_unix(-(since.as_secs() as i64), since.subsec_nanos() / 100)
+            let units = since.subsec_nanos() / 100;
+            if units == 0 {
+                Moment::from_unix(-(since.as_secs() as i64), 0)
+            } else {
+                Moment::from_unix(-(since.as_secs() as i64) - 1, 10_000_000 - units)
+            }
         }
     }
 }
@@ -115,16 +123,20 @@ pub(crate) struct NoteRead {
 /// comes back flagged `unreadable` with an empty body, never as a
 /// silently empty note.
 pub(crate) fn read_note_file(path: &Path) -> NoteRead {
-    let size_bytes = match fs::metadata(path) {
+    use std::io::Read;
+    let unreadable = |size_bytes| NoteRead {
+        content: String::new(),
+        load_error: Some("unreadable".to_string()),
+        needs_transcode: false,
+        size_bytes,
+    };
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return unreadable(0),
+    };
+    let size_bytes = match file.metadata() {
         Ok(meta) => meta.len(),
-        Err(_) => {
-            return NoteRead {
-                content: String::new(),
-                load_error: Some("unreadable".to_string()),
-                needs_transcode: false,
-                size_bytes: 0,
-            };
-        }
+        Err(_) => return unreadable(0),
     };
     if size_bytes > MAX_CONTENT_BYTES as u64 {
         return NoteRead {
@@ -134,8 +146,22 @@ pub(crate) fn read_note_file(path: &Path) -> NoteRead {
             size_bytes,
         };
     }
-    match fs::read(path) {
-        Ok(bytes) => {
+    // Read at most one byte past the cap from the open handle, so
+    // a file that grows between the measure and the read is
+    // flagged, never read whole.
+    let mut bytes = Vec::new();
+    match file
+        .by_ref()
+        .take(MAX_CONTENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) if bytes.len() > MAX_CONTENT_BYTES => NoteRead {
+            content: String::new(),
+            load_error: Some("too_large".to_string()),
+            needs_transcode: false,
+            size_bytes: size_bytes.max(bytes.len() as u64),
+        },
+        Ok(_) => {
             let (content, needs_transcode) = decode_note_bytes(&bytes);
             NoteRead {
                 content,
@@ -144,22 +170,28 @@ pub(crate) fn read_note_file(path: &Path) -> NoteRead {
                 size_bytes,
             }
         }
-        Err(_) => NoteRead {
-            content: String::new(),
-            load_error: Some("unreadable".to_string()),
-            needs_transcode: false,
-            size_bytes,
-        },
+        Err(_) => unreadable(size_bytes),
     }
 }
 
-/// Just the decoded content of a file, with no size guard; empty
-/// when unreadable. For export comparisons and the like.
-pub(crate) fn read_note_content(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => decode_note_bytes(&bytes).0,
-        Err(_) => String::new(),
+/// Is `file_name` taken in `dir`, by identity (case and
+/// normalisation) or by anything at all sitting at that exact
+/// path — a folder, a broken link, a file of another kind?
+pub(crate) fn name_taken_in_dir(dir: &Path, file_name: &str) -> bool {
+    if dir.join(file_name).symlink_metadata().is_ok() {
+        return true;
     }
+    let wanted = name_identity(file_name);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name_identity(name) == wanted
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Build one Note from a `.md` file on disk. The caller has checked
@@ -319,8 +351,8 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
     Ok(notes)
 }
 
-/// The bare names of every `.md` file in Notes (root and one level
-/// of subfolders), lowercased, without reading bodies.
+/// The identity keys of every `.md` file in Notes (root and one
+/// level of subfolders), without reading bodies.
 pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
     if let Ok(entries) = fs::read_dir(notes_dir) {
@@ -331,7 +363,7 @@ pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
             }
             if path.is_file() && has_md_extension(&path) {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    names.insert(name.to_lowercase());
+                    names.insert(name_identity(name));
                 }
             } else if path.is_dir()
                 && let Ok(subs) = fs::read_dir(&path)
@@ -345,7 +377,7 @@ pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
                         && has_md_extension(&sub_path)
                         && let Some(name) = sub_path.file_name().and_then(|n| n.to_str())
                     {
-                        names.insert(name.to_lowercase());
+                        names.insert(name_identity(name));
                     }
                 }
             }
@@ -354,7 +386,7 @@ pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
     names
 }
 
-/// The bare names of every `.md` file in Trash, lowercased.
+/// The identity keys of every `.md` file in Trash.
 pub(crate) fn list_trash_names(trash_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
     if let Ok(entries) = fs::read_dir(trash_dir) {
@@ -367,20 +399,20 @@ pub(crate) fn list_trash_names(trash_dir: &Path) -> HashSet<String> {
                 && has_md_extension(&path)
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
-                names.insert(name.to_lowercase());
+                names.insert(name_identity(name));
             }
         }
     }
     names
 }
 
-/// Lowercased bare names of every note anywhere in Notes except
+/// Identity keys of every note anywhere in Notes except
 /// inside `except_dir`, a direct child of Notes.
 pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
     let except_name = except_dir
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase());
+        .map(|n| name_identity(&n.to_string_lossy()));
     if let Ok(entries) = fs::read_dir(notes_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -389,10 +421,10 @@ pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<
             }
             if path.is_file() && has_md_extension(&path) {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    names.insert(name.to_lowercase());
+                    names.insert(name_identity(name));
                 }
             } else if path.is_dir() {
-                let dir_name = entry.file_name().to_string_lossy().to_lowercase();
+                let dir_name = name_identity(&entry.file_name().to_string_lossy());
                 if Some(dir_name.as_str()) == except_name.as_deref() {
                     continue;
                 }
@@ -406,7 +438,7 @@ pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<
                             && has_md_extension(&sub_path)
                             && let Some(name) = sub_path.file_name().and_then(|n| n.to_str())
                         {
-                            names.insert(name.to_lowercase());
+                            names.insert(name_identity(name));
                         }
                     }
                 }
@@ -414,4 +446,30 @@ pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+    use std::time::Duration;
+
+    #[test]
+    fn a_moment_before_the_epoch_keeps_its_fraction() {
+        let half_before = SystemTime::UNIX_EPOCH - Duration::from_millis(500);
+        assert_eq!(moment_of(half_before).to_unix(), (-1, 5_000_000));
+        let exact = SystemTime::UNIX_EPOCH - Duration::from_secs(3);
+        assert_eq!(moment_of(exact).to_unix(), (-3, 0));
+    }
+
+    #[test]
+    fn identity_collisions_count_as_taken() {
+        let scratch = Scratch::new("name-taken");
+        fs::write(scratch.path().join("Café.md"), "x").unwrap();
+        assert!(name_taken_in_dir(scratch.path(), "cafe\u{301}.MD"));
+        assert!(!name_taken_in_dir(scratch.path(), "other.md"));
+        // A folder sitting at the exact path is taken too.
+        fs::create_dir(scratch.path().join("blocked.md")).unwrap();
+        assert!(name_taken_in_dir(scratch.path(), "blocked.md"));
+    }
 }
