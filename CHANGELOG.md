@@ -7,58 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - 2026-12-12
 
-Folio is rewritten in Rust from the ground up: one portable file, the same
-notes, the same folders, the same look. A Folio folder from 1.1.0 opens
-exactly as it is, and still opens in 1.1.0 afterwards.
+Folio is rewritten in Rust from the ground up: one portable file, the same notes, the same folders, the same look. A Folio folder from 1.1.0 opens exactly as it is, and still opens in 1.1.0 afterwards. Every file next to the program keeps its name and format, the sixteen palettes and liquid glass look are unchanged, and it is still fully offline.
 
-### Kept identical
+### Added
+- Gentle motion: dialogs, menus, cards and panes fade and slide in, hover states ease instead of snapping, and all motion follows Windows' "Show animations" setting and costs nothing when idle
+- Line numbers that keep word wrap on
+- Notes saved in older text formats are read with the right characters in Western, Turkish, Hebrew and Russian pages as well as Persian and Arabic ones
+- The keyboard help lists every binding
 
-- Every file next to the program keeps its name and format: notes, folders,
-  Trash, Drafts, History, settings, pins, and the `All Notes.txt` backup
-  with its integrity check
-- The sixteen palettes in dark and light, glassiness, zoom, and the liquid
-  glass look
-- Edit, Split and Preview, focus mode, quick switcher, search with phrases,
-  exclusions and typo tolerance, find and replace, previous versions, crash
-  recovery, live updates, and every keyboard shortcut
-- Persian, Arabic, Hebrew, CJK and emoji notes shape and edit correctly,
-  including mixed right-to-left and left-to-right lines
-- Fully offline: no accounts, no cloud, no tracking, no network calls
-
-### Improved
-
-- One portable native program, written entirely in Rust
-- Gentle motion: dialogs, menus, cards and panes fade and slide in, hover
-  states ease instead of snapping, and all motion follows Windows'
-  "Show animations" setting and costs nothing when idle
-- Large libraries open and search without stalling typing; only the note
-  cards on screen are drawn, and typing stays smooth in large notes
-- The preview keeps working on very large notes instead of pausing, and
-  pictures in it are scaled with a high-quality filter
-- Line numbers no longer turn wrapping off
-- Notes saved in older text formats are read with the right characters,
-  in Western, Turkish, Hebrew and Russian pages as well as Persian and
-  Arabic ones
-- Preferences is four short pages instead of one long scroll, with real
-  switches and sliders that drag properly, and the keyboard help lists
-  every binding
-- Buttons act on release, as Windows' own do, and sliding off before
-  letting go cancels
-- The window opens centred and sized to the screen, fills the work area
-  exactly when maximized, and takes the keyboard when it opens
-- Plain words everywhere: errors say what happened and what to do, and
-  counts read "1 word" and "4 notes"
-
-### Changed on purpose
-
+### Changed
+- One portable native program, written entirely in Rust — 2.8 MB, no web view inside
+- Preferences is four short pages instead of one long scroll, with real switches and sliders
+- Buttons act on release, as Windows' own do, and sliding off before letting go cancels
+- The window opens centred and sized to the screen, fills the work area exactly when maximized, and takes the keyboard when it opens
 - Confirming buttons all read CONFIRM
 - "Download .md file" writes into Downloads itself and says where
 - Copy with nothing selected no longer copies the whole note
-- The pin and No-folder icons take their colour from the palette, so they
-  stay visible on pale cards
-- Settings live only in `settings.json` and its previous copy; there is no
-  second hidden copy
+- The pin and No-folder icons take their colour from the palette, so they stay visible on pale cards
+- Settings live only in `settings.json` and its previous copy; there is no second hidden copy
 - Animated pictures in the preview show their first frame
+- Plain words everywhere: errors say what happened and what to do, and counts read "1 word" and "4 notes"
+
+### Fixed
+- Large libraries no longer stall typing when opening and searching; only the note cards on screen are drawn, and typing stays smooth in large notes
+- The preview keeps working on very large notes instead of pausing, and pictures in it are scaled with a high-quality filter
+- Sliders in Preferences drag properly
 
 ## [1.1.0] - 2026-11-28
 
