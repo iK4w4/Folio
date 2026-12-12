@@ -249,7 +249,11 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
 /// What a background job handed back.
 enum Done {
     Backup(std::result::Result<String, String>),
+    /// The whole toast to show, already worded by the job that ran.
     Export(std::result::Result<String, String>),
+    /// Restoring from the backup: its message is a sentence, not a
+    /// path, and the note list must be re-read when it lands.
+    RestoreBackup(std::result::Result<String, String>),
 }
 
 /// A slider being dragged: the act, and the track geometry captured at
@@ -714,7 +718,11 @@ impl Events for App {
                         self.open_launch_arg(arg, &cwd);
                     }
                     unsafe {
-                        let _ = ShowWindow(window.0, SW_RESTORE);
+                        // Only a minimized window is restored: SW_RESTORE
+                        // on a maximized one would shrink it back.
+                        if IsIconic(window.0).as_bool() {
+                            let _ = ShowWindow(window.0, SW_RESTORE);
+                        }
                         let _ = SetForegroundWindow(window.0);
                     }
                     self.ask_frame();
@@ -1009,8 +1017,16 @@ impl App {
                     }
                     self.backup_retry_at = Some(Instant::now() + Duration::from_secs(60));
                 }
-                Done::Export(Ok(path)) => self.toast(format!("Exported to {path}")),
+                Done::Export(Ok(message)) => self.toast(message),
                 Done::Export(Err(error)) => self.toast(format!("Export failed — {error}")),
+                Done::RestoreBackup(Ok(message)) => {
+                    self.actions().refresh();
+                    self.open_dialog(Dialog::Notice {
+                        title: "Restore from Backup".into(),
+                        message,
+                    });
+                }
+                Done::RestoreBackup(Err(error)) => self.toast(format!("Restore failed — {error}")),
             }
             redraw = true;
         }
@@ -1034,6 +1050,7 @@ impl App {
         // every tick, so a still window draws twice a second at most.
         if self.state.focus == Focus::Editor
             && self.state.dialog.is_none()
+            && self.state.menu.is_none()
             && self.caret_phase() != self.caret_shown
         {
             redraw = true;
@@ -1138,6 +1155,11 @@ impl App {
             Some(Dialog::Versions { .. }) => Some((6, 0)),
             Some(Dialog::FolderForm { .. }) => Some((7, 0)),
         };
+        if self.state.dialog.is_some() {
+            // A notice can arrive from a background job while a menu
+            // is open; the dialog is modal, so the menu goes.
+            self.state.menu = None;
+        }
         if dialog_key != self.dialog_seen {
             self.dialog_seen = dialog_key;
             self.state.dialog_scroll = 0.0;
@@ -1231,10 +1253,14 @@ impl App {
             render::frame_layout(Rect::new(0.0, 0.0, points.x, points.y), &self.state, zoom);
         let caret_on = self.focused && self.caret_since.elapsed().as_millis() % 1060 < 530;
         self.caret_shown = caret_on;
-        // The IME composition, drawn inline by the editor while it
-        // lasts. Only in the editor: that is where its commit lands.
-        let composition = (self.ime.is_composing() && self.state.focus == Focus::Editor)
-            .then(|| (self.ime.text().to_string(), self.ime.cursor()));
+        // The IME composition, drawn inline while it lasts, in
+        // whichever field has the keyboard: editor, find, or replace.
+        let composition = (self.ime.is_composing()
+            && matches!(
+                self.state.focus,
+                Focus::Editor | Focus::Find | Focus::Replace
+            ))
+        .then(|| (self.ime.text().to_string(), self.ime.cursor()));
         let mut scene_regions: Vec<render::ScrollRegion> = Vec::new();
         let mut menu_views: Vec<dialogs::ScrollView> = Vec::new();
         let mut dialog_view: Option<dialogs::ScrollView> = None;
@@ -1242,7 +1268,9 @@ impl App {
         let mut hits = Hits::new();
         let mut dlg_acts: Vec<DlgHit> = Vec::new();
         // Scene.
-        let surface = self.surface.as_ref().unwrap();
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
         let drawn = surface.draw(gfx, |context| {
             unsafe {
                 context.SetTransform(&Matrix3x2::scale(k, k));
@@ -1878,7 +1906,10 @@ impl App {
             // outside the track; the Slider math clamps it.
             self.continue_slider_drag();
         } else if self.mouse_down && self.dragging_scroll.is_some() {
-            let drag = self.dragging_scroll.unwrap();
+            let Some(drag) = self.dragging_scroll else {
+                self.ask_frame();
+                return;
+            };
             let scroll = scroll_from(drag.viewport, drag.max, drag.start_offset);
             let offset = scroll.drag_offset(
                 drag.start_offset,
@@ -2047,11 +2078,13 @@ impl App {
                 if let Some(dest) = self.drop_folder(self.mouse) {
                     if dest != folder {
                         self.actions().move_note(&folder, &name, &dest);
-                        self.toast(if dest.is_empty() {
-                            "Moved to No folder".to_string()
-                        } else {
-                            format!("Moved to {dest}")
-                        });
+                        if self.state.dialog.is_none() {
+                            self.toast(if dest.is_empty() {
+                                "Moved to No folder".to_string()
+                            } else {
+                                format!("Moved to {dest}")
+                            });
+                        }
                     }
                 }
             }
@@ -2073,7 +2106,10 @@ impl App {
                 match hit {
                     Hit::ScopeFolder(name) => return Some(name.clone()),
                     Hit::ScopeNoFolder => return Some(String::new()),
-                    Hit::ScopeAll => return Some(String::new()),
+                    // "All notes" is a view, not a folder: dropping
+                    // there must not quietly un-folder the note (the
+                    // "No folder" row is the way to do that).
+                    Hit::ScopeAll => {}
                     _ => {}
                 }
             }
@@ -2123,6 +2159,15 @@ impl App {
                 .collect();
             for (viewport, max, submenu) in views.into_iter().rev() {
                 if viewport.contains(p) {
+                    // The wheel takes over from the keyboard row:
+                    // the painter reveals the active row every
+                    // frame, which would snap this scroll back.
+                    if let Some(menu) = &mut self.state.menu {
+                        menu.active = None;
+                        if let Some(sub) = &mut menu.submenu {
+                            sub.active = None;
+                        }
+                    }
                     let target = ScrollTarget::Menu { submenu };
                     let offset = (self.scroll_offset(target) - step).clamp(0.0, max.max(0.0));
                     self.set_scroll_offset(target, offset);
@@ -2133,6 +2178,25 @@ impl App {
             return;
         }
         if self.state.dialog.is_some() {
+            if let Some(Dialog::QuickSwitcher { query, active }) = self.state.dialog.clone() {
+                // The switcher scrolls by its active row, so the
+                // wheel moves that row (a notch is one row).
+                let picks = dialogs::quick_results(&self.state, &query);
+                if !picks.is_empty() && delta != 0.0 {
+                    let rows = delta.abs().ceil() as usize;
+                    let next = if delta > 0.0 {
+                        active.saturating_sub(rows)
+                    } else {
+                        (active + rows).min(picks.len() - 1)
+                    };
+                    self.state.dialog = Some(Dialog::QuickSwitcher {
+                        query,
+                        active: next,
+                    });
+                }
+                self.ask_frame();
+                return;
+            }
             if let Some(view) = &self.dialog_scroll_view {
                 let max = view.max.max(0.0);
                 // Anywhere over the modal dialog scrolls its page.
@@ -2234,9 +2298,20 @@ impl App {
                 );
             },
             Hit::Close => self.close(window),
-            Hit::NewNote | Hit::EmptyAction => {
+            Hit::NewNote => {
                 self.actions().new_note();
                 self.state.focus = Focus::Editor;
+            }
+            Hit::EmptyAction => {
+                // The empty state's button is "Search all notes"
+                // while a search in one scope found nothing, and
+                // "New note" otherwise (see render::draw_empty).
+                if !self.state.search_applied.trim().is_empty() && self.state.scope != Scope::All {
+                    self.actions().set_scope(Scope::All);
+                } else {
+                    self.actions().new_note();
+                    self.state.focus = Focus::Editor;
+                }
             }
             Hit::Shortcuts => self.open_dialog(Dialog::Shortcuts),
             Hit::Preferences => self.open_dialog(Dialog::Preferences { page: 0 }),
@@ -2811,8 +2886,8 @@ impl App {
                 },
                 MenuAction::CopyMarkdown,
             ) => {
+                // copy_markdown toasts only when the clipboard took it.
                 self.actions().copy_markdown(folder, file_name);
-                self.toast("Markdown copied");
             }
             (
                 MenuKind::Note {
@@ -2826,8 +2901,8 @@ impl App {
                 },
                 MenuAction::DownloadNote,
             ) => {
+                // download_note toasts the path, or notices the failure.
                 self.actions().download_note(folder, file_name);
-                self.toast("Downloaded to your Downloads folder");
             }
             (
                 MenuKind::Note {
@@ -2837,7 +2912,9 @@ impl App {
             ) => self.confirm_trash(folder.clone(), file_name.clone()),
             (MenuKind::Note { file_name, .. }, MenuAction::RestoreNote) => {
                 self.actions().restore_note(file_name);
-                self.toast("Note restored");
+                if self.state.dialog.is_none() {
+                    self.toast("Note restored");
+                }
             }
             (MenuKind::Note { file_name, .. }, MenuAction::DeleteForever) => {
                 self.open_dialog(Dialog::Confirm(Confirm {
@@ -3001,14 +3078,6 @@ impl App {
                 self.state.settings.theme = if dark { "dark".into() } else { "light".into() };
                 self.mark_settings_dirty();
             }
-            DlgAct::Zoom(zoom) => {
-                self.state.settings.zoom = zoom.clamp(90, 150);
-                self.mark_settings_dirty();
-            }
-            DlgAct::Glassiness(value) => {
-                self.state.settings.glassiness = value.clamp(0, 100);
-                self.mark_settings_dirty();
-            }
             DlgAct::Toggle(kind) => {
                 match kind {
                     ToggleKind::UiBold => {
@@ -3023,11 +3092,6 @@ impl App {
                         self.state.settings.line_numbers = !self.state.settings.line_numbers
                     }
                 }
-                self.mark_settings_dirty();
-            }
-            DlgAct::EditorSize(size) => {
-                self.state.settings.editor_font_size = size.clamp(12, 26);
-                self.cache.lines.clear();
                 self.mark_settings_dirty();
             }
             DlgAct::EditorFont(family) => {
@@ -3050,7 +3114,7 @@ impl App {
                     Done::Export(
                         store
                             .save_backup_copy(shell::documents_dir().as_deref())
-                            .map(|p| p.display().to_string())
+                            .map(|p| format!("Backup copy saved to {}", p.display()))
                             .map_err(|e| e.to_string()),
                     )
                 });
@@ -3064,20 +3128,32 @@ impl App {
                 self.jobs.push(receiver);
             }
             DlgAct::OpenDataFolder => {
-                shell::open_folder(&self.folder);
+                if !shell::open_folder(&self.folder) {
+                    self.toast("Could not open the data folder");
+                }
             }
             DlgAct::Support => {
-                shell::open_url("https://t.me/AskKawaBot");
+                if !shell::open_url("https://t.me/AskKawaBot") {
+                    self.toast("Could not open Telegram — support is @AskKawaBot");
+                }
             }
             DlgAct::Github => {
-                shell::open_url("https://github.com/iK4w4/Folio");
+                if !shell::open_url("https://github.com/iK4w4/Folio") {
+                    self.toast("Could not open GitHub");
+                }
             }
             DlgAct::QuickPick(index) => {
                 if let Some(Dialog::QuickSwitcher { query, .. }) = &self.state.dialog {
-                    let picks = actions::quick_picks(&self.state, query);
-                    if let Some((folder, name)) = picks.get(index).cloned() {
+                    // The same ranking the switcher drew its rows
+                    // from, so the row clicked is the note opened.
+                    let picks = dialogs::quick_results(&self.state, query);
+                    if let Some(note) = picks
+                        .get(index)
+                        .and_then(|&i| self.state.notes.get(i))
+                        .map(|note| (note.folder.clone(), note.file_name.clone()))
+                    {
                         self.close_dialog();
-                        self.actions().select(folder, name, true);
+                        self.actions().select(note.0, note.1, true);
                         self.state.focus = Focus::Editor;
                     }
                 }
@@ -3128,6 +3204,11 @@ impl App {
             // Folder form confirm.
             if matches!(self.state.dialog, Some(Dialog::FolderForm { .. })) {
                 let name = self.state.folder_name.trim().to_string();
+                if name.is_empty() {
+                    // The CONFIRM button is disabled then; Enter
+                    // and a click on it do nothing either.
+                    return;
+                }
                 match self.actions().create_folder(&name) {
                     Ok(()) => {
                         self.close_dialog();
@@ -3145,19 +3226,27 @@ impl App {
         match confirm.action {
             ConfirmAction::TrashNote { folder, file_name } => {
                 self.actions().trash_note(&folder, &file_name);
-                self.toast("Moved to Trash");
+                if self.state.dialog.is_none() {
+                    self.toast("Moved to Trash");
+                }
             }
             ConfirmAction::DeleteForever { file_name } => {
                 self.actions().delete_forever(&file_name);
-                self.toast("Deleted forever");
+                if self.state.dialog.is_none() {
+                    self.toast("Deleted forever");
+                }
             }
             ConfirmAction::EmptyTrash => {
                 self.actions().empty_trash();
-                self.toast("Trash emptied");
+                if self.state.dialog.is_none() {
+                    self.toast("Trash emptied");
+                }
             }
             ConfirmAction::DeleteFolder { name } => {
                 self.actions().delete_folder(&name);
-                self.toast("Folder moved to Trash");
+                if self.state.dialog.is_none() {
+                    self.toast("Folder moved to Trash");
+                }
             }
             ConfirmAction::RenameFolder { name } => {
                 let new_name = confirm.input.unwrap_or_default();
@@ -3171,9 +3260,9 @@ impl App {
             }
             ConfirmAction::RestoreBackup => {
                 let store = self.store.clone();
-                let receiver = self
-                    .pool
-                    .run(move || Done::Export(store.restore_backup().map_err(|e| e.to_string())));
+                let receiver = self.pool.run(move || {
+                    Done::RestoreBackup(store.restore_backup().map_err(|e| e.to_string()))
+                });
                 self.jobs.push(receiver);
                 self.toast("Restoring from backup…");
             }
@@ -3270,6 +3359,9 @@ impl App {
     }
 
     fn undo(&mut self) {
+        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+            return;
+        }
         let mut done = false;
         if let Some(session) = self.state.session() {
             if let Some((text, caret)) = session.history.undo() {
@@ -3290,6 +3382,9 @@ impl App {
     }
 
     fn redo(&mut self) {
+        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+            return;
+        }
         let mut done = false;
         if let Some(session) = self.state.session() {
             if let Some((text, caret)) = session.history.redo() {
@@ -3316,7 +3411,12 @@ impl App {
             }
         });
         if let Some(text) = selected {
-            clipboard::set_text(&text);
+            if !clipboard::set_text(&text) {
+                // The clipboard refused: deleting now would lose
+                // the text outright.
+                self.toast("Could not copy — nothing was cut");
+                return;
+            }
             // Cut is its own undo step, never merged with typing.
             self.edit_kind(crate::model::history::Kind::Delete, true, |session| {
                 session.buffer.delete_selection();
@@ -3781,7 +3881,9 @@ impl App {
                     if let Some(note) = self.state.trash.first() {
                         let name = note.file_name.clone();
                         self.actions().restore_note(&name);
-                        self.toast("Note restored");
+                        if self.state.dialog.is_none() {
+                            self.toast("Note restored");
+                        }
                     }
                     self.ask_frame();
                     return true;
@@ -3883,66 +3985,83 @@ impl App {
     }
 
     fn menu_key(&mut self, vk: u32, shift: bool) -> bool {
+        let _ = shift;
         let Some(menu) = &mut self.state.menu else {
             return false;
         };
-        let count = menu.items.iter().filter(|i| i.label != "-").count();
-        let _ = count;
+        // While the submenu is open the keys belong to it: Down
+        // used to keep walking the parent menu behind it, and
+        // Enter re-picked the submenu row, so "Move to Folder"
+        // could never be finished from the keyboard.
+        let in_submenu = menu.submenu.is_some();
         match vk {
             0x1B => {
                 // Esc closes one layer
-                if menu.submenu.is_some() {
+                if in_submenu {
                     menu.submenu = None;
                 } else {
                     self.state.menu = None;
                 }
             }
-            0x28 => {
-                // Down
-                let next = next_menu_index(menu, 1);
-                menu.active = Some(next);
-            }
-            0x26 => {
-                // Up
-                let next = next_menu_index(menu, -1);
-                menu.active = Some(next);
-            }
-            0x24 => menu.active = Some(first_menu_index(menu)),
-            0x23 => menu.active = Some(last_menu_index(menu)),
-            0x22 => {
-                // PageDown: ten rows on.
-                for _ in 0..10 {
-                    let next = next_menu_index(menu, 1);
-                    menu.active = Some(next);
-                }
-            }
-            0x21 => {
-                for _ in 0..10 {
-                    let next = next_menu_index(menu, -1);
-                    menu.active = Some(next);
+            0x28 | 0x26 | 0x24 | 0x23 | 0x22 | 0x21 => {
+                let target: &mut Menu = match menu.submenu.as_deref_mut() {
+                    Some(submenu) => submenu,
+                    None => menu,
+                };
+                match vk {
+                    0x28 => target.active = Some(next_menu_index(target, 1)),
+                    0x26 => target.active = Some(next_menu_index(target, -1)),
+                    0x24 => target.active = Some(first_menu_index(target)),
+                    0x23 => target.active = Some(last_menu_index(target)),
+                    0x22 => {
+                        // PageDown: ten rows on.
+                        for _ in 0..10 {
+                            target.active = Some(next_menu_index(target, 1));
+                        }
+                    }
+                    _ => {
+                        for _ in 0..10 {
+                            target.active = Some(next_menu_index(target, -1));
+                        }
+                    }
                 }
             }
             0x27 => {
-                // Right opens submenu
-                if let Some(active) = menu.active {
-                    if menu
-                        .items
-                        .get(active)
-                        .is_some_and(|i| i.action == MenuAction::Submenu)
-                    {
-                        let snapshot = menu.clone();
-                        self.open_move_submenu(&snapshot);
+                // Right opens the submenu and lands on its first row.
+                if !in_submenu {
+                    if let Some(active) = menu.active {
+                        if menu
+                            .items
+                            .get(active)
+                            .is_some_and(|i| i.action == MenuAction::Submenu)
+                        {
+                            let snapshot = menu.clone();
+                            self.open_move_submenu(&snapshot);
+                            if let Some(submenu) = self
+                                .state
+                                .menu
+                                .as_mut()
+                                .and_then(|menu| menu.submenu.as_deref_mut())
+                            {
+                                submenu.active = Some(first_menu_index(submenu));
+                            }
+                        }
                     }
                 }
             }
             0x25 => {
-                // Left closes submenu
+                // Left closes the submenu, back to the parent row.
                 menu.submenu = None;
             }
             0x0D | 0x20 => {
-                // Enter / Space
-                if let Some(active) = menu.active {
-                    self.menu_pick(active, false);
+                // Enter / Space picks from the menu the keys are in.
+                let active = if in_submenu {
+                    menu.submenu.as_ref().and_then(|submenu| submenu.active)
+                } else {
+                    menu.active
+                };
+                if let Some(active) = active {
+                    self.menu_pick(active, in_submenu);
                     return true;
                 }
             }
@@ -3952,7 +4071,6 @@ impl App {
             }
             _ => return false,
         }
-        let _ = shift;
         self.reveal_menu_active();
         self.ask_frame();
         true
@@ -3963,16 +4081,21 @@ impl App {
         let Some(menu) = &self.state.menu else {
             return;
         };
-        let Some(active) = menu.active else {
+        let in_submenu = menu.submenu.is_some();
+        let target: &Menu = match menu.submenu.as_deref() {
+            Some(submenu) => submenu,
+            None => menu,
+        };
+        let Some(active) = target.active else {
             return;
         };
         let zoom = self.zoom();
         let row_h = 34.0 * zoom;
-        let content_h = menu.items.len() as f32 * row_h;
+        let content_h = target.items.len() as f32 * row_h;
         let view_h = self
             .menu_scroll_views
             .iter()
-            .find(|v| !v.submenu)
+            .find(|v| v.submenu == in_submenu)
             .map(|v| v.viewport.height)
             // No frame yet: the menu caps at the window minus its 8-point
             // margins, and its viewport is that minus 6 points of padding
@@ -3981,13 +4104,16 @@ impl App {
         let max = self
             .menu_scroll_views
             .iter()
-            .find(|v| !v.submenu)
+            .find(|v| v.submenu == in_submenu)
             .map(|v| v.max.max(0.0))
             .unwrap_or_else(|| (content_h - view_h).max(0.0));
-        let scroll = Scroll::new(Rect::new(0.0, 0.0, 0.0, view_h), content_h, menu.scroll);
+        let scroll = Scroll::new(Rect::new(0.0, 0.0, 0.0, view_h), content_h, target.scroll);
         let offset = scroll.reveal(active as f32 * row_h, row_h).clamp(0.0, max);
         if let Some(menu) = &mut self.state.menu {
-            menu.scroll = offset;
+            match menu.submenu.as_deref_mut() {
+                Some(submenu) => submenu.scroll = offset,
+                None => menu.scroll = offset,
+            }
         }
     }
 
@@ -4043,9 +4169,6 @@ impl App {
             DlgAct::Palette(_) => Some(1),
             DlgAct::Mode(_) => Some(2),
             DlgAct::EditorFont(_) => Some(3),
-            DlgAct::Zoom(_) => Some(4),
-            DlgAct::Glassiness(_) => Some(5),
-            DlgAct::EditorSize(_) => Some(6),
             _ => None,
         }
     }
@@ -4132,7 +4255,9 @@ impl App {
                     _ => SliderKey::PageDown,
                 };
                 if on_slider {
-                    let hit = focused.unwrap();
+                    let Some(hit) = focused else {
+                        return true;
+                    };
                     let (rect, act) = (hit.rect, hit.act);
                     if let Some(slider) = slider_for(&act, rect, self.zoom()) {
                         let value = slider.key_value(self.slider_value(&act), key);
@@ -4187,7 +4312,7 @@ impl App {
                 0x1B => self.close_dialog(),
                 0x28 | 0x22 => {
                     // Down / PageDown through the picks.
-                    let picks = actions::quick_picks(&self.state, &query);
+                    let picks = dialogs::quick_results(&self.state, &query);
                     let step = if vk == 0x22 { 10 } else { 1 };
                     let next = (active + step).min(picks.len().saturating_sub(1));
                     self.state.dialog = Some(Dialog::QuickSwitcher {
@@ -4356,8 +4481,16 @@ impl App {
             }
             0x0D => {
                 let visible = actions::visible_indices(&self.state);
+                // The indices are into the trash pool in Trash
+                // scope, the notes pool otherwise — the same pool
+                // the list drew from.
+                let pool = if self.state.scope == Scope::Trash {
+                    &self.state.trash
+                } else {
+                    &self.state.notes
+                };
                 if let Some(&first) = visible.first() {
-                    let note = &self.state.notes[first];
+                    let note = &pool[first];
                     let (folder, name) = (note.folder.clone(), note.file_name.clone());
                     self.actions().select(folder, name, true);
                     self.state.focus = Focus::Editor;
@@ -4469,15 +4602,27 @@ impl App {
             return;
         }
         if self.state.menu.is_some() {
-            // Type-ahead in menus.
+            // Type-ahead in menus: the menu the keys are in,
+            // skipping separators and disabled rows, cycling past
+            // the current row so a repeated letter walks its rows.
             if let Some(menu) = &mut self.state.menu {
                 let needle = ch.to_lowercase().to_string();
-                if let Some(index) = menu
-                    .items
-                    .iter()
-                    .position(|i| i.label.to_lowercase().starts_with(&needle))
-                {
-                    menu.active = Some(index);
+                let target: &mut Menu = match menu.submenu.as_deref_mut() {
+                    Some(submenu) => submenu,
+                    None => menu,
+                };
+                let count = target.items.len();
+                let start = target.active.map_or(0, |active| active + 1);
+                for step in 0..count {
+                    let index = (start + step) % count.max(1);
+                    let item = &target.items[index];
+                    if item.label != "-"
+                        && !item.disabled
+                        && item.label.to_lowercase().starts_with(&needle)
+                    {
+                        target.active = Some(index);
+                        break;
+                    }
                 }
             }
             self.reveal_menu_active();
@@ -4631,9 +4776,19 @@ impl App {
                     return true;
                 } // K
                 0x53 => {
-                    // S save now
+                    // S save now. Say so only when it saved: a
+                    // failed save keeps the session dirty (and
+                    // raises its banner), a trashed or read-only
+                    // note saves nothing.
                     self.actions().flush_current();
-                    self.toast("Saved");
+                    let saved = self.state.scope != Scope::Trash
+                        && self
+                            .state
+                            .session()
+                            .is_some_and(|s| !s.read_only() && !s.dirty());
+                    if saved {
+                        self.toast("Saved");
+                    }
                     return true;
                 }
                 0x44 => {
@@ -4926,7 +5081,12 @@ impl App {
         let Some((start, _, _, _)) = top_row else {
             return;
         };
-        let line = content[..*start].matches('\n').count() + 1;
+        // Rows are from the last frame; an edit since must not
+        // slice past the new text or mid-character.
+        let Some(head) = content.get(..*start) else {
+            return;
+        };
+        let line = head.matches('\n').count() + 1;
         let target = self
             .cache
             .preview_blocks
