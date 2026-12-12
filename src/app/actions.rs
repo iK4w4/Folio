@@ -559,3 +559,66 @@ pub fn quick_picks(state: &State, query: &str) -> Vec<(String, String)> {
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.into_iter().take(12).map(|(_, _, id)| id).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::notes::Note;
+    use crate::model::settings::Settings;
+    use crate::model::time::Moment;
+
+    fn note(name: &str, created: u64, modified: u64) -> Note {
+        Note {
+            folder: String::new(),
+            file_name: name.to_string(),
+            content: String::new(),
+            created_at: String::new(),
+            modified_at: String::new(),
+            created: Moment(created),
+            modified: Moment(modified),
+            pinned: false,
+            size_bytes: 0,
+            content_hash: String::new(),
+            load_error: None,
+            name_valid: true,
+            needs_transcode: false,
+            trashed_at: None,
+        }
+    }
+
+    fn order(sort: Sort, notes: Vec<Note>) -> Vec<String> {
+        let mut state = State::new(Settings::default());
+        state.sort = sort;
+        state.notes = notes;
+        visible_indices(&state)
+            .into_iter()
+            .map(|i| state.notes[i].file_name.clone())
+            .collect()
+    }
+
+    // Created is creation order, newest first, and editing a note
+    // does not move it: the card's date label is the modified
+    // time, so a just-edited older note sits below a newer empty
+    // one whose label reads older. That is 1.1.0's behaviour too
+    // (App.tsx sort, NotesList modified label) — the list stays
+    // still while a note is being worked on.
+    #[test]
+    fn created_sort_ignores_edits() {
+        let notes = vec![note("edited.md", 100, 900), note("empty.md", 200, 200)];
+        assert_eq!(
+            order(Sort::Created, notes.clone()),
+            ["empty.md", "edited.md"]
+        );
+        assert_eq!(order(Sort::Newest, notes), ["edited.md", "empty.md"]);
+    }
+
+    #[test]
+    fn created_sort_ties_break_by_file_name() {
+        // Creation times come from the file name's second, so
+        // notes made in the same second tie; the name decides,
+        // never the modified time (which would move notes while
+        // they are edited).
+        let notes = vec![note("b.md", 100, 900), note("a.md", 100, 100)];
+        assert_eq!(order(Sort::Created, notes), ["a.md", "b.md"]);
+    }
+}
