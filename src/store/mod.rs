@@ -180,6 +180,13 @@ impl Store {
             .mark_changed();
     }
 
+    pub(crate) fn tally_restore(&self, signature: &str, not_landed: usize) {
+        self.guard
+            .lock()
+            .unwrap_or_else(|taken| taken.into_inner())
+            .tally_restore(signature, not_landed);
+    }
+
     pub(crate) fn mark_deletions(&self, deleted: usize) {
         self.guard
             .lock()
@@ -230,9 +237,23 @@ impl Store {
         if trimmed.eq_ignore_ascii_case("root") {
             return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
         }
-        let clean = clean_folder_name(folder)
+        // The label must already be a clean folder name: cleaning
+        // strips path characters, and resolving "a/b" to the
+        // folder "ab" would silently move notes to a folder the
+        // caller never named.
+        let clean = clean_folder_name(trimmed)
+            .filter(|clean| clean == trimmed)
             .ok_or_else(|| Error::new(Kind::InvalidName, "Invalid folder name"))?;
         let mut dir = notes_dir.join(&clean);
+        // A link at the exact path is refused even when it points
+        // nowhere: `exists` follows it and says no, and creating
+        // the folder would then create its target, outside Notes.
+        if dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
+        }
         if !dir.exists()
             && let Ok(entries) = fs::read_dir(&notes_dir)
         {
@@ -419,12 +440,6 @@ impl Store {
         }
     }
 
-    pub(crate) fn note_exists_anywhere(&self, file_name: &str) -> bool {
-        is_safe_bare_md_name(file_name)
-            && (self.find_note_path(file_name).is_some()
-                || self.trash_dir().join(file_name).is_file())
-    }
-
     // -----------------------------------------------------------------
     // Pins following notes
     // -----------------------------------------------------------------
@@ -524,10 +539,15 @@ impl Store {
     /// Both copies unreadable is an error, never a silent reset.
     pub fn load_settings(&self) -> Result<(Settings, bool)> {
         let main = self.root.join("settings.json");
-        let main_exists = main.exists();
+        // An empty main file is a missing one, not a corrupt one:
+        // nothing was ever written to it.
+        let main_data = registries::read_text_lossy(&main);
+        let main_exists = main_data
+            .as_deref()
+            .is_some_and(|data| !data.trim().is_empty());
         if main_exists
-            && let Some(data) = registries::read_text_lossy(&main)
-            && let Some(settings) = Settings::from_json(&data)
+            && let Some(data) = &main_data
+            && let Some(settings) = Settings::from_json(data)
         {
             return Ok((settings, false));
         }
@@ -592,16 +612,19 @@ impl Store {
     ) -> Result<usize> {
         let backup_path = self.backup_path();
         {
-            let mut guard = self.guard.lock().unwrap_or_else(|t| t.into_inner());
-            if backup_path.exists() {
-                if let Some(text) = registries::read_text_lossy(&backup_path)
-                    && let Some(count) = backup::total_notes(&text)
-                {
-                    guard.set_baseline(Some(count));
-                }
-            } else {
-                guard.set_baseline(None);
-            }
+            // Seed from the backup on disk, or from the previous
+            // generation when the newest is missing or its header
+            // is unreadable: a rewrite that died after rotating
+            // the old file away must not drop the guard's floor.
+            let count = [backup_path.clone(), self.previous_backup_path()]
+                .iter()
+                .find_map(|path| {
+                    registries::read_text_lossy(path).and_then(|text| backup::total_notes(&text))
+                });
+            self.guard
+                .lock()
+                .unwrap_or_else(|t| t.into_inner())
+                .set_baseline(count);
         }
         let (count, heal_log) = {
             let mut guard = self.guard.lock().unwrap_or_else(|t| t.into_inner());
@@ -788,7 +811,7 @@ impl Store {
                 let trashed =
                     trashed_names.get_or_insert_with(|| list_trash_names(&self.trash_dir()));
                 if self.find_note_path(&note_name).is_some()
-                    || trashed.contains(&note_name.to_lowercase())
+                    || trashed.contains(&name_identity(&note_name))
                 {
                     continue;
                 }
@@ -813,7 +836,7 @@ impl Store {
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(".tmp-"))
+                .is_some_and(atomic::is_temp_name)
             {
                 continue;
             }
