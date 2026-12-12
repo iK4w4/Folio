@@ -84,6 +84,9 @@ thread_local! {
     static BUSY: Cell<u32> = const { Cell::new(0) };
     /// Messages that came while the owner was busy.
     static PARKED: RefCell<VecDeque<(HWND, u32, WPARAM, LPARAM)>> = const { RefCell::new(VecDeque::new()) };
+    /// The smallest size, in points; scaled by the window's own
+    /// screen when Windows asks, so moving to a denser screen does
+    /// not shrink the minimum in points.
     static MIN_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static EXIT: Cell<i32> = const { Cell::new(0) };
 }
@@ -231,13 +234,11 @@ pub fn quit(code: i32) {
 /// Open the window and run the message loop until the window closes.
 pub fn run(options: &Options, events: &mut dyn Events) -> Result<i32> {
     register()?;
-    let units = dpi_of_primary();
-    MIN_SIZE.with(|min| {
-        min.set((
-            scale(options.min_width, units),
-            scale(options.min_height, units),
-        ))
-    });
+    EXIT.with(|exit| exit.set(0));
+    MIN_SIZE.with(|min| min.set((options.min_width, options.min_height)));
+    // The window opens on the screen the pointer is on, sized for
+    // that screen's density — not the primary screen's.
+    let units = dpi_of_cursor_screen();
 
     // Messages that come while the window is being made reach the owner;
     // `opened` itself has the owner to itself.
@@ -369,13 +370,15 @@ fn first_place(width: i32, height: i32) -> RECT {
     }
 }
 
-fn dpi_of_primary() -> u32 {
+fn dpi_of_cursor_screen() -> u32 {
     let (mut x, mut y) = (96u32, 96u32);
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
     }
-    x
+    if x == 0 { 96 } else { x }
 }
 
 /// The width of the invisible border by which a mouse can drag a window's
@@ -504,9 +507,10 @@ unsafe extern "system" fn procedure(
             }
             WM_GETMINMAXINFO => {
                 let (width, height) = MIN_SIZE.with(|min| min.get());
+                let units = dpi(Window(hwnd));
                 (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: width,
-                    y: height,
+                    x: scale(width, units),
+                    y: scale(height, units),
                 };
                 LRESULT(0)
             }
