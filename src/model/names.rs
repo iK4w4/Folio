@@ -42,6 +42,8 @@ pub fn name_identity(file_name: &str) -> String {
 /// LPT1-9), with or without an extension already stripped? The
 /// superscript forms COM¹ and kin are reserved too.
 pub fn is_reserved_device_name(base: &str) -> bool {
+    // Windows ignores trailing spaces and dots, so `CON ` is `CON`.
+    let base = base.trim_end_matches([' ', '.']);
     matches!(
         props::to_uppercase(base).as_str(),
         "CON"
@@ -441,6 +443,13 @@ mod tests {
         assert!(!is_safe_bare_md_name("con.md"));
         assert!(!is_safe_bare_md_name("NUL.txt.md"));
         assert!(is_safe_bare_md_name("concert.md"));
+        // A space before the dot does not save it: Windows trims
+        // trailing spaces off each component, so `CON .foo.md` is
+        // still the console device.
+        assert!(!is_safe_bare_md_name("CON .foo.md"));
+        assert!(!is_safe_bare_md_name("con .md"));
+        assert!(validate_folder_name("CON .foo").is_some());
+        assert_eq!(clean_folder_name("CON .foo"), None);
     }
 
     #[test]
