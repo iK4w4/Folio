@@ -15,15 +15,31 @@ use crate::unicode::props;
 /// Decode raw note bytes into text. Returns the text and whether
 /// the file uses an older format that a save should rewrite.
 pub fn decode_note_bytes(bytes: &[u8]) -> (String, bool) {
+    // UTF-32 first: its little-endian mark starts with the UTF-16
+    // mark, so the shorter check would read it as UTF-16 garbage.
+    if let Some(text) = decode_utf32(bytes) {
+        return (text, true);
+    }
     if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
             let (text, _, _) = encoding.decode(bytes);
             return (text.into_owned(), true);
         }
-        // UTF-8 byte-order mark: strip it and read the rest as
-        // UTF-8, lossily, so one stray bad byte still shows its text.
+        // UTF-8 byte-order mark: strip it and read the rest. A
+        // body that is not UTF-8 under the mark is a legacy page
+        // with a mark stuck on, and reads as that page, flagged.
         let body = &bytes[bom_len..];
-        return (String::from_utf8_lossy(body).into_owned(), false);
+        if let Ok(text) = std::str::from_utf8(body) {
+            return (text.to_string(), false);
+        }
+        let (text, _) = decode_note_bytes(body);
+        return (text, true);
+    }
+    // UTF-16 with no mark: valid UTF-8 only because every second
+    // byte is a NUL. The NULs give it away.
+    if let Some(encoding) = sniff_utf16_without_bom(bytes) {
+        let (text, _, _) = encoding.decode(bytes);
+        return (text.into_owned(), true);
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return (text.to_string(), false);
@@ -31,6 +47,64 @@ pub fn decode_note_bytes(bytes: &[u8]) -> (String, bool) {
     let encoding = choose_legacy_encoding(bytes);
     let (text, _, _) = encoding.decode(bytes);
     (text.into_owned(), true)
+}
+
+/// UTF-32 with its byte-order mark, decoded scalar by scalar.
+/// `None` when the mark is not there.
+fn decode_utf32(bytes: &[u8]) -> Option<String> {
+    let (body, little_endian) = match bytes.strip_prefix(&[0xFF, 0xFE, 0, 0]) {
+        Some(body) => (body, true),
+        None => (bytes.strip_prefix(&[0, 0, 0xFE, 0xFF])?, false),
+    };
+    let mut text = String::new();
+    for chunk in body.chunks(4) {
+        if chunk.len() < 4 {
+            text.push('\u{fffd}');
+            break;
+        }
+        let value = if little_endian {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        text.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+    }
+    Some(text)
+}
+
+/// The UTF-16 flavour of a markless file, when the NUL bytes sit
+/// on one side of every pair the way Latin text in UTF-16 puts
+/// them. Conservative: a real note with stray NULs keeps its
+/// UTF-8 reading.
+fn sniff_utf16_without_bom(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    if bytes.len() < 8 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let pairs = bytes.len() / 2;
+    let (mut nul_even, mut nul_odd, mut text_even, mut text_odd) = (0, 0, 0, 0);
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == 0 {
+            if i % 2 == 0 {
+                nul_even += 1;
+            } else {
+                nul_odd += 1;
+            }
+        } else if byte >= 0x20 {
+            if i % 2 == 0 {
+                text_even += 1;
+            } else {
+                text_odd += 1;
+            }
+        }
+    }
+    // Little-endian Latin: text on the even bytes, NULs on the odd.
+    if nul_odd * 10 >= pairs * 9 && nul_even == 0 && text_even * 2 >= pairs {
+        return Some(encoding_rs::UTF_16LE);
+    }
+    if nul_even * 10 >= pairs * 9 && nul_odd == 0 && text_odd * 2 >= pairs {
+        return Some(encoding_rs::UTF_16BE);
+    }
+    None
 }
 
 /// One legacy candidate: its encoding and the letters its language
@@ -293,6 +367,37 @@ mod tests {
         let (decoded, needs_transcode) = decode_note_bytes(&bytes);
         assert_eq!(decoded, "سلام");
         assert!(needs_transcode);
+    }
+
+    #[test]
+    fn decode_utf32_and_markless_utf16() {
+        let text = "Hello سلام";
+        let mut le32 = vec![0xFF, 0xFE, 0, 0];
+        for c in text.chars() {
+            le32.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+        assert_eq!(decode_note_bytes(&le32), (text.to_string(), true));
+        let mut be32 = vec![0, 0, 0xFE, 0xFF];
+        for c in text.chars() {
+            be32.extend_from_slice(&(c as u32).to_be_bytes());
+        }
+        assert_eq!(decode_note_bytes(&be32), (text.to_string(), true));
+        // No mark at all: the NULs on one side give it away.
+        let plain = "a plain note with no mark";
+        let mut le16 = Vec::new();
+        for unit in plain.encode_utf16() {
+            le16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_note_bytes(&le16), (plain.to_string(), true));
+        let mut be16 = Vec::new();
+        for unit in plain.encode_utf16() {
+            be16.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_note_bytes(&be16), (plain.to_string(), true));
+        // A UTF-8 mark stuck on legacy bytes still reads the page.
+        let mut marked = vec![0xEF, 0xBB, 0xBF];
+        marked.extend_from_slice(&[0xD3, 0xE1, 0xC7, 0xE3]);
+        assert_eq!(decode_note_bytes(&marked), ("سلام".to_string(), true));
     }
 
     #[test]
