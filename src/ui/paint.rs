@@ -10,7 +10,7 @@
 use windows::core::Result;
 
 use crate::sys::draw::{Color, Painter};
-use crate::ui::geom::{Point, Rect};
+use crate::ui::geom::{Point, Rect, hairline_centre};
 
 /// A CSS `box-shadow`: the surface's silhouette, moved, blurred and grown.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +61,29 @@ pub struct Style {
 }
 
 impl Style {
+    /// This style at app `zoom`: radius and every shadow length scale,
+    /// so a panel's corners and shadow grow with the panel. The border
+    /// and inner lines stay one point — they are hairlines, not layout.
+    ///
+    /// The recipes below are written at zoom 1 (radius 18, shadow
+    /// `0 12 40`); a caller that draws at another zoom must scale the
+    /// style, exactly as it scales the rectangle. (Accent/ghost take
+    /// their radius from the caller, who already scales it — scaling
+    /// those styles again would double-count the radius.)
+    pub fn scaled(mut self, zoom: f32) -> Style {
+        let zoom = zoom.max(0.0);
+        // A pill stays a pill: 999 scaled is still clamped by the
+        // painter to half the short side.
+        self.radius *= zoom;
+        for shadow in &mut self.shadows {
+            shadow.dx *= zoom;
+            shadow.dy *= zoom;
+            shadow.blur *= zoom;
+            shadow.spread *= zoom;
+        }
+        self
+    }
+
     fn base(fill: Fill, radius: f32) -> Style {
         Style {
             fill,
@@ -194,6 +217,15 @@ impl Style {
     }
 }
 
+/// The centreline of a surface's one-point border: inset half a point
+/// so the stroke spans exactly `[rect edge, rect edge + 1]`, with the
+/// corner radius shrunk by the same half point so the border's outer
+/// corner is concentric with the fill's. A radius under half a point
+/// (a square surface) stays square instead of going negative.
+fn border_geometry(rect: Rect, radius: f32) -> (Rect, f32) {
+    (rect.inset(0.5), (radius - 0.5).max(0.0))
+}
+
 /// Draw one surface: its shadows, fill, border and inner lines.
 pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
     if rect.is_empty() {
@@ -206,31 +238,60 @@ pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
         Fill::Solid(color) => painter.fill_rounded(rect, style.radius, color)?,
         Fill::Gradient(from, to) => painter.fill_gradient_135(rect, style.radius, from, to)?,
     }
+    let (border_rect, border_radius) = border_geometry(rect, style.radius);
     if let Some(border) = style.border {
-        painter.stroke_rounded(rect.inset(0.5), style.radius - 0.5, 1.0, border)?;
+        painter.stroke_rounded(border_rect, border_radius, 1.0, border)?;
     }
     if let Some(highlight) = style.highlight {
         // The stroke follows the corners; the clip keeps only the part that
         // lies in the top pixel row, which is what an inset line is.
-        painter.clip(Rect::new(rect.x, rect.y, rect.width, 1.0));
-        painter.stroke_rounded(rect.inset(0.5), style.radius - 0.5, 1.0, highlight)?;
+        painter.clip(Rect::new(rect.x, rect.y, rect.width, rect.height.min(1.0)));
+        painter.stroke_rounded(border_rect, border_radius, 1.0, highlight)?;
         painter.unclip();
     }
     if let Some(shade) = style.shade {
-        painter.clip(Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0));
-        painter.stroke_rounded(rect.inset(0.5), style.radius - 0.5, 1.0, shade)?;
+        let shade_h = rect.height.min(1.0);
+        painter.clip(Rect::new(
+            rect.x,
+            rect.bottom() - shade_h,
+            rect.width,
+            shade_h,
+        ));
+        painter.stroke_rounded(border_rect, border_radius, 1.0, shade)?;
         painter.unclip();
     }
     Ok(())
 }
 
-/// A keyboard focus ring: 2 px, two pixels outside the surface.
-pub fn focus_ring(painter: &mut Painter, rect: Rect, radius: f32, color: Color) -> Result<()> {
-    painter.stroke_rounded(rect.inflate(3.0), radius + 3.0, 2.0, color)
+/// The centreline of the focus ring around `rect`: inflated 3 points
+/// with the radius grown by the same 3, so the ring is concentric with
+/// the surface. Stroked 2 wide it spans from 2 to 4 points outside the
+/// surface — a 2-point clear gap, then the ring.
+fn ring_geometry(rect: Rect, radius: f32) -> (Rect, f32) {
+    (rect.inflate(3.0), radius.max(0.0) + 3.0)
 }
 
-/// A divider: a hairline `height` tall.
+/// A keyboard focus ring: 2 px, two pixels outside the surface.
+pub fn focus_ring(painter: &mut Painter, rect: Rect, radius: f32, color: Color) -> Result<()> {
+    let (ring, radius) = ring_geometry(rect, radius);
+    painter.stroke_rounded(ring, radius, 2.0, color)
+}
+
+/// A divider: a hairline `height` tall. The line is centred on the
+/// nearest device pixel (from the transform in force: points to screen
+/// pixels), so it fills one pixel column instead of smearing half
+/// strength across two — separators sit at fractional x whenever the
+/// groups beside them were solved from fractional widths. Under a
+/// translated transform (an opening animation) the caller's x is used
+/// as-is; snapping there would fight the animation.
 pub fn divider(painter: &mut Painter, at: Point, height: f32, color: Color) -> Result<()> {
+    let transform = painter.transform();
+    let x = if transform.m31 == 0.0 && transform.m32 == 0.0 {
+        hairline_centre(at.x, transform.m11)
+    } else {
+        at.x
+    };
+    let at = Point::new(x, at.y);
     painter.line(at, at.offset(0.0, height), 1.0, color)
 }
 
@@ -245,6 +306,7 @@ pub fn thumb(painter: &mut Painter, rect: Rect, color: Color) -> Result<()> {
 /// can blur a shape; it keeps every edge inside the CPU path, so a
 /// machine whose effects are unavailable still gets soft shadows.
 fn shadow_of(painter: &mut Painter, rect: Rect, radius: f32, shadow: Shadow) -> Result<()> {
+    let radius = radius.max(0.0);
     let alpha = f32::from(shadow.color.a) / 255.0;
     if alpha <= 0.0 {
         return Ok(());
@@ -317,6 +379,78 @@ mod tests {
         assert_eq!(style.shadows[1].dy, 2.0);
         assert!(style.shade.is_some());
         assert!(style.border.is_some() && style.highlight.is_some());
+    }
+
+    #[test]
+    fn a_scaled_style_grows_radius_and_shadows_with_zoom() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let style = Style::panel(
+                Color::rgb(30, 58, 46),
+                Color::rgb(199, 203, 184).fade(0.16),
+                Color::rgb(199, 203, 184).fade(0.10),
+                Color::rgb(107, 127, 103).fade(0.25),
+            )
+            .scaled(zoom);
+            assert!((style.radius - 18.0 * zoom).abs() < 0.001, "z{zoom}");
+            assert!((style.shadows[0].dy - 12.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[0].blur - 40.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[1].dy - 2.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[1].blur - 8.0 * zoom).abs() < 0.001);
+        }
+        // Zoom 1 is the recipe as written.
+        let style = Style::menu(
+            Color::rgb(30, 58, 46),
+            Color::rgb(199, 203, 184),
+            Color::rgb(199, 203, 184),
+            Color::rgb(107, 127, 103),
+        )
+        .scaled(1.0);
+        assert_eq!(style.radius, 14.0);
+        assert_eq!(style.shadows[0].dy, 20.0);
+    }
+
+    #[test]
+    fn border_centreline_is_concentric_with_the_fill() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let rect = Rect::new(10.0 * zoom, 20.0 * zoom, 200.0 * zoom, 100.0 * zoom);
+            let radius = 18.0 * zoom;
+            let (border, border_radius) = border_geometry(rect, radius);
+            // Stroke spans [edge, edge + 1] on every side.
+            assert_eq!(border.left() - 0.5, rect.left());
+            assert_eq!(border.right() + 0.5, rect.right());
+            assert_eq!(border.top() - 0.5, rect.top());
+            assert_eq!(border.bottom() + 0.5, rect.bottom());
+            // Outer corner arc centre matches the fill's.
+            assert_eq!(
+                border.left() + border_radius,
+                rect.left() + radius,
+                "z{zoom}"
+            );
+            assert_eq!(border.top() + border_radius, rect.top() + radius);
+        }
+        // Square and pill surfaces stay sane.
+        assert_eq!(border_geometry(Rect::new(0.0, 0.0, 40.0, 20.0), 0.0).1, 0.0);
+        assert_eq!(
+            border_geometry(Rect::new(0.0, 0.0, 40.0, 20.0), 999.0).1,
+            998.5
+        );
+    }
+
+    #[test]
+    fn focus_ring_is_concentric_with_a_two_point_gap() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let rect = Rect::new(50.0 * zoom, 50.0 * zoom, 120.0 * zoom, 32.0 * zoom);
+            let radius = 10.0 * zoom;
+            let (ring, ring_radius) = ring_geometry(rect, radius);
+            // Centreline 3 out, stroked 2: inner edge 2 clear of the
+            // surface, outer edge 4 out, on every side.
+            assert_eq!(ring.left() - 1.0, rect.left() - 4.0);
+            assert_eq!(ring.left() + 1.0, rect.left() - 2.0);
+            assert_eq!(ring.right() + 1.0, rect.right() + 4.0);
+            assert_eq!(ring.bottom() + 1.0, rect.bottom() + 4.0);
+            assert_eq!(ring.left() + ring_radius, rect.left() + radius);
+            assert_eq!(ring.top() + ring_radius, rect.top() + radius);
+        }
     }
 
     #[test]

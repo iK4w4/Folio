@@ -4,11 +4,17 @@
 //! exactly, the rest are estimated so a 1 MB note opens at once.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::app::draw::{ButtonKind, Draw, blend, color, dim};
 use crate::app::render::Hit;
 use crate::app::state::*;
-use crate::model::markdown::{Block, BlockKind, Document, Span};
+use crate::model::caret::{
+    FontMetrics, baseline_aligned_top, baseline_offset, caret_bar, estimated_line_rows,
+    field_text_shift, fit_within, line_height, placeholder_left, squiggle_span, squiggle_step,
+    task_checkbox,
+};
+use crate::model::markdown::{Align, Block, BlockKind, Document, Span};
 use crate::model::search;
 use crate::model::stats;
 use crate::model::theme::Rgb;
@@ -22,13 +28,25 @@ use crate::ui::paint::Style;
 /// Caches that live across frames: paragraph layouts and the parsed preview.
 #[derive(Default)]
 pub struct EditorCache {
-    pub lines: HashMap<u64, Layout>,
+    pub lines: HashMap<u64, Rc<Layout>>,
+    /// Single-line layouts drawn on a shared baseline (gutter numbers,
+    /// tag chips, list markers, table cells), keyed by text and font.
+    pub labels: HashMap<u64, Rc<Layout>>,
     pub preview: Option<(String, Document)>,
     pub images: HashMap<String, Option<crate::app::Picture>>,
     pub spell: HashMap<String, Vec<(usize, usize)>>,
     /// Where the editor text stood in the last frame, for clicking.
     pub text_rect: Rect,
+    /// The laid-out rows near the viewport: (start, end, top, height).
     pub rows: Vec<(usize, usize, f32, f32)>,
+    /// The whole note's height from the last frame. `rows` holds only
+    /// the visible segment, so scroll maths must take the total from
+    /// here, never from the rows' bottom.
+    pub editor_total: f32,
+    /// Where the caret bar stood in the last frame, for telling the
+    /// IME candidate window where to open. `None` when no caret was
+    /// in the laid-out rows.
+    pub caret_rect: Option<Rect>,
     pub scroll: f32,
     pub content_len: usize,
     /// Preview blocks from the last frame: (source line, top, height).
@@ -84,6 +102,83 @@ pub fn editor_font(state: &State, zoom: f32) -> Font {
     Font::new(family, state.settings.editor_font_size as f32 * zoom)
 }
 
+/// The cache key for one laid-out editor paragraph. The family and
+/// weight are in the key: without them, switching the editor font
+/// from serif to sans at the same size kept drawing the cached serif
+/// layouts until the cache happened to clear.
+fn row_key(text: &str, width: f32, font: Font) -> u64 {
+    let extra = (width.to_bits() as u64)
+        ^ (font.size.to_bits() as u64).rotate_left(21)
+        ^ (font.family as u64) << 8
+        ^ (font.weight as u64) << 16;
+    hash_text(text, extra)
+}
+
+/// One single-line layout, from the cache when there is one. The
+/// direction is decided by the text, as everywhere else.
+fn label_layout(
+    draw: &Draw,
+    cache: Option<&mut EditorCache>,
+    text: &str,
+    font: Font,
+) -> Option<Rc<Layout>> {
+    let Some(cache) = cache else {
+        return draw
+            .text
+            .layout(text, font, 0.0, Wrap::Off, Direction::of(text))
+            .ok()
+            .map(Rc::new);
+    };
+    let key = hash_text(
+        text,
+        (font.size.to_bits() as u64).rotate_left(21)
+            ^ (font.family as u64) << 8
+            ^ (font.weight as u64) << 16,
+    );
+    if !cache.labels.contains_key(&key) {
+        if cache.labels.len() > 6000 {
+            cache.labels.clear();
+        }
+        let layout = draw
+            .text
+            .layout(text, font, 0.0, Wrap::Off, Direction::of(text))
+            .ok()?;
+        cache.labels.insert(key, Rc::new(layout));
+    }
+    cache.labels.get(&key).cloned()
+}
+
+/// Draw one line of text with its baseline on `baseline`, starting at
+/// `x`, clipped to `clip`. Returns the width drawn. This is how
+/// gutter numbers, tag chips, list markers and table cells stay on
+/// the same baseline as the text beside them: `Draw::label` centres
+/// each font's line box in a rect instead, which leaves a mono number
+/// and a sans word on different baselines in the same row.
+fn draw_baseline_label(
+    draw: &mut Draw,
+    cache: Option<&mut EditorCache>,
+    x: f32,
+    baseline: f32,
+    clip: Rect,
+    text: &str,
+    font: Font,
+    rgb: Rgb,
+) -> f32 {
+    let Some(layout) = label_layout(draw, cache, text, font) else {
+        return 0.0;
+    };
+    let (width, _) = layout.size();
+    let layout_baseline = layout.lines().first().map_or(0.0, |line| line.baseline);
+    let y = baseline_aligned_top(baseline, layout_baseline);
+    draw.painter.clip(clip);
+    if let Ok(brush) = draw.painter.brush(color(rgb)) {
+        let context = draw.painter.context();
+        layout.draw(context, x, y, &brush);
+    }
+    draw.painter.unclip();
+    width
+}
+
 /// Draw the whole editor column. Returns the pane rectangles for clicking.
 ///
 /// The column is a solved stack: banners (height from measured text),
@@ -99,7 +194,11 @@ pub fn draw_editor(
     cache: &mut EditorCache,
     caret_on: bool,
     spell_ranges: &[(usize, usize)],
+    composition: Option<(&str, usize)>,
 ) {
+    // The edit pane records the caret afresh below; in preview (or
+    // with no note) there is none to report to the IME.
+    cache.caret_rect = None;
     draw.painter.clip(column);
     let pad = draw.z(12.0);
     let width = (column.width - pad * 2.0).max(0.0);
@@ -153,10 +252,10 @@ pub fn draw_editor(
     // Command bar.
     let header = Rect::new(left, y, width, header_h);
     draw.panel(header);
-    draw_command_bar(draw, state, header, hits, in_trash, session);
+    draw_command_bar(draw, cache, state, header, hits, in_trash, session);
     y = header.bottom() + gap;
     if show_tags {
-        draw_tags(draw, &tags, Rect::new(left, y, width, draw.z(22.0)));
+        draw_tags(draw, cache, &tags, Rect::new(left, y, width, draw.z(22.0)));
         y += tags_h;
     }
     // Formatting toolbar: always present so the panes never jump between
@@ -168,7 +267,7 @@ pub fn draw_editor(
     if state.find_open {
         let bar = Rect::new(left, y, width, find_h);
         draw.panel(bar);
-        draw_find_bar(draw, state, bar, hits, content);
+        draw_find_bar(draw, cache, state, bar, hits, content, caret_on);
         y = bar.bottom() + gap;
     }
     // Panes take the rest, solved with a floor of zero.
@@ -215,6 +314,7 @@ pub fn draw_editor(
                 caret_on,
                 spell_ranges,
                 content,
+                composition,
             );
             draw_preview_pane(draw, state, preview, hits, cache, content);
         }
@@ -227,6 +327,7 @@ pub fn draw_editor(
             caret_on,
             spell_ranges,
             content,
+            composition,
         ),
     }
     if fading {
@@ -276,7 +377,7 @@ fn draw_banner(
     let cap = (column.height * 0.4).max(draw.z(48.0));
     let height = (content_h + draw.z(16.0)).clamp(draw.z(44.0), cap);
     let rect = Rect::new(left, y, width, height);
-    draw.surface(
+    draw.surface_scaled(
         rect,
         &Style::dialog(
             color(t.glass_strong),
@@ -341,6 +442,7 @@ fn draw_banner(
 /// collapses; it is the collapse target.
 fn draw_command_bar(
     draw: &mut Draw,
+    cache: &mut EditorCache,
     state: &State,
     header: Rect,
     hits: &mut Vec<(Rect, Hit)>,
@@ -454,7 +556,11 @@ fn draw_command_bar(
         );
         let chevron = folder_w >= draw.z(96.0);
         let label_w = (folder_w - draw.z(30.0) - if chevron { draw.z(20.0) } else { 0.0 }).max(0.0);
-        draw.label(
+        draw_baseline_label(
+            draw,
+            Some(cache),
+            folder_btn.left() + draw.z(30.0),
+            folder_btn.top() + folder_btn.height / 2.0 + draw.z(12.0) * 0.69 / 2.0,
             Rect::new(
                 folder_btn.left() + draw.z(30.0),
                 folder_btn.top(),
@@ -570,7 +676,11 @@ fn draw_command_bar(
                     ),
                     fg,
                 );
-                draw.label(
+                draw_baseline_label(
+                    draw,
+                    Some(cache),
+                    x + draw.z(20.0),
+                    seg.top() + seg.height / 2.0 + draw.z(11.0) * 0.69 / 2.0,
                     Rect::new(
                         x + draw.z(20.0),
                         seg.top(),
@@ -706,9 +816,17 @@ fn draw_command_bar(
 
 /// Tags row: chips measured and clipped to the row, with a `+N` chip for
 /// the tags that do not fit instead of painting past the edge.
-fn draw_tags(draw: &mut Draw, tags: &[String], row: Rect) {
+fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rect) {
     let t = draw.theme;
-    draw.label(
+    // One baseline for the heading and the chips: the row's centre
+    // plus half a cap height, so the sans heading and the mono chips
+    // sit on the same line instead of each centring its own line box.
+    let baseline = row.top() + row.height / 2.0 + draw.z(11.0) * 0.69 / 2.0;
+    draw_baseline_label(
+        draw,
+        Some(cache),
+        row.left(),
+        baseline,
         Rect::new(row.left(), row.top(), draw.z(36.0), row.height),
         "Tags",
         draw.font(11.0),
@@ -763,7 +881,11 @@ fn draw_tags(draw: &mut Draw, tags: &[String], row: Rect) {
     for (label, w) in chips {
         let chip = Rect::new(tx, row.top(), *w, row.height);
         draw.surface(chip, &Style::chip(color(t.glass), color(t.glass_border)));
-        draw.label(
+        draw_baseline_label(
+            draw,
+            Some(cache),
+            chip.left() + draw.z(10.0),
+            baseline,
             Rect::new(
                 chip.left() + draw.z(10.0),
                 chip.top(),
@@ -858,7 +980,7 @@ fn draw_toolbar(
         }
         match tool {
             None => {
-                draw.divider_v(tx + draw.z(4.0), ty + draw.z(6.0), draw.z(16.0));
+                draw.divider_v(tx + draw.z(5.0), ty + draw.z(6.0), draw.z(16.0));
                 tx += draw.z(14.0);
             }
             Some(icon) => {
@@ -939,7 +1061,11 @@ fn draw_no_note(draw: &mut Draw, column: Rect, hits: &mut Vec<(Rect, Hit)>) {
     let title = "No Note Selected";
     let title_font = draw.font_weight(16.0, Weight::Bold);
     let title_w = draw.measure(title, title_font).min(block.width);
-    draw.label(
+    draw_baseline_label(
+        draw,
+        None,
+        cx - title_w / 2.0,
+        tile.bottom() + draw.z(18.0) + draw.z(12.0) + draw.z(16.0) * 0.69 / 2.0,
         Rect::new(
             cx - title_w / 2.0,
             tile.bottom() + draw.z(18.0),
@@ -985,7 +1111,24 @@ fn find_bar_height(draw: &Draw, width: f32) -> f32 {
     }
 }
 
-fn find_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, focused: bool) {
+/// One find/replace field. The placeholder, the typed text and the
+/// caret share one baseline; only the placeholder shifts right, by
+/// the caret and its gap, so the caret stands clear before it as in
+/// the editor and the dialog fields. The caret is the editor's bar
+/// centred on the boundary after the last
+/// character. The fields are append-only, so the caret is always at
+/// the end; text wider than the field shifts left so that end (and
+/// the caret) stays visible instead of being clipped away. The old
+/// field drew no caret at all — only the border ring said it had the
+/// keyboard.
+fn find_field(
+    draw: &mut Draw,
+    rect: Rect,
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    caret_on: bool,
+) {
     let t = draw.theme;
     let _ = draw
         .painter
@@ -1000,19 +1143,74 @@ fn find_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, focuse
         (rect.width - draw.z(20.0)).max(0.0),
         rect.height,
     );
-    if text.is_empty() {
-        draw.label(inner, placeholder, draw.font(12.0), t.faint);
+    let font = draw.font(12.0);
+    let shown = if text.is_empty() { placeholder } else { text };
+    let rgb = if text.is_empty() { t.faint } else { t.text };
+    let Some(layout) = label_layout(draw, None, shown, font) else {
+        return;
+    };
+    let (text_w, text_h) = layout.size();
+    let rtl = Direction::of(shown) == Direction::RightToLeft;
+    // Right-to-left text starts at the field's right edge, as
+    // `Draw::label` placed it; either way an overflowing field shifts
+    // so the end of the text stays in view.
+    let shift = field_text_shift(text_w, inner.width);
+    let x = if rtl && shift == 0.0 {
+        inner.right() - text_w
+    } else if text.is_empty() {
+        placeholder_left(inner.left(), draw.zoom) - shift
     } else {
-        draw.label(inner, text, draw.font(12.0), t.text);
+        inner.left() - shift
+    };
+    // Cap-height centred in the field, so the words' optical centre
+    // is the field's centre and lines up with the icon and counter
+    // beside it. Line-box centring sat the text low, because the
+    // ascent is much larger than the descent.
+    let cap = draw
+        .text
+        .font_metrics(font)
+        .map_or(font.size * 0.69, |m| m.cap_height);
+    let baseline = inner.top() + inner.height / 2.0 + cap / 2.0;
+    let layout_baseline = layout.lines().first().map_or(text_h * 0.8, |l| l.baseline);
+    let y = baseline_aligned_top(baseline, layout_baseline);
+    draw.painter.clip(inner);
+    if let Ok(brush) = draw.painter.brush(color(rgb)) {
+        let context = draw.painter.context();
+        layout.draw(context, x, y, &brush);
     }
+    if focused && caret_on {
+        // The boundary after the last character, from the layout
+        // itself, so right-to-left text puts the caret at its left
+        // end where typing continues. For an empty field the boundary
+        // is the typed-text origin, clear before the shifted
+        // placeholder.
+        let boundary = if text.is_empty() {
+            inner.left()
+        } else {
+            let end16 = text.encode_utf16().count() as u32;
+            layout.caret(end16).map_or(inner.right(), |c| x + c.x)
+        };
+        let metrics = draw
+            .text
+            .font_metrics(font)
+            .unwrap_or_else(|| FontMetrics::fallback(font.size));
+        let bar = caret_bar(boundary, baseline, font.size, metrics, draw.zoom);
+        let _ = draw.painter.fill(
+            Rect::new(bar.left, bar.top, bar.width, bar.height),
+            color(t.accent_text),
+        );
+    }
+    draw.painter.unclip();
 }
 
 fn draw_find_bar(
     draw: &mut Draw,
+    cache: &mut EditorCache,
     state: &State,
     bar: Rect,
     hits: &mut Vec<(Rect, Hit)>,
     content: &str,
+    caret_on: bool,
 ) {
     let t = draw.theme;
     let matches = if state.find_query.is_empty() {
@@ -1072,9 +1270,14 @@ fn draw_find_bar(
         &state.find_query.clone(),
         "Find in note…",
         state.focus == Focus::Find,
+        caret_on,
     );
     if show_counter {
-        draw.label(
+        draw_baseline_label(
+            draw,
+            Some(cache),
+            field.right() + draw.z(10.0),
+            row1_y + row_h / 2.0 + draw.z(11.0) * 0.69 / 2.0,
             Rect::new(field.right() + draw.z(10.0), row1_y, counter_w, row_h),
             &counter,
             draw.mono(11.0),
@@ -1130,6 +1333,7 @@ fn draw_find_bar(
             &state.replace_text.clone(),
             "Replace with…",
             state.focus == Focus::Replace,
+            caret_on,
         );
         let by = row2_y + row_h + draw.z(8.0);
         let mut bx = bar.right() - pad;
@@ -1170,6 +1374,7 @@ fn draw_find_bar(
             &state.replace_text.clone(),
             "Replace with…",
             state.focus == Focus::Replace,
+            caret_on,
         );
         let mut bx = bar.right() - pad;
         for (label, hit, w) in [
@@ -1207,7 +1412,7 @@ pub fn editor_rows(
     scroll: f32,
     viewport: f32,
 ) -> (Vec<Row>, f32) {
-    let line_height = font.size * 1.7;
+    let line_height = line_height(font.size);
     let starts = buffer::line_starts(content);
     let mut rows = Vec::new();
     let mut y = 0.0f32;
@@ -1215,14 +1420,11 @@ pub fn editor_rows(
         let end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
         let text = &content[start..end];
         // Estimate wrapped rows; exact layout only near the viewport.
-        let est_rows = estimate_rows(text, width, font.size);
+        let est_rows = estimated_line_rows(text, width, font.size);
         let est_h = est_rows as f32 * line_height;
         let visible = y + est_h >= scroll - viewport && y <= scroll + viewport * 2.0;
         if visible {
-            let key = hash_text(
-                text,
-                (width.to_bits() as u64) << 8 | font.size.to_bits() as u64,
-            );
+            let key = row_key(text, width, font);
             if !cache.lines.contains_key(&key) {
                 if cache.lines.len() > 6000 {
                     cache.lines.clear();
@@ -1236,7 +1438,7 @@ pub fn editor_rows(
                     Some(line_height),
                     &[],
                 ) {
-                    cache.lines.insert(key, layout);
+                    cache.lines.insert(key, Rc::new(layout));
                 }
             }
             let exact_h = cache
@@ -1261,18 +1463,6 @@ pub fn editor_rows(
     (rows, y)
 }
 
-fn estimate_rows(text: &str, width: f32, font_size: f32) -> usize {
-    if text.is_empty() || width <= 0.0 {
-        return 1;
-    }
-    let mut units = 0.0f32;
-    for ch in text.chars() {
-        units += if (ch as u32) >= 0x1100 { 1.0 } else { 0.52 };
-    }
-    let per_row = (width / (font_size * 0.52)).max(8.0);
-    ((units * 0.52 / per_row).ceil() as usize).max(1)
-}
-
 fn draw_edit_pane(
     draw: &mut Draw,
     state: &State,
@@ -1282,6 +1472,7 @@ fn draw_edit_pane(
     caret_on: bool,
     spell_ranges: &[(usize, usize)],
     content: &str,
+    composition: Option<(&str, usize)>,
 ) {
     let t = draw.theme;
     draw.panel(pane);
@@ -1383,6 +1574,7 @@ fn draw_edit_pane(
         text_rect.height,
     );
     cache.text_rect = text_rect;
+    cache.editor_total = total_h;
     cache.scroll = scroll;
     cache.content_len = content.len();
     cache.rows = rows
@@ -1405,17 +1597,41 @@ fn draw_edit_pane(
     } else {
         Vec::new()
     };
+    if content.is_empty() && !in_trash {
+        // The placeholder is the first line of typed text that has not
+        // been typed yet: same editor font (family, size, weight),
+        // same line spacing, same baseline. It used to be a UI-font
+        // label centred in a fixed 24-point rect, so it sat points
+        // above where typing would land, in the wrong typeface when
+        // the editor font was serif or mono, and semibold when the UI
+        // was. Only its left edge moves, right by the caret and the
+        // same gap the fields leave, so the caret stands clear before
+        // the F instead of on it; typed text keeps the origin.
+        // Drawn before the rows so the caret paints over it.
+        let placeholder_x = placeholder_left(text_rect.left(), draw.zoom);
+        if let Ok(layout) = draw.text.layout_styled(
+            "First line is your note… Just start typing.",
+            font,
+            (text_rect.width - (placeholder_x - text_rect.left())).max(0.0),
+            Wrap::AtWords,
+            Direction::LeftToRight,
+            Some(line_height(font.size)),
+            &[],
+        ) {
+            if let Ok(brush) = draw.painter.brush(color(t.faint)) {
+                let context = draw.painter.context();
+                layout.draw(context, placeholder_x, text_rect.top(), &brush);
+            }
+        }
+    }
     for row in &rows {
         let row_top = text_rect.top() + row.top - scroll;
         if row_top + row.height < body.top() || row_top > body.bottom() {
             continue;
         }
         let text = &content[row.start..row.end];
-        let key = hash_text(
-            text,
-            (text_rect.width.to_bits() as u64) << 8 | font.size.to_bits() as u64,
-        );
-        let Some(layout) = cache.lines.get(&key) else {
+        let key = row_key(text, text_rect.width, font);
+        let Some(layout) = cache.lines.get(&key).cloned() else {
             continue;
         };
         // Selection and find highlights behind the text.
@@ -1434,7 +1650,7 @@ fn draw_edit_pane(
                         1 => t.accent.fade(0.45),
                         _ => t.warn.fade(0.35),
                     };
-                    let _ = draw.painter.fill_rounded(rect, 2.0, color(fill));
+                    let _ = draw.painter.fill_rounded(rect, draw.z(2.0), color(fill));
                 }
             }
         }
@@ -1454,11 +1670,16 @@ fn draw_edit_pane(
                 let len16 = buffer::byte_to_utf16(text, e - row.start) as u32 - start16;
                 if let Ok(rects) = layout.rectangles(start16, len16) {
                     for r in rects {
+                        // Hung from the line's baseline, not the line
+                        // box's bottom, so it stays the same distance
+                        // under the words at any font size and zoom.
+                        let baseline = row_top + r.top + baseline_offset(font.size);
                         draw_squiggle(
                             draw,
                             text_rect.left() + r.left,
-                            row_top + r.bottom - 2.0,
+                            baseline,
                             r.right - r.left,
+                            font.size,
                             t.danger,
                         );
                     }
@@ -1466,23 +1687,27 @@ fn draw_edit_pane(
             }
         }
         if gutter_w > 0.0 {
+            // The number's baseline is the first visual line's
+            // baseline. Centring the mono line box in the row left it
+            // points above the text it numbered.
             let number = (row.line + 1).to_string();
-            let w = draw.measure(&number, draw.mono(11.0));
-            draw.label(
-                Rect::new(
-                    body.left() + gutter_w - w - draw.z(12.0),
-                    row_top,
-                    w,
-                    font.size * 1.7,
-                ),
+            let number_font = draw.mono(11.0);
+            let w = draw.measure(&number, number_font);
+            let baseline = row_top + baseline_offset(font.size);
+            draw_baseline_label(
+                draw,
+                Some(cache),
+                body.left() + gutter_w - w - draw.z(12.0),
+                baseline,
+                Rect::new(body.left(), row_top, gutter_w, line_height(font.size)),
                 &number,
-                draw.mono(11.0),
+                number_font,
                 t.faint,
             );
         }
-        // Caret.
-        if caret_on
-            && state.focus == Focus::Editor
+        // Caret. Its rect is recorded every frame, blink or not, so
+        // the IME candidate window can be told where it stands.
+        if state.focus == Focus::Editor
             && !in_trash
             && caret >= row.start
             && caret <= row.end
@@ -1490,23 +1715,51 @@ fn draw_edit_pane(
         {
             let pos16 = buffer::byte_to_utf16(text, caret - row.start) as u32;
             if let Ok(c) = layout.caret(pos16) {
-                let rect = Rect::new(text_rect.left() + c.x - 1.0, row_top + c.top, 2.0, c.height);
-                let _ = draw.painter.fill(rect, color(t.accent_text));
+                // Centred on the advance boundary, in the bearing gap
+                // between glyphs, and spanning the font box hung from
+                // the line's baseline — not a fixed 2-point bar as
+                // tall as the 1.7 em line box, which painted over the
+                // first letter's stem and hung below the descenders.
+                let metrics = draw
+                    .text
+                    .font_metrics(font)
+                    .unwrap_or_else(|| FontMetrics::fallback(font.size));
+                let boundary_x = text_rect.left() + c.x;
+                let baseline_y = row_top + c.baseline;
+                let bar = caret_bar(boundary_x, baseline_y, font.size, metrics, draw.zoom);
+                let rect = Rect::new(bar.left, bar.top, bar.width, bar.height);
+                cache.caret_rect = Some(rect);
+                match composition {
+                    Some((comp_text, comp_cursor)) if !comp_text.is_empty() => {
+                        // The IME composition, drawn inline at the
+                        // caret and underlined, with its own caret.
+                        // It paints over the text after the caret
+                        // (the note itself is untouched until the
+                        // composition commits).
+                        let width = draw_composition(
+                            draw,
+                            comp_text,
+                            comp_cursor,
+                            boundary_x,
+                            baseline_y,
+                            font,
+                            metrics,
+                            (text_rect.right() - boundary_x).max(0.0),
+                        );
+                        cache.caret_rect = Some(Rect::new(
+                            boundary_x,
+                            bar.top,
+                            width.max(bar.width),
+                            bar.height,
+                        ));
+                    }
+                    _ if caret_on => {
+                        let _ = draw.painter.fill(rect, color(t.accent_text));
+                    }
+                    _ => {}
+                }
             }
         }
-    }
-    if content.is_empty() && !in_trash {
-        draw.label(
-            Rect::new(
-                text_rect.left(),
-                text_rect.top(),
-                text_rect.width,
-                draw.z(24.0),
-            ),
-            "First line is your note… Just start typing.",
-            draw.font(state.settings.editor_font_size as f32),
-            t.faint,
-        );
     }
     draw.painter.unclip();
     scroll_bar(draw, body, scroll, total_h + draw.z(64.0));
@@ -1516,6 +1769,61 @@ fn draw_edit_pane(
         (stats.words, stats.characters, stats.read_minutes)
     };
     draw_footer(draw, state, pane, content, counts, in_trash);
+}
+
+/// Draw the IME composition string inline at the caret: the editor
+/// font on the caret line's baseline, underlined, with the
+/// composition's own caret inside it. A pane-coloured backing masks
+/// the note text it covers; the note is not changed until the
+/// composition commits. Returns the width drawn.
+#[allow(clippy::too_many_arguments)]
+fn draw_composition(
+    draw: &mut Draw,
+    text: &str,
+    cursor: usize,
+    x: f32,
+    baseline_y: f32,
+    font: Font,
+    metrics: FontMetrics,
+    max_width: f32,
+) -> f32 {
+    let t = draw.theme;
+    let Ok(layout) = draw.text.layout_styled(
+        text,
+        font,
+        0.0,
+        Wrap::Off,
+        Direction::of(text),
+        Some(line_height(font.size)),
+        &[],
+    ) else {
+        return 0.0;
+    };
+    let width = layout.size().0;
+    let top = baseline_y - baseline_offset(font.size);
+    let backing = Rect::new(x, top, width.min(max_width), line_height(font.size));
+    let _ = draw.painter.fill(backing, color(t.glass_solid));
+    if let Ok(brush) = draw.painter.brush(color(t.text)) {
+        let context = draw.painter.context();
+        layout.draw(context, x, top, &brush);
+    }
+    let underline = Rect::new(
+        x,
+        baseline_y + draw.z(2.0),
+        width.min(max_width),
+        draw.z(1.0),
+    );
+    let _ = draw.painter.fill(underline, color(t.accent_text));
+    let cursor = cursor.min(text.len());
+    let cursor16 = buffer::byte_to_utf16(text, cursor) as u32;
+    if let Ok(c) = layout.caret(cursor16) {
+        let bar = caret_bar(x + c.x, baseline_y, font.size, metrics, draw.zoom);
+        let _ = draw.painter.fill(
+            Rect::new(bar.left, bar.top, bar.width, bar.height),
+            color(t.accent_text),
+        );
+    }
+    width
 }
 
 fn highlight_ranges(
@@ -1561,7 +1869,7 @@ fn pane_banner(draw: &mut Draw, pane: Rect, top: f32, text: &str, accent: Rgb) -
     let text_h = draw.measure_paragraph(text, draw.font(12.0), text_w);
     let height = (text_h + draw.z(16.0)).max(draw.z(38.0));
     let rect = Rect::new(pane.left() + inset, top + draw.z(10.0), width, height);
-    draw.surface(
+    draw.surface_scaled(
         rect,
         &Style::dialog(
             color(t.glass_strong),
@@ -1584,16 +1892,20 @@ fn pane_banner(draw: &mut Draw, pane: Rect, top: f32, text: &str, accent: Rgb) -
     rect.bottom() + draw.z(6.0)
 }
 
-fn draw_squiggle(draw: &mut Draw, x: f32, y: f32, width: f32, rgb: Rgb) {
-    let step = 4.0;
+/// A spell squiggle under a word on `baseline`, scaled with the
+/// editor font so it keeps the same shape at any size and zoom.
+fn draw_squiggle(draw: &mut Draw, x: f32, baseline: f32, width: f32, font_size: f32, rgb: Rgb) {
+    let (top, bottom) = squiggle_span(baseline, font_size);
+    let step = squiggle_step(font_size);
+    let thickness = (font_size * 0.08).clamp(1.0, 2.0);
     let mut cx = x;
     let mut up = true;
     while cx < x + width {
         let nx = (cx + step).min(x + width);
         let _ = draw.painter.line(
-            crate::ui::geom::Point::new(cx, if up { y } else { y - 2.0 }),
-            crate::ui::geom::Point::new(nx, if up { y - 2.0 } else { y }),
-            1.2,
+            crate::ui::geom::Point::new(cx, if up { bottom } else { top }),
+            crate::ui::geom::Point::new(nx, if up { top } else { bottom }),
+            thickness,
             color(rgb),
         );
         cx = nx;
@@ -1750,10 +2062,19 @@ fn draw_preview_pane(
         (pane.width - side_pad * 2.0).max(0.0),
         (pane.height - top_pad * 2.0).max(0.0),
     );
+    let base = state.settings.editor_font_size as f32 * draw.zoom;
     if content.trim().is_empty() {
+        // On the first preview line's baseline, at the body's origin,
+        // where the first paragraph will appear.
+        cache.preview_blocks.clear();
+        cache.preview_total = 0.0;
         draw.painter.clip(pane);
-        draw.label(
-            Rect::new(body.left(), body.top(), body.width, draw.z(24.0)),
+        draw_baseline_label(
+            draw,
+            Some(cache),
+            body.left(),
+            body.top() + baseline_offset(base),
+            body,
             "No content yet",
             draw.font(13.0),
             t.muted,
@@ -1772,11 +2093,14 @@ fn draw_preview_pane(
         .selected_note()
         .and_then(|n| state.sessions.get(&n.key()));
     let scroll = session.map_or(0.0, |s| s.preview_scroll);
-    let base = state.settings.editor_font_size as f32 * draw.zoom;
     draw.painter.clip(pane);
     let mut y = body.top() - scroll;
+    // Where each block stands, for split-view scroll sync. This was
+    // never recorded, so the sync in app::mod could never run.
+    let mut placed: Vec<(usize, f32, f32)> = Vec::with_capacity(document.blocks.len());
     for block in &document.blocks {
         let height = block_height(draw, block, body.width, base);
+        placed.push((block.source_line, y + scroll - body.top(), height));
         if y + height >= pane.top() && y <= pane.bottom() {
             draw_block(
                 draw,
@@ -1791,6 +2115,7 @@ fn draw_preview_pane(
         y += height;
     }
     cache.preview = Some((source, document));
+    cache.preview_blocks = placed;
     draw.painter.unclip();
     let total = y + scroll - body.top() + top_pad * 2.0;
     cache.preview_total = total;
@@ -1819,35 +2144,72 @@ fn block_text(block: &Block) -> String {
     block.spans.iter().map(|s| s.text.as_str()).collect()
 }
 
+/// The line spacing a block is drawn with. Measuring a block with a
+/// different spacing than it is drawn with leaves dead space under
+/// it — headings were measured at 1.7 em and drawn at 1.3 em, which
+/// also left the level-1 rule floating far below the words.
+fn block_line_spacing(block: &Block, font: Font) -> f32 {
+    match block.kind {
+        BlockKind::Heading => font.size * 1.3,
+        BlockKind::CodeBlock => font.size * 1.6,
+        _ => line_height(font.size),
+    }
+}
+
 fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
     match block.kind {
         BlockKind::Rule => draw.z(49.0),
         BlockKind::Paragraph if is_image_block(block) => draw.z(220.0),
         BlockKind::Table => {
             let rows = block.children.len().max(1) as f32;
-            rows * base * 2.2 + draw.z(24.0)
+            rows * base * 2.2 + draw.z(12.0)
         }
         BlockKind::List => {
+            // Drawn starting 6 points down, each child carrying its
+            // own 12-point bottom margin: the list's height is the
+            // children's plus that 6, no more.
             block
                 .children
                 .iter()
                 .map(|child| block_height(draw, child, width - draw.z(24.0), base))
                 .sum::<f32>()
-                + draw.z(16.0)
+                + draw.z(6.0)
         }
-        _ => {
+        BlockKind::CodeBlock => {
+            // Measured the way it is drawn: unwrapped, at code
+            // spacing, with the card's top and bottom padding inside
+            // the height. It used to be measured wrapped at paragraph
+            // spacing with no padding, so a one-line block's card was
+            // shorter than the text drawn into it and clipped it, and
+            // a long line reserved height for wraps that never happen.
             let font = block_font(block, base);
             let text = block_text(block);
             let layout = draw.text.layout_styled(
                 &text,
                 font,
                 width,
+                Wrap::Off,
+                Direction::LeftToRight,
+                Some(block_line_spacing(block, font)),
+                &[],
+            );
+            let h = layout.map_or(block_line_spacing(block, font), |l| l.size().1);
+            h + draw.z(28.0) + draw.z(12.0)
+        }
+        _ => {
+            let font = block_font(block, base);
+            let text = block_text(block);
+            let spacing = block_line_spacing(block, font);
+            let layout = draw.text.layout_styled(
+                &text,
+                font,
+                width,
                 Wrap::AtWords,
                 Direction::of(&text),
-                Some(font.size * 1.7),
+                Some(spacing),
                 &run_styles(block, draw.theme, base),
             );
-            let h = layout.map_or(font.size * 1.7, |l| l.size().1);
+            let h = layout.map_or(spacing, |l| l.size().1);
             h + draw.z(12.0)
         }
     }
@@ -1907,7 +2269,7 @@ fn draw_block(
                 rect.width,
                 Wrap::AtWords,
                 Direction::of(&text),
-                Some(font.size * 1.3),
+                Some(block_line_spacing(block, font)),
                 &run_styles(block, t, base),
             ) {
                 if let Ok(brush) = draw.painter.brush(color(t.text)) {
@@ -1928,7 +2290,7 @@ fn draw_block(
                 rect.width,
                 rect.height - draw.z(12.0),
             );
-            draw.surface(bg, &Style::card(color(t.code_bg), color(t.glass_highlight)));
+            draw.surface_scaled(bg, &Style::card(color(t.code_bg), color(t.glass_highlight)));
             let text = block_text(block);
             let font = block_font(block, base);
             let mut styles = Vec::new();
@@ -1958,7 +2320,7 @@ fn draw_block(
                 rect.width - draw.z(36.0),
                 Wrap::Off,
                 Direction::LeftToRight,
-                Some(font.size * 1.6),
+                Some(block_line_spacing(block, font)),
                 &styles,
             ) {
                 if let Ok(brush) = draw.painter.brush(color(t.text)) {
@@ -1996,30 +2358,32 @@ fn draw_block(
             for (i, child) in block.children.iter().enumerate() {
                 let h = block_height(draw, child, rect.width - draw.z(24.0), base);
                 let marker = if let Some(task) = child.task {
-                    let box_rect = Rect::new(
-                        rect.left() + draw.z(2.0),
-                        y + draw.z(3.0),
-                        draw.z(16.0),
-                        draw.z(16.0),
-                    );
+                    // Centred on the item's first-line cap height and
+                    // scaled with the text, not fixed at the line top.
+                    let cap = draw
+                        .text
+                        .font_metrics(Font::new(Family::Sans, base))
+                        .map_or(0.0, |m| m.cap_height);
+                    let (box_top, side) = task_checkbox(y, base, cap);
+                    let box_rect = Rect::new(rect.left() + draw.z(2.0), box_top, side, side);
                     if task.checked {
                         let _ = draw
                             .painter
-                            .fill_rounded(box_rect, draw.z(4.0), color(t.accent));
+                            .fill_rounded(box_rect, side / 4.0, color(t.accent));
                         draw.icon(
                             Icon::Check,
                             Rect::new(
-                                box_rect.left() + draw.z(2.0),
-                                box_rect.top() + draw.z(2.0),
-                                draw.z(12.0),
-                                draw.z(12.0),
+                                box_rect.left() + side / 8.0,
+                                box_rect.top() + side / 8.0,
+                                side * 0.75,
+                                side * 0.75,
                             ),
                             t.on_accent,
                         );
                     } else {
                         let _ =
                             draw.painter
-                                .stroke_rounded(box_rect, draw.z(4.0), 1.5, color(t.muted));
+                                .stroke_rounded(box_rect, side / 4.0, 1.5, color(t.muted));
                     }
                     hits.push((box_rect, Hit::Toolbar(1000 + task.index)));
                     String::new()
@@ -2029,8 +2393,15 @@ fn draw_block(
                     "•".to_string()
                 };
                 if !marker.is_empty() {
-                    draw.label(
-                        Rect::new(rect.left(), y, draw.z(22.0), base * 1.7),
+                    // The marker's baseline is the item's first-line
+                    // baseline; centring its line box in the row left
+                    // bullets and numbers floating above the words.
+                    draw_baseline_label(
+                        draw,
+                        Some(cache),
+                        rect.left(),
+                        y + baseline_offset(base),
+                        Rect::new(rect.left(), y, draw.z(22.0), line_height(base)),
                         &marker,
                         draw.font_weight(state.settings.editor_font_size as f32, Weight::Semibold),
                         t.accent_text,
@@ -2049,10 +2420,10 @@ fn draw_block(
             }
         }
         BlockKind::Table => {
-            draw_table(draw, block, rect, base);
+            draw_table(draw, cache, block, rect, base);
         }
         BlockKind::Paragraph if is_image_block(block) => {
-            draw_image(draw, state, block, rect, cache);
+            draw_image(draw, state, block, rect, base, cache);
         }
         _ => {
             draw_spans(draw, block, rect, base, t.muted, false);
@@ -2083,7 +2454,7 @@ fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, i
         rect.width,
         Wrap::AtWords,
         Direction::of(&text),
-        Some(base * 1.7),
+        Some(line_height(base)),
         &styles,
     ) {
         if let Ok(brush) = draw.painter.brush(color(rgb)) {
@@ -2092,7 +2463,7 @@ fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, i
     }
 }
 
-fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32) {
+fn draw_table(draw: &mut Draw, cache: &mut EditorCache, block: &Block, rect: Rect, base: f32) {
     let t = draw.theme;
     let rows = &block.children;
     if rows.is_empty() {
@@ -2119,15 +2490,44 @@ fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32) {
                 .painter
                 .stroke_rounded(cell_rect, 0.0, 1.0, color(t.glass_border));
             let text = block_text(cell);
-            draw.label(
+            // Baseline centred on cap height in the row, the same
+            // rule as the checkbox: line-box centring leaves the
+            // words sitting low in the cell.
+            let cap = draw
+                .text
+                .font_metrics(Font::new(Family::Sans, base))
+                .map_or(base * 0.69, |m| m.cap_height);
+            // The column alignment the markdown asked for, which was
+            // parsed and then ignored: every cell drew left-aligned.
+            let font = draw.font(state_font_size(base, draw.zoom));
+            let text_w = draw.measure(&text, font);
+            let align = cell
+                .align
+                .first()
+                .copied()
+                .filter(|a| *a != Align::None)
+                .or_else(|| block.align.get(ci).copied())
+                .unwrap_or(Align::None);
+            let text_x = match align {
+                Align::Center => cell_rect.left() + ((col_w - text_w) / 2.0).max(draw.z(12.0)),
+                Align::Right => {
+                    (cell_rect.right() - draw.z(12.0) - text_w).max(cell_rect.left() + draw.z(12.0))
+                }
+                _ => cell_rect.left() + draw.z(12.0),
+            };
+            draw_baseline_label(
+                draw,
+                Some(cache),
+                text_x,
+                cell_rect.top() + row_h / 2.0 + cap / 2.0,
                 Rect::new(
                     cell_rect.left() + draw.z(12.0),
                     cell_rect.top(),
-                    col_w - draw.z(24.0),
+                    (col_w - draw.z(24.0)).max(0.0),
                     row_h,
                 ),
                 &text,
-                draw.font(state_font_size(base, draw.zoom)),
+                font,
                 if ri == 0 { t.text } else { t.muted },
             );
         }
@@ -2139,7 +2539,14 @@ fn state_font_size(base: f32, zoom: f32) -> f32 {
     base / zoom
 }
 
-fn draw_image(draw: &mut Draw, state: &State, block: &Block, rect: Rect, cache: &mut EditorCache) {
+fn draw_image(
+    draw: &mut Draw,
+    state: &State,
+    block: &Block,
+    rect: Rect,
+    base: f32,
+    cache: &mut EditorCache,
+) {
     let t = draw.theme;
     let span: Option<&Span> = block.spans.first();
     let image = span.and_then(|s| s.image.clone());
@@ -2152,13 +2559,15 @@ fn draw_image(draw: &mut Draw, state: &State, block: &Block, rect: Rect, cache: 
     match picture {
         Some(picture) => {
             let (w, h) = picture.size();
-            let scale = (rect.width / w as f32).min(1.0);
-            let dest = Rect::new(
-                rect.left(),
-                rect.top(),
-                w as f32 * scale,
-                (h as f32 * scale).min(rect.height - draw.z(12.0)),
+            // Fitted inside the block keeping its shape; capping the
+            // height after scaling by width stretched tall images.
+            let (dest_w, dest_h) = fit_within(
+                w as f32,
+                h as f32,
+                rect.width,
+                (rect.height - draw.z(12.0)).max(0.0),
             );
+            let dest = Rect::new(rect.left(), rect.top(), dest_w, dest_h);
             picture.draw(draw.painter.context(), dest);
             let _ = draw
                 .painter
@@ -2166,8 +2575,12 @@ fn draw_image(draw: &mut Draw, state: &State, block: &Block, rect: Rect, cache: 
         }
         None => {
             if !alt.is_empty() {
-                draw.label(
-                    Rect::new(rect.left(), rect.top(), rect.width, draw.z(22.0)),
+                draw_baseline_label(
+                    draw,
+                    Some(cache),
+                    rect.left(),
+                    rect.top() + baseline_offset(base),
+                    Rect::new(rect.left(), rect.top(), rect.width, line_height(base)),
                     &alt,
                     draw.font(12.0),
                     t.muted,

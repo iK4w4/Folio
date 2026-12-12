@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
-use crate::app::dialogs::{DlgAct, Glass, ToggleKind};
+use crate::app::dialogs::{DlgAct, DlgHit, Glass, ToggleKind};
 use crate::app::draw::{Draw, color};
 use crate::app::editor::EditorCache;
 use crate::app::render::{Frame, Hit, Hits};
@@ -280,7 +280,9 @@ fn scroll_from(viewport: Rect, max: f32, offset: f32) -> Scroll {
 /// above or below it pages toward the press.
 fn track_press_offset(scroll: &Scroll, y: f32, zoom: f32) -> f32 {
     let thumb = scroll.thumb(12.0 * zoom, 30.0 * zoom);
-    if thumb.height <= 0.0 || (y >= thumb.top() && y <= thumb.bottom()) {
+    // Half-open, like every painted rect: the row at the thumb's bottom
+    // edge is track, not thumb, and pages.
+    if thumb.height <= 0.0 || (y >= thumb.top() && y < thumb.bottom()) {
         scroll.offset
     } else if y < thumb.top() {
         scroll.clamp_offset(scroll.offset - scroll.viewport.height * 0.9)
@@ -290,11 +292,55 @@ fn track_press_offset(scroll: &Scroll, y: f32, zoom: f32) -> f32 {
 }
 
 /// Whether `point` grabs the scrollbar lane at the viewport's right edge.
+/// The painted lane is the rightmost `12 * zoom`; the grab extends two
+/// points further left (a forgiving target over the content edge) but
+/// never past the viewport's right or bottom edge — a press outside the
+/// viewport belongs to whatever is painted there (the next pane, or
+/// nothing, which closes a menu), not to this scrollbar.
 fn in_scroll_lane(viewport: Rect, point: Point, zoom: f32) -> bool {
     point.x >= viewport.right() - 14.0 * zoom
-        && point.x <= viewport.right() + 2.0 * zoom
+        && point.x < viewport.right()
         && point.y >= viewport.top()
-        && point.y <= viewport.bottom()
+        && point.y < viewport.bottom()
+}
+
+/// The hit a press means. The editor and preview panes register their
+/// scroll region over the whole body after the area (and, in preview,
+/// after the task checkboxes), so the topmost hit over the text is the
+/// scroll region, not the area. A press that reached here was not a
+/// scrollbar-lane grab (that is tried first), so it is a press on the
+/// text itself.
+fn press_hit(hit: Option<Hit>) -> Option<Hit> {
+    match hit {
+        Some(Hit::ScrollEditor) => Some(Hit::EditorArea),
+        Some(Hit::ScrollPreview) => Some(Hit::PreviewArea),
+        other => other,
+    }
+}
+
+/// Which window edges a point at (`x`, `y`) in a `w`×`h` window resizes
+/// from, as (left, right, top, bottom). Each edge is the same width:
+/// the right and bottom tests are `>= size - edge`, matching the left
+/// and top `< edge` — with `>` they were one pixel narrower.
+fn resize_edges(x: f32, y: f32, w: f32, h: f32, edge: f32) -> (bool, bool, bool, bool) {
+    (x < edge, x >= w - edge, y < edge, y >= h - edge)
+}
+
+/// The editor row under content-space `y`: the row containing it, the
+/// first row for a press above the text, the last for a press below it.
+/// (Falling back to the last row for both put the caret at the end of
+/// the note when clicking the padding above the first line.)
+fn editor_row_at(rows: &[(usize, usize, f32, f32)], y: f32) -> Option<(usize, usize, f32, f32)> {
+    rows.iter()
+        .find(|(_, _, top, height)| y >= *top && y < top + height)
+        .or_else(|| {
+            if y < rows.first()?.2 {
+                rows.first()
+            } else {
+                rows.last()
+            }
+        })
+        .copied()
 }
 
 struct App {
@@ -319,7 +365,7 @@ struct App {
     /// Is Windows tracking the pointer's exit from the window for us?
     tracking_leave: bool,
     hits: Hits,
-    dlg_acts: Vec<(Rect, DlgAct)>,
+    dlg_acts: Vec<DlgHit>,
     frame: Frame,
     mouse: Point,
     mouse_down: bool,
@@ -357,6 +403,9 @@ struct App {
     spell_key: String,
     checker: Option<spell::Spell>,
     ime: ime::Ime,
+    /// The caret rect last told to the IME candidate window, so it is
+    /// only repositioned when the caret actually moved.
+    ime_candidate: Option<Rect>,
     watcher: Option<watcher::Watcher>,
     watch_dirty: Arc<std::sync::atomic::AtomicBool>,
     jobs: Vec<Receiver<Done>>,
@@ -419,6 +468,7 @@ impl App {
             spell_key: String::new(),
             checker: None,
             ime: ime::Ime::new(),
+            ime_candidate: None,
             watcher: None,
             watch_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             jobs: Vec::new(),
@@ -1043,12 +1093,16 @@ impl App {
             render::frame_layout(Rect::new(0.0, 0.0, points.x, points.y), &self.state, zoom);
         let caret_on = self.focused && self.caret_since.elapsed().as_millis() % 1060 < 530;
         self.caret_shown = caret_on;
+        // The IME composition, drawn inline by the editor while it
+        // lasts. Only in the editor: that is where its commit lands.
+        let composition = (self.ime.is_composing() && self.state.focus == Focus::Editor)
+            .then(|| (self.ime.text().to_string(), self.ime.cursor()));
         let mut scene_regions: Vec<render::ScrollRegion> = Vec::new();
         let mut menu_views: Vec<dialogs::ScrollView> = Vec::new();
         let mut dialog_view: Option<dialogs::ScrollView> = None;
         let theme = self.theme;
         let mut hits = Hits::new();
-        let mut dlg_acts: Vec<(Rect, DlgAct)> = Vec::new();
+        let mut dlg_acts: Vec<DlgHit> = Vec::new();
         // Scene.
         let surface = self.surface.as_ref().unwrap();
         let drawn = surface.draw(gfx, |context| {
@@ -1085,6 +1139,9 @@ impl App {
                 &mut self.cache,
                 caret_on,
                 &self.spell_ranges,
+                composition
+                    .as_ref()
+                    .map(|(text, cursor)| (text.as_str(), *cursor)),
             );
         });
         if let Err(error) = drawn {
@@ -1164,6 +1221,7 @@ impl App {
             draw_drag_ghost(
                 &mut draw,
                 &self.state,
+                points,
                 self.mouse,
                 self.dragging,
                 &self.drag_note,
@@ -1201,6 +1259,24 @@ impl App {
                     menu.scroll = menu.scroll.clamp(0.0, max);
                 }
             }
+        }
+        // While composing, keep the IME candidate window beside the
+        // caret the editor just painted (points to client pixels).
+        if self.ime.is_composing() && self.state.focus == Focus::Editor {
+            if let Some(rect) = self.cache.caret_rect {
+                if self.ime_candidate != Some(rect) {
+                    self.ime_candidate = Some(rect);
+                    ime::set_candidate_window(
+                        window.0,
+                        (rect.left() * k).round() as i32,
+                        (rect.top() * k).round() as i32,
+                        (rect.width * k).round() as i32,
+                        (rect.height * k).round() as i32,
+                    );
+                }
+            }
+        } else {
+            self.ime_candidate = None;
         }
     }
 
@@ -1273,7 +1349,9 @@ fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
         .min(points.x - draw.z(120.0))
         .max(0.0);
     let icon_side = draw.z(16.0);
-    let width = text_w + icon_side + draw.z(10.0) + draw.z(36.0);
+    // 16 padding, icon, 10 gap, text, 16 padding: the same clear
+    // space at both ends of the pill.
+    let width = text_w + icon_side + draw.z(10.0) + draw.z(32.0);
     let rise = (1.0 - appear) * draw.z(18.0);
     let rect = Rect::new(
         (points.x - width) / 2.0,
@@ -1287,7 +1365,8 @@ fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
         color(t.glass_border),
         color(t.glass_highlight),
         color(t.shadow),
-    );
+    )
+    .scaled(draw.zoom);
     style.radius = rect.height / 2.0;
     draw.surface(rect, &style);
     let failed = text.contains("failed") || text.contains("Could not") || text.contains("Couldn");
@@ -1323,6 +1402,7 @@ fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
 fn draw_drag_ghost(
     draw: &mut Draw,
     state: &State,
+    points: Point,
     mouse: Point,
     dragging: bool,
     drag_note: &Option<(String, String)>,
@@ -1340,12 +1420,22 @@ fn draw_drag_ghost(
         .map(|n| crate::model::display::title(&n.content))
         .unwrap_or_default();
     let t = draw.theme;
+    // Beside the pointer, but never off the window: dragging a note to
+    // a folder at the right or bottom edge used to clip the ghost.
+    let margin = draw.z(8.0);
+    let window = Rect::new(
+        margin,
+        margin,
+        (points.x - margin * 2.0).max(0.0),
+        (points.y - margin * 2.0).max(0.0),
+    );
     let rect = Rect::new(
         mouse.x + draw.z(14.0),
         mouse.y + draw.z(10.0),
         draw.z(200.0),
         draw.z(34.0),
-    );
+    )
+    .clamped_inside(window);
     draw.surface(
         rect,
         &crate::ui::paint::Style::card_raised(
@@ -1353,7 +1443,8 @@ fn draw_drag_ghost(
             color(t.glass_border),
             color(t.glass_highlight),
             color(t.shadow),
-        ),
+        )
+        .scaled(draw.zoom),
     );
     draw.label(
         Rect::new(
@@ -1393,10 +1484,7 @@ impl App {
         let edge = 6.0;
         let maximized = window::is_maximized(window);
         if !maximized {
-            let left = p.x < edge;
-            let right = p.x > w - edge;
-            let top = p.y < edge;
-            let bottom = p.y > h - edge;
+            let (left, right, top, bottom) = resize_edges(p.x, p.y, w, h, edge);
             let code = match (left, right, top, bottom) {
                 (true, _, true, _) => HTTOPLEFT,
                 (_, true, true, _) => HTTOPRIGHT,
@@ -1538,7 +1626,9 @@ impl App {
                 return true;
             }
         }
-        // Editor thumb: viewport and content height from the last frame.
+        // Editor thumb: viewport and content height from the last
+        // frame. The content height is the whole note's, as painted;
+        // the cached rows are only the visible segment.
         if let Some((rect, _)) = self
             .hits
             .0
@@ -1547,13 +1637,7 @@ impl App {
             .find(|(_, hit)| *hit == Hit::ScrollEditor)
             .cloned()
         {
-            let content_h = self
-                .cache
-                .rows
-                .iter()
-                .map(|(_, _, top, height)| top + height)
-                .fold(0.0f32, f32::max)
-                + 64.0 * self.zoom();
+            let content_h = self.cache.editor_total + 64.0 * self.zoom();
             let max = (content_h - rect.height).max(0.0);
             if self.begin_scroll_drag(ScrollTarget::Editor, rect, max, point) {
                 return true;
@@ -1586,13 +1670,7 @@ impl App {
         if self.cache.rows.is_empty() {
             return None;
         }
-        let content_h = self
-            .cache
-            .rows
-            .iter()
-            .map(|(_, _, top, height)| top + height)
-            .fold(0.0f32, f32::max)
-            + 64.0 * self.zoom();
+        let content_h = self.cache.editor_total + 64.0 * self.zoom();
         Some((content_h - rect.height).max(0.0))
     }
 
@@ -1674,6 +1752,10 @@ impl App {
             if let Some((folder, name)) = self.drag_note.clone() {
                 let dx = self.mouse.x - self.down_at.x;
                 let dy = self.mouse.y - self.down_at.y;
+                // Six points of travel before a press becomes a drag.
+                // Points are already DPI-scaled and deliberately not
+                // app-zoom-scaled: the hand moves the same distance at
+                // every zoom.
                 if dx * dx + dy * dy > 36.0 {
                     self.dragging = true;
                 }
@@ -1700,7 +1782,7 @@ impl App {
             if self.state.menu.is_some() {
                 self.state.menu = None;
             } else if self.state.dialog.is_none() {
-                let hit = self.hits.at(self.mouse);
+                let hit = press_hit(self.hits.at(self.mouse));
                 self.down_hit = None;
                 self.right_click(hit);
             }
@@ -1727,8 +1809,8 @@ impl App {
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, (rect, _))| rect.contains(self.mouse))
-                .map(|(index, (rect, act))| (index, *rect, *act))
+                .find(|(_, hit)| hit.contains_visible(self.mouse))
+                .map(|(index, hit)| (index, hit.rect, hit.act))
             {
                 self.dlg_focus = Some(index);
                 if slider_range(&act).is_some() {
@@ -1749,7 +1831,7 @@ impl App {
             self.ask_frame();
             return;
         }
-        let hit = self.hits.at(self.mouse);
+        let hit = press_hit(self.hits.at(self.mouse));
         self.down_hit = hit.clone();
         if self.state.menu.is_some()
             && !matches!(hit, Some(Hit::MenuItem(_)) | Some(Hit::MenuSubItem(_)))
@@ -1805,8 +1887,8 @@ impl App {
                 .dlg_acts
                 .iter()
                 .rev()
-                .find(|(rect, _)| rect.contains(self.mouse))
-                .is_some_and(|(_, under)| *under == act);
+                .find(|hit| hit.contains_visible(self.mouse))
+                .is_some_and(|hit| hit.act == act);
             if still_on && self.state.dialog.is_some() {
                 self.dialog_action(act);
             }
@@ -1815,7 +1897,7 @@ impl App {
             && self.state.dialog.is_none()
             && let Some(pressed) = self.down_hit.clone()
             && acts_on_release(&pressed)
-            && self.hits.at(self.mouse).as_ref() == Some(&pressed)
+            && press_hit(self.hits.at(self.mouse)).as_ref() == Some(&pressed)
         {
             self.activate(pressed, window);
         }
@@ -1863,7 +1945,7 @@ impl App {
         if self.state.dialog.is_some() || self.state.menu.is_some() {
             return;
         }
-        match self.hits.at(self.mouse) {
+        match press_hit(self.hits.at(self.mouse)) {
             Some(Hit::NoteCard(folder, name)) => {
                 self.actions().select(folder, name, true);
                 self.state.focus = Focus::Editor;
@@ -3066,13 +3148,7 @@ impl App {
             return None;
         }
         let y = point.y - rect.top() + self.cache.scroll;
-        let row = self
-            .cache
-            .rows
-            .iter()
-            .find(|(_, _, top, height)| y >= *top && y < top + height)
-            .or_else(|| self.cache.rows.last())?;
-        let (start, end, top, _) = *row;
+        let (start, end, top, _) = editor_row_at(&self.cache.rows, y)?;
         let content = self.state.session().map(|s| s.buffer.text().to_string())?;
         let text = &content[start..end.min(content.len())];
         let font = editor::editor_font(&self.state, self.zoom());
@@ -3084,12 +3160,17 @@ impl App {
                 rect.width,
                 crate::sys::text::Wrap::AtWords,
                 crate::sys::text::Direction::of(text),
-                Some(font.size * 1.7),
+                Some(crate::model::caret::line_height(font.size)),
                 &[],
             )
             .ok()?;
         let hit = layout.hit(point.x - rect.left(), y - top).ok()?;
-        let byte = crate::textedit::buffer::utf16_to_byte(text, hit.position as usize);
+        // DirectWrite reports the character under the point and whether
+        // the point is on its trailing half; the caret goes after the
+        // character then. Ignoring `trailing` put the caret before the
+        // character whenever its right half was clicked.
+        let position = hit.position as usize + usize::from(hit.trailing);
+        let byte = crate::textedit::buffer::utf16_to_byte(text, position);
         Some(start + byte)
     }
 
@@ -3120,12 +3201,25 @@ impl App {
     }
 
     fn preview_click(&mut self, point: Point) {
-        // Task checkboxes and links are recorded as Toolbar hits with the
-        // source line encoded; plain preview clicks do nothing.
-        if let Some(Hit::Toolbar(code)) = self.hits.at(point) {
-            if code >= 1000 {
-                self.toggle_task(code - 1000);
-            }
+        // Task checkboxes are recorded as Toolbar hits with the source
+        // line encoded; plain preview clicks do nothing. The preview's
+        // scroll region is registered over the whole pane after the
+        // checkboxes, so scan for the checkbox under the point instead
+        // of taking the topmost hit.
+        let code = self
+            .hits
+            .0
+            .iter()
+            .rev()
+            .find(|(rect, hit)| {
+                rect.contains(point) && matches!(hit, Hit::Toolbar(code) if *code >= 1000)
+            })
+            .and_then(|(_, hit)| match hit {
+                Hit::Toolbar(code) => Some(*code),
+                _ => None,
+            });
+        if let Some(code) = code {
+            self.toggle_task(code - 1000);
         }
     }
 
@@ -3366,22 +3460,29 @@ impl App {
     }
 
     fn scroll_caret_into_view(&mut self) {
+        let font_size = self.state.settings.editor_font_size as f32 * self.zoom();
         let Some(session) = self.state.session() else {
             return;
         };
         let caret = session.buffer.caret();
-        if let Some((_, _, top, height)) = self
-            .cache
-            .rows
-            .iter()
-            .find(|(s, e, _, _)| caret >= *s && caret <= *e)
-        {
-            let view = self.cache.text_rect.height;
-            if *top < session.editor_scroll {
-                session.editor_scroll = *top;
-            } else if top + height > session.editor_scroll + view {
-                session.editor_scroll = top + height - view;
-            }
+        // Exact when the caret is in the laid-out rows; estimated
+        // from them when it jumped outside (Ctrl+End in a long
+        // note), where the old lookup found nothing and never
+        // scrolled.
+        let Some((top, height)) = crate::model::caret::caret_row(
+            session.buffer.text(),
+            caret,
+            &self.cache.rows,
+            self.cache.text_rect.width,
+            font_size,
+        ) else {
+            return;
+        };
+        let view = self.cache.text_rect.height;
+        if top < session.editor_scroll {
+            session.editor_scroll = top;
+        } else if top + height > session.editor_scroll + view {
+            session.editor_scroll = (top + height - view).max(0.0);
         }
     }
 }
@@ -3662,7 +3763,10 @@ impl App {
             .iter()
             .find(|v| !v.submenu)
             .map(|v| v.viewport.height)
-            .unwrap_or_else(|| content_h.min((self.frame.window.height - 16.0).max(row_h)));
+            // No frame yet: the menu caps at the window minus its 8-point
+            // margins, and its viewport is that minus 6 points of padding
+            // top and bottom (all before zoom, as the painter solves it).
+            .unwrap_or_else(|| content_h.min((self.frame.window.height - 28.0 * zoom).max(row_h)));
         let max = self
             .menu_scroll_views
             .iter()
@@ -3700,9 +3804,12 @@ impl App {
         let Some(index) = self.dlg_focus else {
             return;
         };
-        let Some((rect, _)) = self.dlg_acts.get(index).copied() else {
+        let Some(hit) = self.dlg_acts.get(index).copied() else {
             return;
         };
+        // The unclipped rect: a scrolled-out control's visible part
+        // is empty or partial, and revealing that would not move.
+        let rect = hit.rect;
         let Some(view) = &self.dialog_scroll_view else {
             return;
         };
@@ -3738,7 +3845,7 @@ impl App {
         let Some(current) = self.dlg_focus else {
             return false;
         };
-        let Some((_, act)) = self.dlg_acts.get(current).cloned() else {
+        let Some(act) = self.dlg_acts.get(current).map(|hit| hit.act) else {
             return false;
         };
         let Some(group) = Self::dlg_group(&act) else {
@@ -3748,7 +3855,7 @@ impl App {
             .dlg_acts
             .iter()
             .enumerate()
-            .filter(|(_, (_, a))| Self::dlg_group(a) == Some(group))
+            .filter(|(_, hit)| Self::dlg_group(&hit.act) == Some(group))
             .map(|(i, _)| i)
             .collect();
         if members.len() < 2 {
@@ -3757,7 +3864,7 @@ impl App {
         let position = members.iter().position(|&i| i == current).unwrap_or(0);
         let next = members[(position as i32 + step).rem_euclid(members.len() as i32) as usize];
         self.dlg_focus = Some(next);
-        let act = self.dlg_acts[next].1;
+        let act = self.dlg_acts[next].act;
         self.dialog_action(act);
         // A page change resets focus; otherwise keep the new choice shown.
         if self.dlg_focus == Some(next) {
@@ -3770,10 +3877,8 @@ impl App {
     /// Versions, Notice): Tab focus, Space/Enter activation, slider
     /// arrows, group Left/Right, page scrolling, Esc.
     fn generic_dialog_key(&mut self, vk: u32, shift: bool) -> bool {
-        let focused = self.dlg_focus.and_then(|i| self.dlg_acts.get(i).cloned());
-        let on_slider = focused
-            .as_ref()
-            .is_some_and(|(_, act)| slider_range(act).is_some());
+        let focused = self.dlg_focus.and_then(|i| self.dlg_acts.get(i).copied());
+        let on_slider = focused.is_some_and(|hit| slider_range(&hit.act).is_some());
         match vk {
             0x1B => {
                 self.close_dialog();
@@ -3783,20 +3888,20 @@ impl App {
             0x0D | 0x20 => {
                 // Enter / Space activates the focused control; with no
                 // focus, Enter takes the dialog's confirm/close act.
-                if let Some((_, act)) = focused {
-                    if slider_range(&act).is_none() {
-                        self.dialog_action(act);
+                if let Some(hit) = focused {
+                    if slider_range(&hit.act).is_none() {
+                        self.dialog_action(hit.act);
                     }
                 } else if vk == 0x0D {
                     let act = self
                         .dlg_acts
                         .iter()
-                        .map(|(_, a)| *a)
+                        .map(|hit| hit.act)
                         .find(|a| *a == DlgAct::Confirm)
                         .or_else(|| {
                             self.dlg_acts
                                 .iter()
-                                .map(|(_, a)| *a)
+                                .map(|hit| hit.act)
                                 .find(|a| *a == DlgAct::Close)
                         });
                     if let Some(act) = act {
@@ -3816,7 +3921,8 @@ impl App {
                     _ => SliderKey::PageDown,
                 };
                 if on_slider {
-                    let (rect, act) = focused.unwrap();
+                    let hit = focused.unwrap();
+                    let (rect, act) = (hit.rect, hit.act);
                     if let Some(slider) = slider_for(&act, rect, self.zoom()) {
                         let value = slider.key_value(self.slider_value(&act), key);
                         self.apply_slider_value(&act, value);
@@ -3908,7 +4014,7 @@ impl App {
                     // (Tab to Cancel, Enter cancels), else confirms.
                     match self
                         .dlg_focus
-                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                        .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
                     {
                         Some(act) if act != DlgAct::Field => self.dialog_action(act),
                         _ => self.confirm_dialog(),
@@ -3920,7 +4026,7 @@ impl App {
                     // field it types a space instead (char_input).
                     if let Some(act) = self
                         .dlg_focus
-                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                        .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
                     {
                         if act != DlgAct::Field {
                             self.dialog_action(act);
@@ -3945,7 +4051,7 @@ impl App {
                 0x0D => {
                     match self
                         .dlg_focus
-                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                        .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
                     {
                         Some(act) if act != DlgAct::Field => self.dialog_action(act),
                         _ => self.confirm_dialog(),
@@ -4367,8 +4473,10 @@ impl App {
 
     fn page_move(&mut self, up: bool, shift: bool) {
         let rows = (self.cache.text_rect.height
-            / (self.state.settings.editor_font_size as f32 * 1.7))
-            .max(1.0) as usize;
+            / crate::model::caret::line_height(
+                self.state.settings.editor_font_size as f32 * self.zoom(),
+            ))
+        .max(1.0) as usize;
         if let Some(session) = self.state.session() {
             for _ in 0..rows {
                 if up {
@@ -4637,5 +4745,119 @@ mod drag_tests {
         assert!(!in_scroll_lane(viewport, Point::new(200.0, 100.0), 1.0));
         assert!(!in_scroll_lane(viewport, Point::new(305.0, 10.0), 1.0));
         assert!(!in_scroll_lane(viewport, Point::new(305.0, 230.0), 1.0));
+    }
+
+    #[test]
+    fn scroll_lane_never_reaches_outside_the_viewport() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let viewport = Rect::new(10.0, 20.0, 300.0 * zoom, 200.0 * zoom);
+            let mid_y = viewport.top() + 10.0;
+            // Painted lane and the two forgiving points left of it.
+            assert!(in_scroll_lane(
+                viewport,
+                Point::new(viewport.right() - 14.0 * zoom, mid_y),
+                zoom
+            ));
+            assert!(in_scroll_lane(
+                viewport,
+                Point::new(viewport.right() - 0.5, mid_y),
+                zoom
+            ));
+            // One point past the right or bottom edge is not the lane.
+            assert!(!in_scroll_lane(
+                viewport,
+                Point::new(viewport.right(), mid_y),
+                zoom
+            ));
+            assert!(!in_scroll_lane(
+                viewport,
+                Point::new(viewport.right() + 2.0 * zoom, mid_y),
+                zoom
+            ));
+            assert!(!in_scroll_lane(
+                viewport,
+                Point::new(viewport.right() - 1.0, viewport.bottom()),
+                zoom
+            ));
+            assert!(!in_scroll_lane(
+                viewport,
+                Point::new(viewport.right() - 14.0 * zoom - 0.5, mid_y),
+                zoom
+            ));
+        }
+    }
+
+    #[test]
+    fn track_press_on_the_thumb_bottom_edge_pages() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let viewport = Rect::new(0.0, 0.0, 300.0 * zoom, 200.0 * zoom);
+            let scroll = scroll_from(viewport, 800.0 * zoom, 0.0);
+            let thumb = scroll.thumb(12.0 * zoom, 30.0 * zoom);
+            assert_eq!(
+                track_press_offset(&scroll, thumb.bottom() - 0.5, zoom),
+                0.0,
+                "z{zoom}"
+            );
+            assert_eq!(
+                track_press_offset(&scroll, thumb.bottom(), zoom),
+                180.0 * zoom,
+                "z{zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_over_the_text_is_an_editor_press_not_a_scroll_press() {
+        assert_eq!(press_hit(Some(Hit::ScrollEditor)), Some(Hit::EditorArea));
+        assert_eq!(press_hit(Some(Hit::ScrollPreview)), Some(Hit::PreviewArea));
+        assert_eq!(press_hit(Some(Hit::EditorArea)), Some(Hit::EditorArea));
+        assert_eq!(press_hit(Some(Hit::ScrollList)), Some(Hit::ScrollList));
+        assert_eq!(press_hit(None), None);
+    }
+
+    #[test]
+    fn resize_edges_are_the_same_width_on_all_four_sides() {
+        for (w, h) in [(640.0, 440.0), (960.0, 640.0), (1920.0, 1080.0)] {
+            let edge = 6.0;
+            // Last pixel column/row inside each edge resizes; the first
+            // one past it does not.
+            assert!(resize_edges(5.0, h / 2.0, w, h, edge).0);
+            assert!(!resize_edges(6.0, h / 2.0, w, h, edge).0);
+            assert!(resize_edges(w - 6.0, h / 2.0, w, h, edge).1);
+            assert!(!resize_edges(w - 7.0, h / 2.0, w, h, edge).1);
+            assert!(resize_edges(w / 2.0, 5.0, w, h, edge).2);
+            assert!(!resize_edges(w / 2.0, 6.0, w, h, edge).2);
+            assert!(resize_edges(w / 2.0, h - 6.0, w, h, edge).3);
+            assert!(!resize_edges(w / 2.0, h - 7.0, w, h, edge).3);
+            // Corners report both edges.
+            assert_eq!(
+                resize_edges(0.0, 0.0, w, h, edge),
+                (true, false, true, false)
+            );
+            assert_eq!(
+                resize_edges(w - 1.0, h - 1.0, w, h, edge),
+                (false, true, false, true)
+            );
+        }
+    }
+
+    #[test]
+    fn editor_row_fallback_follows_the_press_direction() {
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let row_h = 24.0 * zoom;
+            let rows = [
+                (0, 5, 0.0, row_h),
+                (6, 11, row_h, row_h),
+                (12, 17, row_h * 2.0, row_h),
+            ];
+            // Above the first row: first row, not last.
+            assert_eq!(editor_row_at(&rows, -10.0 * zoom), Some(rows[0]));
+            // On a shared edge: the lower row (half-open).
+            assert_eq!(editor_row_at(&rows, row_h), Some(rows[1]));
+            assert_eq!(editor_row_at(&rows, row_h - 0.5), Some(rows[0]));
+            // Below the last row: last row.
+            assert_eq!(editor_row_at(&rows, row_h * 10.0), Some(rows[2]));
+            assert_eq!(editor_row_at(&[], 0.0), None);
+        }
     }
 }

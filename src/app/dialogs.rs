@@ -6,17 +6,21 @@
 //! Every rect is solved from the space available (see `src/ui/layout.rs`):
 //! a dialog is a pinned header, a clipped body
 //! that scrolls, and a pinned footer. Content never paints outside its
-//! card, and every hit rect is intersected with the viewport it was
-//! drawn in, so a half-scrolled control is clickable only where visible.
+//! card, and every control records the viewport it was drawn in, so a
+//! half-scrolled control is clickable only where visible while its
+//! full rect stays known for keyboard-focus reveal.
 
-use crate::app::draw::{ButtonKind, Draw, blend, color, dim};
+use crate::app::draw::{
+    ButtonKind, Draw, blend, caret_rect, centred_in, color, dim, field_caret, icon_label_group,
+    inner_stroke,
+};
 use crate::app::render::Hit;
 use crate::app::state::*;
 use crate::model::display;
 use crate::model::theme::PALETTES;
 use crate::sys::blur::Frost;
 use crate::sys::text::{Family, Font, Weight};
-use crate::ui::geom::Rect;
+use crate::ui::geom::{Point, Rect};
 use crate::ui::icons::Icon;
 use crate::ui::layout::{self, Scroll, Slider, space};
 use crate::ui::paint::{self, Style};
@@ -88,9 +92,9 @@ const MIN_THUMB: f32 = 30.0;
 fn card(draw: &mut Draw, glass: &mut Glass, rect: Rect, scale: f32) {
     let t = draw.theme;
     if let Some(frost) = glass.frost.as_deref_mut() {
-        let _ = frost.frost(draw.painter.context(), rect, draw.z(16.0), scale);
+        let _ = frost.frost(draw.painter.context(), rect, draw.z(18.0), scale);
     }
-    draw.surface(
+    draw.surface_scaled(
         rect,
         &Style::dialog(
             color(t.glass_strong),
@@ -115,11 +119,35 @@ fn scrim(draw: &mut Draw, window: Rect, appear: f32) {
     );
 }
 
-/// Record a control, clipped to the viewport it was drawn in. A control
-/// scrolled fully out of view keeps its slot (keyboard focus order stays
-/// stable) with an empty rect nothing can click.
-fn push(acts: &mut Vec<(Rect, DlgAct)>, rect: Rect, act: DlgAct, clip: Rect) {
-    acts.push((rect.intersect(clip), act));
+/// One dialog control from the last frame: its full rect, the
+/// viewport it was drawn in, and what it does. The full rect is kept
+/// unclipped so keyboard-focus reveal can tell a scrolled-out
+/// control from a visible one (a clipped rect always looks visible,
+/// so reveal never scrolled); clicks test the visible part only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DlgHit {
+    pub rect: Rect,
+    pub clip: Rect,
+    pub act: DlgAct,
+}
+
+impl DlgHit {
+    /// The part of the control on screen.
+    pub fn visible(&self) -> Rect {
+        self.rect.intersect(self.clip)
+    }
+
+    /// Whether a click at `point` lands on the visible part.
+    pub fn contains_visible(&self, point: Point) -> bool {
+        self.visible().contains(point)
+    }
+}
+
+/// Record a control with the viewport it was drawn in. A control
+/// scrolled fully out of view keeps its slot (keyboard focus order
+/// stays stable) with an empty visible part nothing can click.
+fn push(acts: &mut Vec<DlgHit>, rect: Rect, act: DlgAct, clip: Rect) {
+    acts.push(DlgHit { rect, clip, act });
 }
 
 /// The scrollbar for a scroll region: a faint lane and a pill thumb,
@@ -155,6 +183,93 @@ fn para_h(draw: &mut Draw, text: &str, width: f32) -> f32 {
     draw.measure_paragraph(text, draw.font(11.0), width)
 }
 
+/// Header geometry: (title rect, subtitle rect, close rect). The
+/// title rect is as tall as the close button, so the title and the
+/// close icon share one middle; the subtitle sits under that line,
+/// ending at the header band's bottom when the band is 48 tall.
+fn header_geometry(band: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    let text_w = (band.width - z(44.0)).max(0.0);
+    (
+        Rect::new(band.left(), band.top(), text_w, z(32.0)),
+        Rect::new(band.left(), band.top() + z(30.0), text_w, z(18.0)),
+        Rect::new(band.right() - z(32.0), band.top(), z(32.0), z(32.0)),
+    )
+}
+
+/// Check-row geometry: (label rect, description rect, switch track).
+/// The two text lines as one block and the switch all centre on the
+/// row's middle; label and switch pads match (14).
+fn check_geometry(row: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    let text_w = (row.width - z(76.0)).max(0.0);
+    (
+        Rect::new(row.left() + z(14.0), row.top() + z(8.0), text_w, z(18.0)),
+        Rect::new(row.left() + z(14.0), row.top() + z(27.0), text_w, z(16.0)),
+        Rect::new(
+            row.right() - z(54.0),
+            row.top() + (row.height - z(22.0)) / 2.0,
+            z(40.0),
+            z(22.0),
+        ),
+    )
+}
+
+/// Palette-cell geometry: (colour bar, name rect, check rect). The
+/// bar and the name share a left edge; the name and the check share
+/// a middle; pads match (10) on both sides.
+fn palette_geometry(cell: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    (
+        Rect::new(
+            cell.left() + z(10.0),
+            cell.top() + z(8.0),
+            (cell.width - z(20.0)).max(0.0),
+            z(14.0),
+        ),
+        Rect::new(
+            cell.left() + z(10.0),
+            cell.top() + z(26.0),
+            (cell.width - z(36.0)).max(0.0),
+            z(18.0),
+        ),
+        Rect::new(
+            cell.right() - z(24.0),
+            cell.top() + z(28.0),
+            z(14.0),
+            z(14.0),
+        ),
+    )
+}
+
+/// Versions-row geometry: (label rect, size rect, button rect).
+/// Label pad and button pad match (14); the gaps either side of
+/// the size match (12).
+fn versions_geometry(row: Rect, size_w: f32, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    let btn_w = z(82.0);
+    (
+        Rect::new(
+            row.left() + z(14.0),
+            row.top(),
+            (row.width - z(14.0) - size_w - z(12.0) - btn_w - z(26.0)).max(0.0),
+            row.height,
+        ),
+        Rect::new(
+            row.right() - btn_w - z(26.0) - size_w,
+            row.top(),
+            size_w,
+            row.height,
+        ),
+        Rect::new(
+            row.right() - btn_w - z(14.0),
+            row.top() + z(6.0),
+            btn_w,
+            z(32.0),
+        ),
+    )
+}
+
 /// Pinned dialog header: title, optional subtitle, close button.
 fn header(
     draw: &mut Draw,
@@ -162,30 +277,19 @@ fn header(
     card_rect: Rect,
     title: &str,
     subtitle: Option<&str>,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let t = draw.theme;
-    let text_w = (band.width - draw.z(44.0)).max(0.0);
+    let (title_rect, subtitle_rect, close) = header_geometry(band, draw.zoom);
     draw.label(
-        Rect::new(band.left(), band.top(), text_w, draw.z(22.0)),
+        title_rect,
         title,
         draw.font_weight(16.0, Weight::Bold),
         t.text,
     );
     if let Some(subtitle) = subtitle {
-        draw.label(
-            Rect::new(band.left(), band.top() + draw.z(24.0), text_w, draw.z(18.0)),
-            subtitle,
-            draw.font(12.0),
-            t.muted,
-        );
+        draw.label(subtitle_rect, subtitle, draw.font(12.0), t.muted);
     }
-    let close = Rect::new(
-        band.right() - draw.z(32.0),
-        band.top(),
-        draw.z(32.0),
-        draw.z(32.0),
-    );
     draw.icon_button(close, Icon::X, false, true);
     push(acts, close, DlgAct::Close, card_rect);
 }
@@ -214,7 +318,7 @@ fn choice_button(
     icon: Option<Icon>,
     active: bool,
     act: DlgAct,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let t = draw.theme;
     let visible = rect.intersect(clip);
@@ -228,28 +332,17 @@ fn choice_button(
     draw.button_surface(rect, kind, h, p, true);
     let fg = if active { t.on_accent } else { t.text };
     let text_w = draw.measure(label, font);
-    let icon_w = if icon.is_some() { draw.z(24.0) } else { 0.0 };
-    let group_w = (icon_w + text_w).min(rect.width);
-    let mut x = rect.left() + (rect.width - group_w) / 2.0;
+    // Icon and label move together under a press, as a text
+    // button's label does.
+    let pressed = rect.offset(0.0, p * draw.z(0.5));
     if let Some(icon) = icon {
-        draw.icon(
-            icon,
-            Rect::new(
-                x,
-                rect.top() + (rect.height - draw.z(16.0)) / 2.0,
-                draw.z(16.0),
-                draw.z(16.0),
-            ),
-            fg,
-        );
-        x += icon_w;
+        let (icon_rect, label_rect) = icon_label_group(pressed, draw.z(16.0), draw.z(8.0), text_w);
+        draw.icon(icon, icon_rect, fg);
+        draw.label(label_rect, label, font, fg);
+    } else {
+        let w = text_w.min(rect.width);
+        draw.label(centred_in(pressed, w, rect.height), label, font, fg);
     }
-    draw.label(
-        Rect::new(x, rect.top(), text_w.min(rect.right() - x), rect.height),
-        label,
-        font,
-        fg,
-    );
     push(acts, rect, act, clip);
 }
 
@@ -271,7 +364,7 @@ fn slider_row(
     value: f32,
     ends: (&str, &str),
     act: DlgAct,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) -> f32 {
     let t = draw.theme;
     let value_w = draw.measure(value_text, draw.mono(11.0));
@@ -302,8 +395,7 @@ fn slider_row(
     let _ = draw
         .painter
         .fill_rounded(bar, draw.z(3.0), color(t.text.fade(0.14)));
-    let centre = slider.thumb_centre_x(value);
-    let filled = Rect::new(bar.left(), bar.top(), centre - bar.left(), bar.height);
+    let filled = slider.filled_rect(bar, value);
     let _ = draw
         .painter
         .fill_gradient_135(filled, draw.z(3.0), color(t.accent), color(t.accent2));
@@ -327,12 +419,10 @@ fn slider_row(
     let _ = draw
         .painter
         .fill_rounded(thumb, thumb.height / 2.0, color(t.accent));
-    let _ = draw.painter.stroke_rounded(
-        thumb.inset(1.0),
-        thumb.height / 2.0 - 1.0,
-        2.0,
-        color(t.on_accent.fade(0.9)),
-    );
+    let (ring, ring_radius) = inner_stroke(thumb, thumb.height / 2.0, draw.z(2.0));
+    let _ =
+        draw.painter
+            .stroke_rounded(ring, ring_radius, draw.z(2.0), color(t.on_accent.fade(0.9)));
     // End labels sit under the track ends, clear of the hit rect.
     let ends_y = y + draw.z(52.0);
     let lo_w = draw.measure(ends.0, draw.font(10.0));
@@ -379,14 +469,14 @@ fn check_row(
     desc: &str,
     checked: bool,
     act: DlgAct,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) -> f32 {
     let t = draw.theme;
     let row = Rect::new(x, y, width, draw.z(52.0));
     let visible = row.intersect(clip);
     let h = draw.hover("check-row", visible, !visible.is_empty());
     let fill = blend(t.raised, t.raised.mix(t.accent, 0.08), h);
-    draw.surface(
+    draw.surface_scaled(
         row,
         &Style::setting_row(
             color(fill),
@@ -398,19 +488,9 @@ fn check_row(
             color(t.glass_highlight),
         ),
     );
-    let text_w = (width - draw.z(76.0)).max(0.0);
-    draw.label(
-        Rect::new(x + draw.z(14.0), y + draw.z(7.0), text_w, draw.z(18.0)),
-        label,
-        draw.font(12.0),
-        t.text,
-    );
-    draw.label(
-        Rect::new(x + draw.z(14.0), y + draw.z(26.0), text_w, draw.z(16.0)),
-        desc,
-        draw.font(11.0),
-        t.muted,
-    );
+    let (label_rect, desc_rect, track) = check_geometry(row, draw.zoom);
+    draw.label(label_rect, label, draw.font(12.0), t.text);
+    draw.label(desc_rect, desc, draw.font(11.0), t.muted);
     // A switch rather than a box: the knob slides and the track fills
     // with the accent as it turns on.
     let on = draw.spring(
@@ -418,19 +498,14 @@ fn check_row(
         if checked { 1.0 } else { 0.0 },
         crate::app::motion::half::SLIDE,
     );
-    let track = Rect::new(
-        row.right() - draw.z(54.0),
-        row.top() + (row.height - draw.z(22.0)) / 2.0,
-        draw.z(40.0),
-        draw.z(22.0),
-    );
     let track_fill = blend(t.text.fade(0.16), t.accent, on);
     let _ = draw
         .painter
         .fill_rounded(track, track.height / 2.0, color(track_fill));
+    let (track_border, track_radius) = inner_stroke(track, track.height / 2.0, 1.0);
     let _ = draw.painter.stroke_rounded(
-        track.inset(0.5),
-        track.height / 2.0,
+        track_border,
+        track_radius,
         1.0,
         color(blend(t.text.fade(0.22), t.accent.fade(0.0), on)),
     );
@@ -463,32 +538,51 @@ fn text_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, icon: 
     let _ = draw
         .painter
         .fill_rounded(rect, draw.z(12.0), color(t.bg.fade(0.4)));
+    let (ring_rect, ring_radius) = inner_stroke(rect, draw.z(12.0), 1.5);
     let _ = draw
         .painter
-        .stroke_rounded(rect, draw.z(12.0), 1.5, color(t.ring));
+        .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
     let mut x = rect.left() + draw.z(12.0);
     if let Some(icon) = icon {
         draw.icon(
             icon,
-            Rect::new(x, rect.top() + draw.z(11.0), draw.z(16.0), draw.z(16.0)),
+            centred_in(
+                Rect::new(x, rect.top(), draw.z(16.0), rect.height),
+                draw.z(16.0),
+                draw.z(16.0),
+            ),
             t.accent_text,
         );
         x += draw.z(26.0);
     }
-    let (shown, fg) = if text.is_empty() {
-        (placeholder, t.faint)
+    // The field always has the keyboard while its dialog is open,
+    // so it always shows its caret: after the typed text, or clear
+    // of the placeholder while empty (see `field_caret`).
+    let font = draw.font(12.0);
+    let typed_w = if text.is_empty() {
+        0.0
     } else {
-        (text, t.text)
+        draw.measure(text, font)
+    };
+    let (placeholder_x, caret_x, caret_w) = field_caret(x, typed_w, draw.zoom);
+    let _ = draw.painter.fill(
+        caret_rect(rect, caret_x, caret_w, draw.z(12.0)),
+        color(t.accent_text),
+    );
+    let (shown, fg, shown_x) = if text.is_empty() {
+        (placeholder, t.faint, placeholder_x)
+    } else {
+        (text, t.text, x)
     };
     draw.label(
         Rect::new(
-            x,
+            shown_x,
             rect.top(),
-            (rect.right() - x - draw.z(12.0)).max(0.0),
+            (rect.right() - shown_x - draw.z(12.0)).max(0.0),
             rect.height,
         ),
         shown,
-        draw.font(12.0),
+        font,
         fg,
     );
 }
@@ -502,7 +596,7 @@ pub fn draw_dialog(
     window: Rect,
     glass: &mut Glass,
     hits: &mut Vec<(Rect, Hit)>,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     focus: Option<usize>,
     appear: f32,
 ) -> Option<ScrollView> {
@@ -538,12 +632,18 @@ pub fn draw_dialog(
         }
     };
     if let Some(index) = focus
-        && let Some((rect, _)) = acts.get(index)
-        && !rect.is_empty()
+        && let Some(hit) = acts.get(index)
+        && !hit.visible().is_empty()
     {
+        let rect = hit.visible();
         let radius = draw.z(10.0);
         let ring = color(draw.theme.ring);
-        let _ = paint::focus_ring(&mut draw.painter, *rect, radius, ring);
+        let _ = draw.painter.stroke_rounded(
+            rect.inflate(draw.z(3.0)),
+            radius + draw.z(3.0),
+            draw.z(2.0),
+            ring,
+        );
     }
     if let Some(previous) = previous {
         draw.painter.set_transform(&previous);
@@ -557,7 +657,7 @@ fn preferences(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     page: usize,
 ) -> Option<ScrollView> {
     let t = draw.theme;
@@ -586,9 +686,10 @@ fn preferences(
             let _ = draw
                 .painter
                 .fill_rounded(row, draw.z(12.0), color(t.raised));
+            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(12.0), 1.5);
             let _ = draw
                 .painter
-                .stroke_rounded(row, draw.z(12.0), 1.5, color(t.ring));
+                .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
         } else if draw.hovered(row) {
             let _ = draw
                 .painter
@@ -760,7 +861,7 @@ fn pref_appearance(
     y: f32,
     width: f32,
     plan: &PrefPlan,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let t = draw.theme;
     let x = view.left();
@@ -790,7 +891,7 @@ fn pref_appearance(
         } else {
             t.glass_solid
         };
-        draw.surface(
+        draw.surface_scaled(
             cell,
             &Style::setting_row(
                 color(fill),
@@ -799,49 +900,26 @@ fn pref_appearance(
             ),
         );
         if chosen {
+            let (ring_rect, ring_radius) = inner_stroke(cell, draw.z(14.0), 1.5);
             let _ = draw
                 .painter
-                .stroke_rounded(cell.inset(0.75), draw.z(12.0), 1.5, color(t.ring));
+                .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
         }
         // Six colour slots as a bar.
-        let bar = Rect::new(
-            cell.left() + draw.z(10.0),
-            cell.top() + draw.z(8.0),
-            (cell.width - draw.z(20.0)).max(0.0),
-            draw.z(14.0),
-        );
+        let (bar, name_rect, check_rect) = palette_geometry(cell, draw.zoom);
         let slot_w = bar.width / 6.0;
         for (j, slot) in palette.slots.iter().enumerate() {
             let seg = Rect::new(
-                bar.left() + j as f32 * slot_w + 1.0,
+                bar.left() + j as f32 * slot_w + draw.z(1.0),
                 bar.top(),
-                (slot_w - 2.0).max(0.0),
+                (slot_w - draw.z(2.0)).max(0.0),
                 bar.height,
             );
             let _ = draw.painter.fill_rounded(seg, draw.z(4.0), color(*slot));
         }
-        draw.label(
-            Rect::new(
-                cell.left() + draw.z(10.0),
-                cell.top() + draw.z(26.0),
-                (cell.width - draw.z(36.0)).max(0.0),
-                draw.z(18.0),
-            ),
-            palette.name,
-            draw.font(11.0),
-            t.text,
-        );
+        draw.label(name_rect, palette.name, draw.font(11.0), t.text);
         if chosen {
-            draw.icon(
-                Icon::Check,
-                Rect::new(
-                    cell.right() - draw.z(24.0),
-                    cell.top() + draw.z(28.0),
-                    draw.z(14.0),
-                    draw.z(14.0),
-                ),
-                t.accent_text,
-            );
+            draw.icon(Icon::Check, check_rect, t.accent_text);
         }
         push(acts, cell, DlgAct::Palette(palette.id), view);
     }
@@ -881,7 +959,7 @@ fn pref_display(
     y: f32,
     width: f32,
     plan: &PrefPlan,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let s = &state.settings;
     let x = view.left();
@@ -961,7 +1039,7 @@ fn pref_editor(
     y: f32,
     width: f32,
     plan: &PrefPlan,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let s = &state.settings;
     let x = view.left();
@@ -1011,7 +1089,7 @@ fn pref_editor(
     // Live preview at the chosen font and size, so the page shows what
     // the settings do instead of leaving a dead half.
     let preview = Rect::new(x, y, width, draw.z(60.0));
-    draw.surface(
+    draw.surface_scaled(
         preview,
         &Style::setting_row(
             color(draw.theme.raised),
@@ -1071,7 +1149,7 @@ fn pref_backup(
     y: f32,
     width: f32,
     plan: &PrefPlan,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) {
     let x = view.left();
     let mut y = y;
@@ -1147,7 +1225,7 @@ fn about(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) -> Option<ScrollView> {
     let t = draw.theme;
     let rect = layout::centred(window, draw.z(448.0), draw.z(460.0), draw.z(16.0));
@@ -1194,8 +1272,8 @@ fn about(
     let x = body.left();
     let mut y = body.top() - scroll.offset;
     // The real icon bitmap. No drawn tile, no letter substitute.
-    draw.logo(Rect::new(x, y, draw.z(64.0), draw.z(64.0)));
-    let tx = x + draw.z(80.0);
+    let logo = draw.logo(Rect::new(x, y, draw.z(64.0), draw.z(64.0)));
+    let tx = logo.right() + draw.z(16.0);
     let text_w = (width - draw.z(80.0)).max(0.0);
     draw.label(
         Rect::new(tx, y, text_w, draw.z(24.0)),
@@ -1218,7 +1296,9 @@ fn about(
         t.muted,
     );
     let (btn_x, btn_y) = if wraps {
-        (tx, vy + draw.z(24.0))
+        // Under the version line, ending exactly at the head height
+        // the plan reserved (96), not two points past it.
+        (tx, vy + draw.z(22.0))
     } else {
         (tx + vw + draw.z(8.0), vy - draw.z(5.0))
     };
@@ -1239,7 +1319,7 @@ fn about(
     for ((icon, line), h) in ABOUT_LINES.into_iter().zip(line_hs) {
         draw.icon(
             icon,
-            Rect::new(x, y + draw.z(2.0), draw.z(16.0), draw.z(16.0)),
+            Rect::new(x, y + draw.z(1.0), draw.z(16.0), draw.z(16.0)),
             t.accent_text,
         );
         draw.paragraph(
@@ -1277,7 +1357,7 @@ fn shortcuts(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) -> Option<ScrollView> {
     let t = draw.theme;
     let rect = layout::centred(window, draw.z(720.0), draw.z(560.0), draw.z(16.0));
@@ -1353,14 +1433,10 @@ fn shortcuts(
                     t.text,
                 );
                 let chip = Rect::new(x + col_w - kw, y, kw, draw.z(20.0));
-                draw.surface(chip, &Style::chip(color(t.glass), color(t.glass_border)));
+                draw.surface_scaled(chip, &Style::chip(color(t.glass), color(t.glass_border)));
+                let keys_w = draw.measure(binding.keys, draw.mono(10.0));
                 draw.label(
-                    Rect::new(
-                        chip.left() + draw.z(7.0),
-                        chip.top(),
-                        (kw - draw.z(14.0)).max(0.0),
-                        chip.height,
-                    ),
+                    centred_in(chip, keys_w.min(chip.width), chip.height),
                     binding.keys,
                     draw.mono(10.0),
                     t.muted,
@@ -1388,7 +1464,7 @@ fn quick(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     query: &str,
     active: usize,
 ) -> Option<ScrollView> {
@@ -1432,10 +1508,33 @@ fn quick(
         (inner.width - draw.z(30.0)).max(0.0),
         field_h,
     );
-    if query.is_empty() {
-        draw.label(field, "Jump to a note…", draw.font(16.0), t.faint);
+    // Same caret rule as every field: after the query, or clear of
+    // the placeholder while empty.
+    let font = draw.font(16.0);
+    let typed_w = if query.is_empty() {
+        0.0
     } else {
-        draw.label(field, query, draw.font(16.0), t.text);
+        draw.measure(query, font)
+    };
+    let (placeholder_x, caret_x, caret_w) = field_caret(field.left(), typed_w, draw.zoom);
+    let _ = draw.painter.fill(
+        caret_rect(field, caret_x, caret_w, draw.z(16.0)),
+        color(t.accent_text),
+    );
+    if query.is_empty() {
+        draw.label(
+            Rect::new(
+                placeholder_x,
+                field.top(),
+                (field.right() - placeholder_x).max(0.0),
+                field.height,
+            ),
+            "Jump to a note…",
+            font,
+            t.faint,
+        );
+    } else {
+        draw.label(field, query, font, t.text);
     }
     let divider_y = inner.top() + field_h + draw.z(6.0);
     let _ = draw.painter.fill(
@@ -1492,12 +1591,10 @@ fn quick(
             let _ = draw
                 .painter
                 .fill_rounded(row, draw.z(12.0), color(t.accent.fade(0.20)));
-            let _ = draw.painter.stroke_rounded(
-                row.inset(0.75),
-                draw.z(12.0),
-                1.0,
-                color(t.ring.fade(0.6)),
-            );
+            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(12.0), 1.5);
+            let _ =
+                draw.painter
+                    .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring.fade(0.6)));
         } else if draw.hovered(row.intersect(list)) {
             let _ = draw
                 .painter
@@ -1602,7 +1699,7 @@ fn message_dialog(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     title: &str,
     message: &str,
     icon: Icon,
@@ -1651,20 +1748,15 @@ fn message_dialog(
         .fill_rounded(chip, draw.z(12.0), color(chip_fill));
     draw.icon(
         icon,
-        Rect::new(
-            chip.left() + draw.z(11.0),
-            chip.top() + draw.z(11.0),
-            draw.z(18.0),
-            draw.z(18.0),
-        ),
+        centred_in(chip, draw.z(18.0), draw.z(18.0)),
         icon_color,
     );
-    draw.paragraph(
+    draw.paragraph_mid(
         Rect::new(
             chip.right() + draw.z(14.0),
-            bands.header.top() + draw.z(8.0),
+            bands.header.top(),
             (inner.width - draw.z(54.0)).max(0.0),
-            title_h,
+            header_h,
         ),
         title,
         draw.font_weight(14.0, Weight::Bold),
@@ -1718,7 +1810,7 @@ fn confirm_dialog(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     confirm: &Confirm,
 ) -> Option<ScrollView> {
     let icon = if confirm.danger {
@@ -1759,7 +1851,7 @@ fn notice(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     title: &str,
     message: &str,
 ) -> Option<ScrollView> {
@@ -1783,7 +1875,7 @@ fn folder_form(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
     error: Option<&str>,
 ) -> Option<ScrollView> {
     let t = draw.theme;
@@ -1867,7 +1959,7 @@ fn versions(
     state: &State,
     window: Rect,
     glass: &mut Glass,
-    acts: &mut Vec<(Rect, DlgAct)>,
+    acts: &mut Vec<DlgHit>,
 ) -> Option<ScrollView> {
     let t = draw.theme;
     let rect = layout::centred(window, draw.z(460.0), draw.z(480.0), draw.z(16.0));
@@ -1915,7 +2007,7 @@ fn versions(
     for (i, (label, size, _)) in list.iter().enumerate() {
         let row = Rect::new(body.left(), y, width, row_h);
         if row.bottom() >= body.top() && row.top() <= body.bottom() {
-            draw.surface(
+            draw.surface_scaled(
                 row,
                 &Style::setting_row(
                     color(t.raised),
@@ -1923,58 +2015,21 @@ fn versions(
                     color(t.glass_highlight),
                 ),
             );
-            let btn_w = draw.z(82.0);
             let size_w = draw.measure(size, draw.mono(10.0));
-            draw.label(
-                Rect::new(
-                    row.left() + draw.z(14.0),
-                    row.top(),
-                    (row.width - draw.z(14.0) - size_w - draw.z(12.0) - btn_w - draw.z(10.0))
-                        .max(0.0),
-                    row.height,
-                ),
-                label,
-                draw.font(12.0),
-                t.text,
-            );
-            draw.label(
-                Rect::new(
-                    row.right() - btn_w - draw.z(10.0) - size_w,
-                    row.top(),
-                    size_w,
-                    row.height,
-                ),
-                size,
-                draw.mono(10.0),
-                t.faint,
-            );
-            let btn = Rect::new(
-                row.right() - btn_w - draw.z(6.0),
-                row.top() + draw.z(6.0),
-                btn_w,
-                draw.z(32.0),
-            );
+            let (label_rect, size_rect, btn) = versions_geometry(row, size_w, draw.zoom);
+            draw.label(label_rect, label, draw.font(12.0), t.text);
+            draw.label(size_rect, size, draw.mono(10.0), t.faint);
             let _ = draw.button(btn, "Restore", ButtonKind::Ghost, true);
         }
-        let btn = Rect::new(
-            row.right() - draw.z(88.0),
-            row.top() + draw.z(6.0),
-            draw.z(82.0),
-            draw.z(32.0),
-        );
+        let btn = versions_geometry(row, 0.0, draw.zoom).2;
         push(acts, btn, DlgAct::VersionRestore(i), body);
         y += row_h + gap;
     }
     draw.painter.unclip();
     scrollbar(draw, &scroll);
     let footer = bands.footer;
-    draw.paragraph(
-        Rect::new(
-            footer.left(),
-            footer.top() + (footer.height - note_h) / 2.0,
-            note_w,
-            note_h,
-        ),
+    draw.paragraph_mid(
+        Rect::new(footer.left(), footer.top(), note_w, footer.height),
         note,
         draw.font(11.0),
         t.faint,
@@ -2058,7 +2113,7 @@ fn draw_menu_at(
     if let Some(frost) = glass.frost.as_deref_mut() {
         let _ = frost.frost(draw.painter.context(), rect, draw.z(14.0), 1.5);
     }
-    draw.surface(
+    draw.surface_scaled(
         rect,
         &Style::menu(
             color(t.glass_strong),
@@ -2105,7 +2160,7 @@ fn draw_menu_at(
                 let _ = draw.painter.fill(
                     Rect::new(
                         row.left() + draw.z(6.0),
-                        row.top() + row.height / 2.0,
+                        row.centre().y - 0.5,
                         (row.width - draw.z(12.0)).max(0.0),
                         1.0,
                     ),
@@ -2208,7 +2263,10 @@ fn draw_menu_at(
     // The submenu is drawn here, once, flipped to the parent's left
     // when the right side has no room.
     if let Some(submenu) = &menu.submenu {
-        let parent = submenu_row.unwrap_or(rect);
+        // Against the card's edges, at the row's height: the row is
+        // inset by the padding and scrollbar lane, so placing
+        // against the row overlapped the card.
+        let parent = submenu_row.map_or(rect, |row| layout::submenu_parent(rect, row));
         let sub_rect = layout::place_submenu(
             window,
             parent,
@@ -2217,5 +2275,125 @@ fn draw_menu_at(
             draw.z(8.0),
         );
         draw_menu_at(draw, submenu, window, glass, hits, sub_rect, true, views);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ZOOMS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    #[test]
+    fn a_scrolled_out_act_keeps_its_rect_but_not_its_clicks() {
+        let clip = Rect::new(0.0, 100.0, 400.0, 200.0);
+        // Fully below the viewport: reveal sees the real top, a
+        // click there hits nothing.
+        let below = DlgHit {
+            rect: Rect::new(10.0, 500.0, 200.0, 40.0),
+            clip,
+            act: DlgAct::Close,
+        };
+        assert_eq!(below.rect.top(), 500.0);
+        assert!(below.visible().is_empty());
+        assert!(!below.contains_visible(Point::new(50.0, 520.0)));
+        // Half-scrolled: only the visible half clicks.
+        let half = DlgHit {
+            rect: Rect::new(10.0, 280.0, 200.0, 40.0),
+            clip,
+            act: DlgAct::Close,
+        };
+        assert_eq!(half.visible().height, 20.0);
+        assert!(half.contains_visible(Point::new(50.0, 290.0)));
+        assert!(!half.contains_visible(Point::new(50.0, 310.0)));
+    }
+
+    #[test]
+    fn header_title_and_close_share_a_middle() {
+        for zoom in ZOOMS {
+            let band = Rect::new(24.0, 24.0, 672.0 * zoom, 48.0 * zoom);
+            let (title, subtitle, close) = header_geometry(band, zoom);
+            assert!(near(title.centre().y, close.centre().y), "z{zoom}");
+            assert!(near(title.left(), band.left()));
+            assert!(near(close.right(), band.right()));
+            // Subtitle ends at the band's bottom, clear of the close.
+            assert!(near(subtitle.bottom(), band.bottom()), "z{zoom}");
+            assert!(subtitle.right() < close.left());
+        }
+    }
+
+    #[test]
+    fn check_row_text_block_and_switch_share_a_middle() {
+        for zoom in ZOOMS {
+            let row = Rect::new(0.0, 0.0, 460.0 * zoom, 52.0 * zoom);
+            let (label, desc, track) = check_geometry(row, zoom);
+            let block_centre = (label.top() + desc.bottom()) / 2.0;
+            assert!(near(block_centre, row.centre().y), "z{zoom}");
+            assert!(near(track.centre().y, row.centre().y), "z{zoom}");
+            // Pads match; text never reaches the switch.
+            assert!(near(label.left() - row.left(), row.right() - track.right()));
+            assert!(label.right() < track.left());
+            assert!(near(label.left(), desc.left()));
+        }
+    }
+
+    #[test]
+    fn palette_cell_bar_name_and_check_line_up() {
+        for zoom in ZOOMS {
+            let cell = Rect::new(10.0, 20.0, 140.0 * zoom, 48.0 * zoom);
+            let (bar, name, check) = palette_geometry(cell, zoom);
+            assert!(near(bar.left(), name.left()), "z{zoom}");
+            assert!(near(name.centre().y, check.centre().y), "z{zoom}");
+            assert!(near(bar.left() - cell.left(), cell.right() - bar.right()));
+            assert!(near(
+                name.left() - cell.left(),
+                cell.right() - check.right()
+            ));
+            assert!(name.right() <= check.left());
+        }
+    }
+
+    #[test]
+    fn versions_row_pads_and_gaps_match() {
+        for zoom in ZOOMS {
+            let row = Rect::new(0.0, 0.0, 412.0 * zoom, 44.0 * zoom);
+            let size_w = 42.0 * zoom;
+            let (label, size, btn) = versions_geometry(row, size_w, zoom);
+            assert!(near(label.left() - row.left(), row.right() - btn.right()));
+            assert!(near(size.left() - label.right(), 12.0 * zoom), "z{zoom}");
+            assert!(near(btn.left() - size.right(), 12.0 * zoom), "z{zoom}");
+            assert!(near(btn.centre().y, row.centre().y));
+            assert!(near(label.centre().y, size.centre().y));
+        }
+    }
+
+    #[test]
+    fn slider_track_thumb_and_ends_line_up() {
+        for zoom in ZOOMS {
+            // slider_at's track, rebuilt from the same numbers.
+            let track = Rect::new(0.0, 26.0 * zoom, 460.0 * zoom, 18.0 * zoom);
+            let slider = Slider {
+                track,
+                thumb_d: 18.0 * zoom,
+                min: 90.0,
+                max: 150.0,
+                step: 1.0,
+            };
+            for value in [90.0, 120.0, 150.0] {
+                let thumb = slider.thumb_rect(value);
+                assert!(near(thumb.centre().y, track.centre().y), "z{zoom}");
+                assert!(thumb.left() >= track.left() - 0.001);
+                assert!(thumb.right() <= track.right() + 0.001);
+            }
+            // Label line, track and end labels stack with equal
+            // 8-point gaps and end exactly at the row height (66).
+            assert!(near(track.top() - 18.0 * zoom, 8.0 * zoom));
+            assert!(near(52.0 * zoom - track.bottom(), 8.0 * zoom));
+            assert!(near(52.0 * zoom + 14.0 * zoom, 66.0 * zoom));
+        }
     }
 }

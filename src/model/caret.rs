@@ -8,8 +8,361 @@
 //! line count from the last computed (text, pos, line) when it can
 //! prove the prefix is unchanged, and falls back to a full scan
 //! otherwise. Both numbers are exact on every path.
+//!
+//! The second half of this module is the editor's text geometry, kept
+//! here as plain numbers so it can be tested without a window: one
+//! origin and one baseline shared by typed text, the caret,
+//! selection and find highlights, spell squiggles, the line number
+//! gutter, and the preview's markers. Everything that draws
+//! text in the editor takes its vertical placement from these
+//! functions rather than re-deriving it, so the pieces cannot drift
+//! apart again.
 
 use unicode_segmentation::UnicodeSegmentation;
+
+// ---------------------------------------------------------------------
+// Text geometry: the shared origin and baseline.
+//
+// A line of editor text is laid out with a uniform line spacing of
+// `font size × LINE_HEIGHT_RATIO`, and its baseline sits
+// `BASELINE_RATIO` of the way down that line box (the ratio
+// DirectWrite's own documentation calls reasonable, and the one
+// `sys::text` hands to `SetLineSpacing`). Typed text, the placeholder
+// shown for an empty note, and the first preview paragraph all draw
+// with the same spacing from the same top, so their baselines are
+// the same number: `origin_y + baseline_offset(size)`. Only the
+// placeholder's left edge moves, clear of the caret (see
+// `placeholder_left`); typed text keeps the origin.
+// The caret, gutter numbers, list markers and squiggles are placed
+// from that baseline, never from a line box's top or bottom, because
+// the line box (1.7 em) is much taller than the glyphs in it.
+
+/// Editor line spacing as a multiple of the font size.
+pub const LINE_HEIGHT_RATIO: f32 = 1.7;
+
+/// Where the baseline sits inside a uniformly spaced line box, as a
+/// fraction of the line height.
+pub const BASELINE_RATIO: f32 = 0.8;
+
+/// The height of one editor line at `font_size` (already zoomed).
+pub fn line_height(font_size: f32) -> f32 {
+    font_size * LINE_HEIGHT_RATIO
+}
+
+/// Distance from a line box's top to its baseline at `font_size`.
+pub fn baseline_offset(font_size: f32) -> f32 {
+    line_height(font_size) * BASELINE_RATIO
+}
+
+/// The baseline of the first line drawn at `origin_y`. The placeholder
+/// and the first line of typed text share this exactly, at any zoom,
+/// because both are the same layout drawn at the same origin.
+pub fn first_line_baseline(origin_y: f32, font_size: f32) -> f32 {
+    origin_y + baseline_offset(font_size)
+}
+
+/// The top at which a single-line layout must be drawn so that its
+/// baseline lands on `target_baseline`, given the layout's own
+/// baseline offset from its top. Gutter numbers, list markers, tag
+/// chips and table cells are placed this way: centred-in-a-rect
+/// placement (`label`) puts each font's line box in the middle of the
+/// rect, which leaves different fonts on different baselines.
+pub fn baseline_aligned_top(target_baseline: f32, layout_baseline: f32) -> f32 {
+    target_baseline - layout_baseline
+}
+
+/// The baseline for a position inside a laid-out paragraph, from the
+/// paragraph's visual lines as `(start, end, baseline)` in UTF-16
+/// units. A position at a wrap point belongs to the line it starts
+/// (that is where the caret is drawn); a position at the very end
+/// belongs to the last line. `None` only when there are no lines.
+pub fn baseline_for_position(lines: &[(u32, u32, f32)], position: u32) -> Option<f32> {
+    for &(start, end, baseline) in lines {
+        if position >= start && position < end {
+            return Some(baseline);
+        }
+    }
+    lines.last().map(|&(_, _, baseline)| baseline)
+}
+
+/// Vertical metrics of one typeface at one size, in points: how far
+/// the font box reaches above and below the baseline, and the height
+/// of a capital letter. From the font's own design metrics, scaled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub cap_height: f32,
+    pub x_height: f32,
+}
+
+impl FontMetrics {
+    /// Plausible metrics when the real ones cannot be read: the caret
+    /// still gets a font-sized box instead of a line-sized one.
+    pub fn fallback(font_size: f32) -> FontMetrics {
+        FontMetrics {
+            ascent: font_size,
+            descent: font_size * 0.25,
+            cap_height: font_size * 0.69,
+            x_height: font_size * 0.52,
+        }
+    }
+}
+
+/// Scale design-unit metrics (`ascent`, `descent`, `cap_height`,
+/// `x_height` in a font of `units_per_em`) to `font_size` points.
+/// `None` for a font that reports no usable units.
+pub fn font_metrics_from_design(
+    units_per_em: u16,
+    ascent: u16,
+    descent: u16,
+    cap_height: u16,
+    x_height: u16,
+    font_size: f32,
+) -> Option<FontMetrics> {
+    if units_per_em == 0 || font_size <= 0.0 {
+        return None;
+    }
+    let scale = font_size / f32::from(units_per_em);
+    Some(FontMetrics {
+        ascent: f32::from(ascent) * scale,
+        descent: f32::from(descent) * scale,
+        cap_height: f32::from(cap_height) * scale,
+        x_height: f32::from(x_height) * scale,
+    })
+}
+
+/// The caret bar's width in points. A caret is a system-width mark,
+/// not a glyph: it scales with the app zoom, not with the editor font
+/// size, and it is narrow enough to sit in the bearing gap between
+/// two glyphs. The old fixed 2 points was wider than the left bearing
+/// of most letters at ordinary sizes, so at the start of a line it
+/// painted over the first letter's stem.
+pub fn caret_width(zoom: f32) -> f32 {
+    (1.25 * zoom).clamp(1.0, 2.0)
+}
+
+/// Where the caret bar is painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretBar {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl CaretBar {
+    pub fn right(&self) -> f32 {
+        self.left + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.top + self.height
+    }
+}
+
+/// The caret bar for an insertion point at `boundary_x` on a line
+/// whose baseline is `baseline_y`.
+///
+/// Horizontally the bar is centred on the boundary DirectWrite
+/// reports. That boundary is the advance edge between two glyphs: the
+/// ink of the glyph before it ends one right-bearing short of it and
+/// the ink of the glyph after it starts one left-bearing past it, so
+/// a narrow bar centred there sits in the bearing gap. The same rule
+/// covers every position with no special cases: line start (half the
+/// bar in the side padding, half in the first letter's bearing),
+/// after a space or tab (whitespace on both sides), line end (half
+/// past the last advance, into the padding), a wrapped line's start,
+/// and right-to-left text, where the boundary is still the advance
+/// edge and centring is direction-blind.
+///
+/// Vertically the bar spans the font box, ascent above the baseline
+/// to descent below it — the height a native edit control gives its
+/// caret. It is not the line box: at 1.7 em spacing a line-tall caret
+/// hangs far below the descenders and reads as taller than the text.
+pub fn caret_bar(
+    boundary_x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    metrics: FontMetrics,
+    zoom: f32,
+) -> CaretBar {
+    let metrics = if metrics.ascent + metrics.descent > 0.0 {
+        metrics
+    } else {
+        FontMetrics::fallback(font_size)
+    };
+    let width = caret_width(zoom);
+    CaretBar {
+        left: boundary_x - width / 2.0,
+        top: baseline_y - metrics.ascent,
+        width,
+        height: metrics.ascent + metrics.descent,
+    }
+}
+
+/// Clear space between the caret and placeholder text, logical
+/// points. One number for the editor and the fields, so the caret
+/// stands the same distance clear of a placeholder everywhere.
+pub const PLACEHOLDER_GAP: f32 = 2.5;
+
+/// Where the empty editor's placeholder starts, given the x typed
+/// text starts at. Only the placeholder moves: typed text keeps the
+/// origin, the placeholder shifts right so the caret bar (centred on
+/// the origin) sits clear before its first letter by
+/// [`PLACEHOLDER_GAP`], the same gap a field leaves. Its font and
+/// baseline are the typed text's, unchanged.
+pub fn placeholder_left(origin_x: f32, zoom: f32) -> f32 {
+    origin_x + caret_width(zoom) / 2.0 + PLACEHOLDER_GAP * zoom
+}
+
+/// How many visual rows a paragraph of `text` wraps to at `width`,
+/// estimated from character widths. The editor lays out only the
+/// rows near the viewport exactly and estimates the rest with this,
+/// so a long note opens at once; the estimate is also what places a
+/// caret that jumped outside the laid-out rows.
+pub fn estimated_line_rows(text: &str, width: f32, font_size: f32) -> usize {
+    if text.is_empty() || width <= 0.0 {
+        return 1;
+    }
+    let mut units = 0.0f32;
+    for ch in text.chars() {
+        units += if (ch as u32) >= 0x1100 { 1.0 } else { 0.52 };
+    }
+    let per_row = (width / (font_size * 0.52)).max(8.0);
+    ((units * 0.52 / per_row).ceil() as usize).max(1)
+}
+
+/// The `(top, height)` of the paragraph holding `caret`, for
+/// scrolling it into view. `rows` is the last frame's laid-out
+/// segment as `(start, end, top, height)`; when the caret is inside
+/// it the answer is exact. When it jumped outside (Ctrl+End in a
+/// long note) the segment's nearest row anchors the estimate and
+/// the paragraphs between are measured with [`estimated_line_rows`],
+/// the same estimate the painter used for their heights, so the
+/// scroll lands where the next frame paints the caret. With no rows
+/// at all the estimate runs from the top of the note.
+pub fn caret_row(
+    content: &str,
+    caret: usize,
+    rows: &[(usize, usize, f32, f32)],
+    width: f32,
+    font_size: f32,
+) -> Option<(f32, f32)> {
+    if font_size <= 0.0 {
+        return None;
+    }
+    if let Some((_, _, top, height)) = rows.iter().find(|(s, e, _, _)| caret >= *s && caret <= *e) {
+        return Some((*top, *height));
+    }
+    let caret = caret.min(content.len());
+    // The anchor: the last laid-out row at or before the caret, else
+    // the first one after it.
+    let anchor = rows
+        .iter()
+        .rev()
+        .find(|(s, _, _, _)| *s <= caret)
+        .or_else(|| rows.first());
+    let line_h = line_height(font_size);
+    let mut est_y = 0.0f32;
+    let mut anchor_est = None;
+    let mut caret_est = None;
+    let mut start = 0usize;
+    loop {
+        let end = content[start..]
+            .find('\n')
+            .map_or(content.len(), |at| start + at);
+        let height = estimated_line_rows(&content[start..end], width, font_size) as f32 * line_h;
+        if let Some((anchor_start, _, _, _)) = anchor {
+            if start == *anchor_start {
+                anchor_est = Some(est_y);
+            }
+        }
+        if caret >= start && caret <= end {
+            caret_est = Some((est_y, height));
+        }
+        if end >= content.len() {
+            break;
+        }
+        est_y += height;
+        start = end + 1;
+    }
+    let (caret_y, height) = caret_est?;
+    let top = match (anchor, anchor_est) {
+        (Some((_, _, anchor_top, _)), Some(anchor_y)) => anchor_top + (caret_y - anchor_y),
+        _ => caret_y,
+    };
+    Some((top.max(0.0), height))
+}
+
+/// The vertical span of a selection or find highlight on one visual
+/// line: the whole line box, so highlights on neighbouring lines
+/// tile with no gap and no overlap. Returns `(top, height)` for a
+/// line whose box starts at `line_top`. The baseline inside the span
+/// is at `BASELINE_RATIO` of the height, the same baseline the glyphs
+/// and the caret use.
+pub fn highlight_span(line_top: f32, font_size: f32) -> (f32, f32) {
+    (line_top, line_height(font_size))
+}
+
+/// How far below the baseline a spell squiggle's lowest point sits.
+/// Derived from the baseline, not from the line box's bottom: the old
+/// `rect.bottom - 2` floated further from the text the larger the
+/// font and zoom, because the line box grows at 1.7 em while the
+/// glyphs grow at 1 em.
+pub fn squiggle_drop(font_size: f32) -> f32 {
+    (font_size * 0.14).clamp(1.5, 4.0)
+}
+
+/// The squiggle's vertical extent `(top, bottom)` for a line on
+/// `baseline_y`: a shallow wave just under the baseline, crossing
+/// descenders the way every spell checker draws it.
+pub fn squiggle_span(baseline_y: f32, font_size: f32) -> (f32, f32) {
+    let bottom = baseline_y + squiggle_drop(font_size);
+    let amplitude = (font_size * 0.1).clamp(1.0, 2.5);
+    (bottom - amplitude, bottom)
+}
+
+/// The squiggle's horizontal period at `font_size`.
+pub fn squiggle_step(font_size: f32) -> f32 {
+    (font_size * 0.28).clamp(3.0, 7.0)
+}
+
+/// How far a single-line field's text must shift left so its end (and
+/// the caret after it) stays visible when the text is wider than the
+/// field. Zero when it fits; the placeholder never shifts, so it and
+/// short typed text share the field's origin.
+pub fn field_text_shift(text_width: f32, inner_width: f32) -> f32 {
+    (text_width - inner_width).max(0.0)
+}
+
+/// A task checkbox in the preview, as `(top, side)` for a list item
+/// whose first line box starts at `line_top` and whose text is set at
+/// `base` points. The box scales with the text and is centred on the
+/// first line's cap height, so it sits beside the words at any editor
+/// font size instead of floating at a fixed offset from the line top.
+pub fn task_checkbox(line_top: f32, base: f32, cap_height: f32) -> (f32, f32) {
+    let side = (16.0 * base / 14.0).max(1.0);
+    let cap = if cap_height > 0.0 {
+        cap_height
+    } else {
+        base * 0.69
+    };
+    let centre = line_top + baseline_offset(base) - cap / 2.0;
+    (centre - side / 2.0, side)
+}
+
+/// Fit an image of `width`×`height` inside `max_width`×`max_height`
+/// without enlarging it and without changing its shape. Capping the
+/// width and height separately, as the preview once did, stretches
+/// any image whose scaled height still exceeds the cap.
+pub fn fit_within(width: f32, height: f32, max_width: f32, max_height: f32) -> (f32, f32) {
+    if width <= 0.0 || height <= 0.0 || max_width <= 0.0 || max_height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let scale = (max_width / width).min(max_height / height).min(1.0);
+    (width * scale, height * scale)
+}
 
 /// The last computed line count, for [`line_col_cached`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,5 +518,266 @@ mod tests {
         assert_eq!(line_col(family, family.len()), (1, 4));
         // Persian letter with a vowel mark is one.
         assert_eq!(line_col("\u{628}\u{64e}x", 4), (1, 2));
+    }
+
+    // -- Text geometry -------------------------------------------------
+    //
+    // The zooms the settings allow, and a 14-point editor font. Every
+    // assertion below is about the shared origin: the placeholder, the
+    // first typed line, the caret, the gutter and the squiggle must
+    // all agree on where the baseline is, at every zoom.
+
+    const ZOOMS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    #[test]
+    fn placeholder_and_typed_text_share_one_baseline_at_every_zoom() {
+        // Both are the same layout at the same origin with the same
+        // spacing, so the first baseline is one number. The old
+        // placeholder was centred in a fixed 24-point rect in the UI
+        // font, which put its baseline points above this one.
+        for zoom in ZOOMS {
+            let size = 14.0 * zoom;
+            let origin_y = 100.0;
+            let baseline = first_line_baseline(origin_y, size);
+            assert!(close(baseline, origin_y + size * 1.7 * 0.8), "zoom {zoom}");
+            // The line box the highlight paints contains that baseline
+            // at the same ratio the layout was given.
+            let (top, height) = highlight_span(origin_y, size);
+            assert!(
+                close(top + height * BASELINE_RATIO, baseline),
+                "zoom {zoom}"
+            );
+            // The caret on the empty first line hangs from the same
+            // baseline: its font box, not the line box.
+            let metrics = FontMetrics::fallback(size);
+            let bar = caret_bar(40.0, baseline, size, metrics, zoom);
+            assert!(
+                close(bar.bottom(), baseline + metrics.descent),
+                "zoom {zoom}"
+            );
+            assert!(bar.height < height, "caret shorter than the line box");
+        }
+    }
+
+    #[test]
+    fn caret_is_centred_on_the_boundary_at_every_position() {
+        // Line start, after a space, line end, wrapped-line start and
+        // an RTL boundary are all the same rule: the bar's centre is
+        // the advance boundary, so it sits in the bearing gap and
+        // never paints over the next glyph's stem the way the old
+        // 2-point bar did at the placeholder's F.
+        for zoom in ZOOMS {
+            for boundary in [40.0, 47.5, 320.0] {
+                let bar = caret_bar(
+                    boundary,
+                    120.0,
+                    14.0 * zoom,
+                    FontMetrics::fallback(14.0 * zoom),
+                    zoom,
+                );
+                assert!(close(bar.left + bar.width / 2.0, boundary), "zoom {zoom}");
+                assert!(bar.width <= 2.0 && bar.width >= 1.0, "zoom {zoom}");
+            }
+        }
+        // Width follows zoom, not the editor font size: a 26-point
+        // font at zoom 100 gets the same bar as a 12-point one.
+        let small = caret_bar(0.0, 0.0, 12.0, FontMetrics::fallback(12.0), 1.0);
+        let large = caret_bar(0.0, 0.0, 26.0, FontMetrics::fallback(26.0), 1.0);
+        assert!(close(small.width, large.width));
+        assert!(large.height > small.height);
+    }
+
+    #[test]
+    fn caret_height_is_the_font_box_not_the_line_box() {
+        // Segoe UI's design metrics at 14 points: ascent and descent
+        // from the font, scaled. The bar must end at the descent, not
+        // at the bottom of the 1.7 em line box.
+        let metrics =
+            font_metrics_from_design(2048, 2210, 514, 1434, 1060, 14.0).expect("usable metrics");
+        assert!(close(metrics.ascent, 2210.0 * 14.0 / 2048.0));
+        assert!(close(metrics.descent, 514.0 * 14.0 / 2048.0));
+        let baseline = first_line_baseline(0.0, 14.0);
+        let bar = caret_bar(0.0, baseline, 14.0, metrics, 1.0);
+        assert!(close(bar.top, baseline - metrics.ascent));
+        assert!(close(bar.bottom(), baseline + metrics.descent));
+        assert!(
+            bar.bottom() < line_height(14.0),
+            "above the line-box bottom"
+        );
+        assert!(bar.top > 0.0, "below the line-box top");
+        // A font reporting nothing usable falls back, never to zero.
+        assert!(font_metrics_from_design(0, 1, 1, 1, 1, 14.0).is_none());
+        let bar = caret_bar(
+            0.0,
+            baseline,
+            14.0,
+            FontMetrics {
+                ascent: 0.0,
+                descent: 0.0,
+                cap_height: 0.0,
+                x_height: 0.0,
+            },
+            1.0,
+        );
+        assert!(bar.height > 0.0);
+    }
+
+    #[test]
+    fn gutter_numbers_land_on_the_text_baseline() {
+        // A gutter number in a smaller mono font, drawn so its own
+        // baseline meets the editor line's baseline, at every zoom.
+        // Centring its line box in the row (the old way) left it
+        // points above the text it numbered.
+        for zoom in ZOOMS {
+            let size = 14.0 * zoom;
+            let row_top = 200.0;
+            let text_baseline = row_top + baseline_offset(size);
+            // The number layout's baseline offset from its own top,
+            // whatever the mono font reports.
+            let number_baseline = 11.0 * zoom * 0.95;
+            let top = baseline_aligned_top(text_baseline, number_baseline);
+            assert!(close(top + number_baseline, text_baseline), "zoom {zoom}");
+            // Wrapped paragraphs number their first visual line.
+            assert!(top < row_top + line_height(size), "zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn squiggle_hangs_from_the_baseline_not_the_line_box() {
+        for zoom in ZOOMS {
+            let size = 14.0 * zoom;
+            let baseline = first_line_baseline(0.0, size);
+            let (top, bottom) = squiggle_span(baseline, size);
+            assert!(top > baseline, "below the baseline, zoom {zoom}");
+            assert!(
+                bottom < line_height(size),
+                "inside the line box, zoom {zoom}"
+            );
+            // The gap under the baseline grows with the font, but far
+            // slower than the line box does: at the largest editor
+            // size and zoom it is still a few points, where the old
+            // line-box-bottom rule left it floating below descenders.
+            let big = 26.0 * 1.5;
+            let (_, big_bottom) = squiggle_span(first_line_baseline(0.0, big), big);
+            assert!(big_bottom - first_line_baseline(0.0, big) <= 4.0);
+            assert!(squiggle_step(size) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn selection_spans_tile_without_gaps() {
+        // Neighbouring lines' highlights meet exactly, and each
+        // contains its line's baseline at the shared ratio.
+        let size = 14.0;
+        let (top0, h0) = highlight_span(0.0, size);
+        let (top1, _) = highlight_span(h0, size);
+        assert!(close(top0 + h0, top1));
+        assert!(close(
+            top0 + h0 * BASELINE_RATIO,
+            first_line_baseline(0.0, size)
+        ));
+    }
+
+    #[test]
+    fn baseline_for_position_follows_wrapped_lines() {
+        // One paragraph, two visual lines: units 0..10 and 10..18.
+        let lines = [(0, 10, 19.04), (10, 18, 42.84)];
+        assert_eq!(baseline_for_position(&lines, 0), Some(19.04));
+        assert_eq!(baseline_for_position(&lines, 9), Some(19.04));
+        // The wrap point starts the second line; the caret goes there.
+        assert_eq!(baseline_for_position(&lines, 10), Some(42.84));
+        // The end of the text stays on the last line.
+        assert_eq!(baseline_for_position(&lines, 18), Some(42.84));
+        assert_eq!(baseline_for_position(&[], 0), None);
+    }
+
+    #[test]
+    fn field_text_shifts_only_when_it_overflows() {
+        assert_eq!(field_text_shift(50.0, 100.0), 0.0);
+        assert_eq!(field_text_shift(100.0, 100.0), 0.0);
+        assert_eq!(field_text_shift(130.0, 100.0), 30.0);
+    }
+
+    #[test]
+    fn task_checkbox_centres_on_the_first_lines_cap_height() {
+        for zoom in ZOOMS {
+            let base = 14.0 * zoom;
+            let (top, side) = task_checkbox(0.0, base, base * 0.69);
+            let centre = top + side / 2.0;
+            let cap_centre = baseline_offset(base) - base * 0.69 / 2.0;
+            assert!(close(centre, cap_centre), "zoom {zoom}");
+            assert!(close(side, 16.0 * zoom), "zoom {zoom}");
+        }
+        // A larger editor font gets a larger box, still centred.
+        let (top, side) = task_checkbox(0.0, 26.0, 0.0);
+        assert!(side > 16.0);
+        assert!(close(
+            top + side / 2.0,
+            baseline_offset(26.0) - 26.0 * 0.69 / 2.0
+        ));
+    }
+
+    #[test]
+    fn placeholder_sits_clear_of_the_caret_at_every_zoom() {
+        for zoom in ZOOMS {
+            let origin = 40.0 * zoom;
+            // The caret bar is centred on the origin; the placeholder
+            // starts one gap past its right edge, never under it.
+            let bar = caret_bar(origin, 50.0, 14.0 * zoom, FontMetrics::fallback(14.0), zoom);
+            let left = placeholder_left(origin, zoom);
+            assert!(close(left - bar.right(), PLACEHOLDER_GAP * zoom), "z{zoom}");
+            assert!(left > origin, "typed text keeps the origin, z{zoom}");
+        }
+    }
+
+    #[test]
+    fn caret_row_reaches_past_the_laid_out_segment() {
+        // A long note: only lines 10..13 were laid out last frame.
+        let content = (0..100).map(|_| "line").collect::<Vec<_>>().join("\n");
+        let size = 14.0;
+        let lh = line_height(size);
+        let rows: Vec<(usize, usize, f32, f32)> = (10..13)
+            .map(|line| (line * 5, line * 5 + 4, line as f32 * lh, lh))
+            .collect();
+        // Inside the segment: exact.
+        assert_eq!(
+            caret_row(&content, 11 * 5 + 2, &rows, 400.0, size),
+            Some((11.0 * lh, lh))
+        );
+        // Ctrl+End: past the segment, anchored on its last row.
+        let (top, height) = caret_row(&content, content.len(), &rows, 400.0, size).unwrap();
+        assert!(
+            (top - 99.0 * lh).abs() < 0.01 && close(height, lh),
+            "{top} {height}"
+        );
+        // Ctrl+Home from mid-note: before the segment.
+        let (top, _) = caret_row(&content, 0, &rows, 400.0, size).unwrap();
+        assert!(close(top, 0.0), "{top}");
+        // No rows yet: estimated from the top of the note.
+        let (top, _) = caret_row(&content, content.len(), &[], 400.0, size).unwrap();
+        assert!((top - 99.0 * lh).abs() < 0.01, "{top}");
+        // A wrapped paragraph estimates taller than one line.
+        let long = "word ".repeat(60);
+        let (_, height) = caret_row(&long, long.len(), &[], 200.0, size).unwrap();
+        assert!(height > lh, "{height}");
+        assert_eq!(caret_row(&content, 0, &rows, 400.0, 0.0), None);
+    }
+
+    #[test]
+    fn images_fit_without_stretching() {
+        // Wider than the pane: scaled by width.
+        let (w, h) = fit_within(800.0, 400.0, 400.0, 208.0);
+        assert!(close(w / h, 2.0) && w <= 400.0 && h <= 208.0);
+        // Taller than the cap: scaled by height, shape kept. Capping
+        // each side separately would have squashed this one.
+        let (w, h) = fit_within(400.0, 800.0, 400.0, 208.0);
+        assert!(close(w / h, 0.5) && close(h, 208.0));
+        // Smaller than the pane: drawn at its own size.
+        assert_eq!(fit_within(100.0, 50.0, 400.0, 208.0), (100.0, 50.0));
+        assert_eq!(fit_within(0.0, 50.0, 400.0, 208.0), (0.0, 0.0));
     }
 }

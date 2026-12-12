@@ -33,6 +33,146 @@ pub fn blend(from: Rgb, to: Rgb, amount: f32) -> Rgb {
     from.mix(to, f64::from(amount.clamp(0.0, 1.0)))
 }
 
+// ---- Shared alignment geometry -------------------------------------------
+//
+// One place for the measurements every screen repeats, so a label, an
+// icon and a caret agree about where the middle of a row is at every
+// zoom. All of these are pure functions of their inputs and are unit
+// tested below at zooms 90/100/125/150%.
+
+/// Cap height as a share of the font size, near enough for every face
+/// Folio uses (Segoe UI 0.71, Georgia 0.69, Cascadia Mono 0.68). The
+/// baseline it is measured from comes from DirectWrite itself, so the
+/// only approximation is this ratio, worth a fraction of a point.
+pub const CAP_RATIO: f32 = 0.70;
+
+/// Where the optical centre of one line of text sits below the line's
+/// top: halfway up the cap height from the baseline. Centring a label
+/// by its line box instead puts the glyphs low, because the line box
+/// carries more leading above the caps than below the baseline in the
+/// sans face (about 0.06em), while the mono face's box is already
+/// centred — which is why a mono value and a sans label in the same
+/// row never lined up. The shift from the line-box centre is clamped
+/// so an unusual fallback face can never throw a label far off.
+pub fn cap_centre(line_h: f32, baseline: f32, font_size: f32) -> f32 {
+    let optical = baseline - CAP_RATIO * font_size / 2.0;
+    let box_centre = line_h / 2.0;
+    let limit = 0.12 * font_size;
+    box_centre + (optical - box_centre).clamp(-limit, limit)
+}
+
+/// The y a one-line layout is drawn at so its optical centre is the
+/// centre of a rect `rect_h` tall starting at `rect_top`.
+pub fn label_top(rect_top: f32, rect_h: f32, line_h: f32, baseline: f32, font_size: f32) -> f32 {
+    rect_top + rect_h / 2.0 - cap_centre(line_h, baseline, font_size)
+}
+
+/// A rect of `width`×`height` centred in `container`, exactly.
+pub fn centred_in(container: Rect, width: f32, height: f32) -> Rect {
+    Rect::new(
+        container.left() + (container.width - width) / 2.0,
+        container.top() + (container.height - height) / 2.0,
+        width,
+        height,
+    )
+}
+
+/// An icon and its label centred as one group in `rect`: the icon
+/// square, one `gap`, then the label. Returns (icon rect, label rect);
+/// the label rect keeps the full height of `rect` so `label` centres
+/// it on the same middle as the icon. When the group is wider than
+/// the rect it starts at the left edge and the label clips, rather
+/// than the icon being pushed out of the control.
+pub fn icon_label_group(rect: Rect, icon_side: f32, gap: f32, text_w: f32) -> (Rect, Rect) {
+    let group_w = icon_side + gap + text_w;
+    let x = rect.left() + ((rect.width - group_w) / 2.0).max(0.0);
+    let icon = Rect::new(
+        x,
+        rect.top() + (rect.height - icon_side) / 2.0,
+        icon_side,
+        icon_side,
+    );
+    let label = Rect::new(
+        x + icon_side + gap,
+        rect.top(),
+        (rect.right() - x - icon_side - gap).max(0.0),
+        rect.height,
+    );
+    (icon, label)
+}
+
+/// Caret width in a text field, logical points.
+pub const CARET_W: f32 = 1.5;
+/// Clear space between the caret and placeholder text, logical
+/// points — the editor's number, shared so fields and the editor
+/// leave the same gap.
+pub use crate::model::caret::PLACEHOLDER_GAP;
+/// Clear space between typed text and the caret after it, logical.
+pub const TYPED_GAP: f32 = 1.0;
+
+/// Where a field's placeholder and caret sit, given the x typed text
+/// starts at. Typed text and the placeholder share one origin — the
+/// placeholder is only pushed right by the caret and its gap while
+/// the field is empty and focused, so the caret never strikes
+/// through the placeholder's first letter, and the gap is the same
+/// at every zoom. Returns (placeholder x, caret x, caret width).
+pub fn field_caret(text_left: f32, typed_w: f32, zoom: f32) -> (f32, f32, f32) {
+    let caret_w = CARET_W * zoom;
+    if typed_w <= 0.0 {
+        (
+            text_left + caret_w + PLACEHOLDER_GAP * zoom,
+            text_left,
+            caret_w,
+        )
+    } else {
+        (text_left, text_left + typed_w + TYPED_GAP * zoom, caret_w)
+    }
+}
+
+/// The caret rect in a field: `font_size` is the field's text size in
+/// points at the current zoom, and the caret is one line tall
+/// (4/3 of the size, the sans line height) centred in the field, so
+/// it stands on the same middle as the text it belongs to.
+pub fn caret_rect(field: Rect, caret_x: f32, caret_w: f32, font_size: f32) -> Rect {
+    let height = (font_size * 4.0 / 3.0).min(field.height);
+    Rect::new(
+        caret_x.min((field.right() - caret_w).max(field.left())),
+        field.top() + (field.height - height) / 2.0,
+        caret_w,
+        height,
+    )
+}
+
+/// The rect and corner radius a stroke of `width` is drawn with so
+/// the stroke lies wholly inside `rect` (whose corner radius is
+/// `radius`), instead of straddling its edge by half the width.
+/// This is the convention `ui::paint::surface` already uses for its
+/// 1-point borders; wider rings follow the same rule.
+pub fn inner_stroke(rect: Rect, radius: f32, width: f32) -> (Rect, f32) {
+    (rect.inset(width / 2.0), (radius - width / 2.0).max(0.0))
+}
+
+/// A surface style written in logical points (the `ui::paint`
+/// recipes: radius 14/18, shadow offsets and blurs) scaled to the
+/// current zoom. Rects and fonts are already zoomed by the caller;
+/// without this the corners and shadows stayed at their 100% size
+/// while everything around them grew.
+pub fn scaled_style(style: &Style, zoom: f32) -> Style {
+    style.clone().scaled(zoom)
+}
+
+/// The rect the logo bitmap actually occupies: its side snapped to a
+/// whole number of screen pixels (`pixel` per point) and centred on
+/// the rect asked for, so neighbours can align to what is drawn
+/// rather than to the unsnapped request. Returns the rect and the
+/// side in screen pixels.
+pub fn logo_rect(rect: Rect, pixel: f32) -> (Rect, u32) {
+    let k = pixel.max(0.01);
+    let side_px = (rect.width.min(rect.height) * k).round().max(1.0) as u32;
+    let side = side_px as f32 / k;
+    (centred_in(rect, side, side), side_px)
+}
+
 /// What a laid-out piece of text is cached by: the text and everything
 /// that changes its shape. Every field is kept whole, so two different
 /// widths or sizes can never share a layout.
@@ -123,25 +263,23 @@ impl<'a> Draw<'a> {
     /// The real icon in a square rect. The rect is snapped to whole screen
     /// pixels and the copy made for that exact size is drawn one to one,
     /// so the icon is sharp; with no such copy the nearest is smoothed in.
-    pub fn logo(&mut self, rect: Rect) {
-        let k = self.pixel.max(0.01);
-        let side = (rect.width * k).round() as u32;
+    /// Returns the rect actually drawn (snapped, centred on the rect
+    /// asked for) so text beside it aligns to the drawn icon.
+    pub fn logo(&mut self, rect: Rect) -> Rect {
+        let (drawn, side) = logo_rect(rect, self.pixel);
         let chosen = self
             .logos
             .iter()
             .find(|(s, _)| *s == side)
             .or_else(|| self.logos.iter().max_by_key(|(s, _)| *s));
         let Some((have, bitmap)) = chosen else {
-            return;
+            return drawn;
         };
-        let x = (rect.left() * k).round() / k;
-        let y = (rect.top() * k).round() / k;
-        let w = side as f32 / k;
         let dest = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + w,
+            left: drawn.left(),
+            top: drawn.top(),
+            right: drawn.right(),
+            bottom: drawn.bottom(),
         };
         let mode = if *have == side {
             windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR
@@ -153,23 +291,33 @@ impl<'a> Draw<'a> {
                 .context()
                 .DrawBitmap(bitmap, Some(&dest), 1.0, mode, None, None);
         }
+        drawn
     }
 
-    /// Draw one line, clipped to `rect`, vertically centred in it.
+    /// Draw one line, clipped to `rect`, vertically centred in it by
+    /// the glyphs' optical centre (see `cap_centre`), so a label
+    /// lines up with the icon beside it and with labels in other
+    /// faces and sizes sharing the row. Text wider than the rect
+    /// clips at the reading end: left-to-right keeps its start,
+    /// right-to-left keeps its start at the right edge.
     /// Returns the width drawn.
     pub fn label(&mut self, rect: Rect, text: &str, font: Font, rgb: Rgb) -> f32 {
-        let width = rect.width;
         let Some(layout) = self.layout(text, font, 0.0, Wrap::Off) else {
             return 0.0;
         };
         let (w, h) = layout.size();
         let rtl = Direction::of(text) == Direction::RightToLeft;
-        let x = if rtl {
-            rect.right() - w.min(width)
-        } else {
-            rect.left()
+        let x = if rtl { rect.right() - w } else { rect.left() };
+        let y = match layout.lines() {
+            [line] => label_top(
+                rect.top(),
+                rect.height,
+                line.height,
+                line.baseline,
+                font.size,
+            ),
+            _ => rect.top() + (rect.height - h) / 2.0,
         };
-        let y = rect.top() + (rect.height - h) / 2.0;
         self.painter.clip(rect);
         if let Ok(brush) = self.painter.brush(color(rgb)) {
             // The layout borrow ends before the painter borrow is used again
@@ -218,17 +366,57 @@ impl<'a> Draw<'a> {
         h
     }
 
+    /// Draw wrapped text centred vertically in `rect` by its optical
+    /// centre, for a short message standing beside a control (a
+    /// dialog title beside its icon chip, a footer note beside its
+    /// button) where the line box's leading would leave it sitting
+    /// high against the control. Returns height used.
+    pub fn paragraph_mid(&mut self, rect: Rect, text: &str, font: Font, rgb: Rgb) -> f32 {
+        let Some(layout) = self.layout(text, font, rect.width, Wrap::AtWords) else {
+            return 0.0;
+        };
+        let h = layout.size().1;
+        let shift = layout.lines().first().map_or(0.0, |line| {
+            line.height / 2.0 - cap_centre(line.height, line.baseline, font.size)
+        });
+        let y = rect.top() + (rect.height - h) / 2.0 + shift;
+        self.painter.clip(rect);
+        if let Ok(brush) = self.painter.brush(color(rgb)) {
+            let context = self.painter.context();
+            layout.draw(context, rect.left(), y, &brush);
+        }
+        self.painter.unclip();
+        h
+    }
+
     pub fn icon(&mut self, icon: Icon, rect: Rect, rgb: Rgb) {
         let _ = self.icons.draw(&mut self.painter, icon, rect, color(rgb));
     }
 
+    /// An icon turned `degrees` clockwise about its centre (the
+    /// title bar's restore glyph is the copy icon turned half round).
+    pub fn icon_turned(&mut self, icon: Icon, rect: Rect, rgb: Rgb, degrees: f32) {
+        let _ = self
+            .icons
+            .draw_turned(&mut self.painter, icon, rect, color(rgb), degrees);
+    }
+
+    /// A surface whose style is already in points at the current
+    /// zoom (a button's radius, a pill's half-height).
     pub fn surface(&mut self, rect: Rect, style: &Style) {
         let _ = paint::surface(&mut self.painter, rect, style);
     }
 
+    /// A surface whose style is a `ui::paint` recipe in logical
+    /// points; its radius and shadows scale with the zoom, like the
+    /// rect it fills.
+    pub fn surface_scaled(&mut self, rect: Rect, style: &Style) {
+        let _ = paint::surface(&mut self.painter, rect, &scaled_style(style, self.zoom));
+    }
+
     pub fn panel(&mut self, rect: Rect) {
         let t = self.theme;
-        self.surface(
+        self.surface_scaled(
             rect,
             &Style::panel(
                 color(t.glass_solid),
@@ -284,12 +472,7 @@ impl<'a> Draw<'a> {
         let fg = if enabled { fg } else { dim(fg, 0.45) };
         let font = self.font_weight(12.0, Weight::Semibold);
         let w = self.measure(text, font).min(rect.width);
-        let label_rect = Rect::new(
-            rect.left() + (rect.width - w) / 2.0,
-            rect.top() + p * self.z(0.5),
-            w,
-            rect.height,
-        );
+        let label_rect = centred_in(rect, w, rect.height).offset(0.0, p * self.z(0.5));
         self.label(label_rect, text, font, fg);
         enabled && hover && self.clicked
     }
@@ -379,9 +562,10 @@ impl<'a> Draw<'a> {
             let _ = self
                 .painter
                 .fill_rounded(rect, radius, color(dim(t.accent.fade(0.18), on)));
+            let (ring_rect, ring_radius) = inner_stroke(rect, radius, 1.0);
             let _ = self.painter.stroke_rounded(
-                rect.inset(0.5),
-                radius,
+                ring_rect,
+                ring_radius,
                 1.0,
                 color(dim(t.ring.fade(0.45), on)),
             );
@@ -410,13 +594,7 @@ impl<'a> Draw<'a> {
         let side = self.z(16.0).min(rect.width).min(rect.height);
         let shrink = 1.0 - 0.06 * p;
         let side = side * shrink;
-        let icon_rect = Rect::new(
-            rect.left() + (rect.width - side) / 2.0,
-            rect.top() + (rect.height - side) / 2.0,
-            side,
-            side,
-        );
-        self.icon(icon, icon_rect, fg);
+        self.icon(icon, centred_in(rect, side, side), fg);
         enabled && hover && self.clicked
     }
 
@@ -466,4 +644,164 @@ pub fn aurora(draw: &mut Draw, rect: Rect) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ZOOMS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    // Segoe UI-like metrics: line box 1.33em, baseline 1.08em.
+    // Cascadia Mono-like: line box 1.17em, baseline 0.93em.
+    #[test]
+    fn labels_in_different_faces_share_one_optical_centre() {
+        for zoom in ZOOMS {
+            let row = Rect::new(10.0, 20.0, 200.0, 32.0 * zoom);
+            let sans_size = 12.0 * zoom;
+            let sans_top = label_top(
+                row.top(),
+                row.height,
+                1.33 * sans_size,
+                1.08 * sans_size,
+                sans_size,
+            );
+            let sans_centre = sans_top + cap_centre(1.33 * sans_size, 1.08 * sans_size, sans_size);
+            let mono_size = 11.0 * zoom;
+            let mono_top = label_top(
+                row.top(),
+                row.height,
+                1.17 * mono_size,
+                0.93 * mono_size,
+                mono_size,
+            );
+            let mono_centre = mono_top + cap_centre(1.17 * mono_size, 0.93 * mono_size, mono_size);
+            assert!(near(sans_centre, row.centre().y), "sans z{zoom}");
+            assert!(near(mono_centre, row.centre().y), "mono z{zoom}");
+            // The sans label no longer sits low by its leading: it is
+            // drawn above where line-box centring put it.
+            let box_top = row.top() + (row.height - 1.33 * sans_size) / 2.0;
+            assert!(sans_top < box_top - 0.3 * zoom, "shift z{zoom}");
+        }
+    }
+
+    #[test]
+    fn cap_centre_shift_is_clamped_for_unusual_faces() {
+        // A fallback face with a huge ascent cannot throw the label
+        // more than 0.12em from the line-box centre.
+        let centre = cap_centre(40.0, 39.0, 12.0);
+        assert!(near(centre, 20.0 + 0.12 * 12.0));
+        let centre = cap_centre(40.0, 1.0, 12.0);
+        assert!(near(centre, 20.0 - 0.12 * 12.0));
+    }
+
+    #[test]
+    fn centred_in_is_exact_at_every_zoom() {
+        for zoom in ZOOMS {
+            let outer = Rect::new(13.0, 7.0, 101.0 * zoom, 43.0 * zoom);
+            let inner = centred_in(outer, 16.0 * zoom, 16.0 * zoom);
+            assert!(near(inner.centre().x, outer.centre().x));
+            assert!(near(inner.centre().y, outer.centre().y));
+        }
+    }
+
+    #[test]
+    fn icon_label_group_centres_as_one_and_never_pushes_the_icon_out() {
+        for zoom in ZOOMS {
+            let rect = Rect::new(0.0, 0.0, 80.0 * zoom, 30.0 * zoom);
+            let (icon, label) = icon_label_group(rect, 14.0 * zoom, 6.0 * zoom, 24.0 * zoom);
+            // Equal clear space either side of the group.
+            assert!(near(
+                icon.left() - rect.left(),
+                rect.right() - label.left() - 24.0 * zoom
+            ));
+            assert!(near(label.left() - icon.right(), 6.0 * zoom));
+            assert!(near(icon.centre().y, rect.centre().y));
+            assert!(near(label.centre().y, rect.centre().y));
+            // Too wide: icon stays at the left edge, label clips.
+            let (icon, label) = icon_label_group(rect, 14.0 * zoom, 6.0 * zoom, 200.0 * zoom);
+            assert!(near(icon.left(), rect.left()));
+            assert!(near(label.right(), rect.right()));
+        }
+    }
+
+    #[test]
+    fn field_caret_never_overlaps_the_placeholder_at_any_zoom() {
+        for zoom in ZOOMS {
+            let text_left = 32.0 * zoom;
+            let (placeholder_x, caret_x, caret_w) = field_caret(text_left, 0.0, zoom);
+            assert!(near(caret_x, text_left));
+            assert!(near(caret_w, CARET_W * zoom));
+            // The same clear gap at every zoom, never an overlap.
+            assert!(near(
+                placeholder_x - (caret_x + caret_w),
+                PLACEHOLDER_GAP * zoom
+            ));
+            // Typed: caret after the text with the same scaled gap,
+            // and the placeholder origin is the typed origin.
+            let typed_w = 50.0 * zoom;
+            let (placeholder_x, caret_x, _) = field_caret(text_left, typed_w, zoom);
+            assert!(near(placeholder_x, text_left));
+            assert!(near(caret_x - (text_left + typed_w), TYPED_GAP * zoom));
+        }
+    }
+
+    #[test]
+    fn caret_rect_is_centred_and_clamped_inside_the_field() {
+        for zoom in ZOOMS {
+            let field = Rect::new(0.0, 0.0, 200.0 * zoom, 36.0 * zoom);
+            let caret = caret_rect(field, 32.0 * zoom, CARET_W * zoom, 12.0 * zoom);
+            assert!(near(caret.centre().y, field.centre().y));
+            assert!(near(caret.height, 16.0 * zoom));
+            // A caret past the end (long text) stays inside.
+            let caret = caret_rect(field, 9999.0, CARET_W * zoom, 12.0 * zoom);
+            assert!(near(caret.right(), field.right()));
+        }
+    }
+
+    #[test]
+    fn inner_stroke_lies_wholly_inside_its_rect() {
+        for zoom in ZOOMS {
+            let rect = Rect::new(5.0, 5.0, 100.0 * zoom, 38.0 * zoom);
+            let radius = 12.0 * zoom;
+            for width in [1.0, 1.5] {
+                let (stroke, stroke_radius) = inner_stroke(rect, radius, width);
+                assert!(near(stroke.left() - width / 2.0, rect.left()));
+                assert!(near(stroke.right() + width / 2.0, rect.right()));
+                assert!(near(stroke_radius, radius - width / 2.0));
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_style_scales_radius_and_shadows_with_zoom() {
+        let style = Style::panel(color(BLACK), color(BLACK), color(BLACK), color(BLACK));
+        for zoom in ZOOMS {
+            let scaled = scaled_style(&style, zoom);
+            assert!(near(scaled.radius, style.radius * zoom));
+            for (a, b) in scaled.shadows.iter().zip(&style.shadows) {
+                assert!(near(a.dy, b.dy * zoom));
+                assert!(near(a.blur, b.blur * zoom));
+            }
+        }
+        assert!(near(scaled_style(&style, 1.0).radius, style.radius));
+    }
+
+    #[test]
+    fn logo_rect_snaps_to_pixels_and_stays_centred() {
+        for zoom in ZOOMS {
+            for pixel in [1.0, 1.25, 1.5, 2.0] {
+                let rect = Rect::new(14.0 * zoom, 10.0 * zoom, 24.0 * zoom, 24.0 * zoom);
+                let (drawn, side_px) = logo_rect(rect, pixel);
+                assert!(near(drawn.width * pixel, side_px as f32));
+                assert!(near(drawn.centre().x, rect.centre().x));
+                assert!(near(drawn.centre().y, rect.centre().y));
+                assert!(near(drawn.width, drawn.height));
+            }
+        }
+    }
 }

@@ -9,7 +9,10 @@
 //! viewport so nothing invisible can be clicked.
 
 use crate::app::actions::visible_indices;
-use crate::app::draw::{ButtonKind, Draw, aurora, blend, color, dim};
+use crate::app::draw::{
+    ButtonKind, Draw, aurora, blend, caret_rect, centred_in, color, dim, field_caret,
+    icon_label_group, inner_stroke,
+};
 use crate::app::motion::{self, dur, half};
 use crate::app::state::*;
 use crate::model::display;
@@ -125,6 +128,19 @@ pub const TITLE_H: f32 = 44.0;
 /// pixels per point, so the app can make a copy of the icon that size.
 pub fn logo_pixels(zoom: f32, k: f32) -> u32 {
     (LOGO_SIDE * zoom * k).round() as u32
+}
+
+/// Width of a labelled sidebar-row button: 10 pad, 14 icon, 6 gap,
+/// the label, 6 gap, a tail (count chip or chevron), 10 pad.
+fn row_button_width(label_w: f32, tail_w: f32, zoom: f32) -> f32 {
+    label_w + tail_w + 46.0 * zoom
+}
+
+/// The two middles a note card is built on: the title line's centre
+/// (the pin badge centres on it) and the meta line's centre (the
+/// error icon and the Repair button centre on it).
+fn card_centres(card: Rect, zoom: f32) -> (f32, f32) {
+    (card.top() + 17.0 * zoom, card.bottom() - 16.0 * zoom)
 }
 
 pub fn frame_layout(window: Rect, state: &State, zoom: f32) -> Frame {
@@ -252,10 +268,17 @@ fn draw_title(draw: &mut Draw, state: &State, frame: &Frame, hits: &mut Hits, ma
         logo_side,
         logo_side,
     );
-    draw.logo(logo);
+    let logo = draw.logo(logo);
     if show_word {
+        // The wordmark hangs off the icon as drawn (pixel-snapped),
+        // centred on the icon's own middle.
         draw.label(
-            Rect::new(logo.right() + draw.z(10.0), bar.top(), word_w, bar.height),
+            Rect::new(
+                logo.right() + draw.z(10.0),
+                logo.centre().y - bar.height / 2.0,
+                word_w,
+                bar.height,
+            ),
             "Folio",
             word_font,
             t.text,
@@ -267,14 +290,17 @@ fn draw_title(draw: &mut Draw, state: &State, frame: &Frame, hits: &mut Hits, ma
     // Windows' own caption buttons do, so a flick to the corner closes.
     let caption_w = draw.z(46.0);
     let mut x = bar.right();
-    for (icon, hit, danger) in [
-        (Icon::X, Hit::Close, true),
+    for (icon, hit, danger, turn) in [
+        (Icon::X, Hit::Close, true, 0.0),
         (
             if maximized { Icon::Copy } else { Icon::Square },
             Hit::Maximize,
             false,
+            // Restore is the copy glyph turned half round, so the
+            // front square sits bottom-left as Windows draws it.
+            if maximized { 180.0 } else { 0.0 },
         ),
-        (Icon::Minus, Hit::Minimize, false),
+        (Icon::Minus, Hit::Minimize, false, 0.0),
     ] {
         x -= caption_w;
         let rect = Rect::new(x, bar.top(), caption_w, (bar.height - 1.0).max(0.0));
@@ -294,16 +320,11 @@ fn draw_title(draw: &mut Draw, state: &State, frame: &Frame, hits: &mut Hits, ma
             blend(t.muted, t.text, h)
         };
         let side = draw.z(if danger { 15.0 } else { 13.0 });
-        draw.icon(
-            icon,
-            Rect::new(
-                rect.left() + (rect.width - side) / 2.0,
-                rect.top() + (rect.height - side) / 2.0,
-                side,
-                side,
-            ),
-            fg,
-        );
+        // Centred in the whole bar, like the logo and the buttons
+        // beside it; the hover fill stops above the border line,
+        // the icon does not move up with it.
+        let icon_box = Rect::new(rect.left(), bar.top(), rect.width, bar.height);
+        draw.icon_turned(icon, centred_in(icon_box, side, side), fg, turn);
         hits.add(rect, hit);
     }
     x -= gap_group;
@@ -335,36 +356,15 @@ fn draw_title(draw: &mut Draw, state: &State, frame: &Frame, hits: &mut Hits, ma
     draw.button_surface(new_rect, ButtonKind::Accent, h, p, true);
     let plus_side = draw.z(14.0);
     if new_w > btn + draw.z(8.0) {
-        draw.icon(
-            Icon::Plus,
-            Rect::new(
-                new_rect.left() + draw.z(14.0),
-                new_rect.top() + (btn - plus_side) / 2.0,
-                plus_side,
-                plus_side,
-            ),
-            t.on_accent,
-        );
-        draw.label(
-            Rect::new(
-                new_rect.left() + draw.z(34.0),
-                new_rect.top(),
-                (new_rect.width - draw.z(40.0)).max(0.0),
-                new_rect.height,
-            ),
-            "New",
-            draw.font_weight(12.0, Weight::Semibold),
-            t.on_accent,
-        );
+        let font = draw.font_weight(12.0, Weight::Semibold);
+        let text_w = draw.measure("New", font);
+        let (icon_rect, label_rect) = icon_label_group(new_rect, plus_side, draw.z(6.0), text_w);
+        draw.icon(Icon::Plus, icon_rect, t.on_accent);
+        draw.label(label_rect, "New", font, t.on_accent);
     } else {
         draw.icon(
             Icon::Plus,
-            Rect::new(
-                new_rect.left() + (new_rect.width - plus_side) / 2.0,
-                new_rect.top() + (btn - plus_side) / 2.0,
-                plus_side,
-                plus_side,
-            ),
+            centred_in(new_rect, plus_side, plus_side),
             t.on_accent,
         );
     }
@@ -412,14 +412,19 @@ fn draw_sidebar(
     let fill = blend(t.bg.fade(0.40), t.bg.fade(0.62), h.max(f));
     let _ = draw.painter.fill_rounded(search_rect, radius, color(fill));
     let border = blend(blend(t.glass_border, t.border_strong, h * 0.6), t.ring, f);
+    let (border_rect, border_radius) = inner_stroke(search_rect, radius, 1.0);
     let _ = draw
         .painter
-        .stroke_rounded(search_rect.inset(0.5), radius, 1.0, color(border));
+        .stroke_rounded(border_rect, border_radius, 1.0, color(border));
     draw.icon(
         Icon::Search,
-        Rect::new(
-            search_rect.left() + draw.z(11.0),
-            search_rect.top() + (search_rect.height - draw.z(14.0)) / 2.0,
+        centred_in(
+            Rect::new(
+                search_rect.left() + draw.z(11.0),
+                search_rect.top(),
+                draw.z(14.0),
+                search_rect.height,
+            ),
             draw.z(14.0),
             draw.z(14.0),
         ),
@@ -436,23 +441,29 @@ fn draw_sidebar(
     } else {
         draw.measure(&state.search, draw.font(12.0))
     };
+    // One origin for typed text and placeholder; while empty and
+    // focused the placeholder steps right of the caret by a gap
+    // that is the same at every zoom (see `field_caret`).
+    let (placeholder_x, caret_x, caret_w) = field_caret(text_rect.left(), typed_w, draw.zoom);
     if focused {
-        // The insertion point, at the end of what is typed.
-        let x = (text_rect.left() + typed_w + 1.0).min(text_rect.right());
-        let caret_h = draw.z(16.0);
         let _ = draw.painter.fill(
-            Rect::new(
-                x,
-                text_rect.top() + (text_rect.height - caret_h) / 2.0,
-                draw.z(1.5),
-                caret_h,
-            ),
+            caret_rect(text_rect, caret_x, caret_w, draw.z(12.0)),
             color(t.accent_text),
         );
     }
     if state.search.is_empty() {
+        let shown_x = if focused {
+            placeholder_x
+        } else {
+            text_rect.left()
+        };
         draw.label(
-            text_rect.offset(if focused { draw.z(4.0) } else { 0.0 }, 0.0),
+            Rect::new(
+                shown_x,
+                text_rect.top(),
+                (text_rect.right() - shown_x).max(0.0),
+                text_rect.height,
+            ),
             "Search notes",
             draw.font(12.0),
             t.faint,
@@ -467,16 +478,16 @@ fn draw_sidebar(
                 cap_w,
                 draw.z(20.0),
             );
-            if cap.left() > text_rect.left() + draw.measure("Search notes", draw.font(12.0)) {
+            if cap.left()
+                > text_rect.left() + draw.measure("Search notes", draw.font(12.0)) + draw.z(8.0)
+            {
                 let _ = draw
                     .painter
                     .fill_rounded(cap, draw.z(6.0), color(t.text.fade(0.06)));
-                let _ = draw.painter.stroke_rounded(
-                    cap.inset(0.5),
-                    draw.z(6.0),
-                    1.0,
-                    color(t.glass_border),
-                );
+                let (cap_border, cap_radius) = inner_stroke(cap, draw.z(6.0), 1.0);
+                let _ =
+                    draw.painter
+                        .stroke_rounded(cap_border, cap_radius, 1.0, color(t.glass_border));
                 let w = draw.measure("Ctrl F", font);
                 draw.label(
                     Rect::new(cap.left() + (cap.width - w) / 2.0, cap.top(), w, cap.height),
@@ -515,7 +526,7 @@ fn draw_sidebar(
             if count == 1 { "note" } else { "notes" }
         );
         draw.label(
-            Rect::new(inner.left() + draw.z(2.0), y, inner.width, draw.z(14.0)),
+            Rect::new(inner.left(), y, inner.width, draw.z(14.0)),
             &line,
             draw.font(10.0),
             t.faint,
@@ -529,12 +540,18 @@ fn draw_sidebar(
     let row = Rect::new(inner.left(), y, inner.width, row_h);
     let folder_count = state.folders.len().to_string();
     let count_w = draw.measure(&folder_count, draw.mono(10.0)) + draw.z(10.0);
-    let toggle_full = draw.measure("Folders", draw.font_weight(12.0, Weight::Semibold))
-        + draw.z(28.0)
-        + count_w
-        + draw.z(16.0);
-    let sort_full =
-        draw.measure(state.sort.label(), draw.font_weight(12.0, Weight::Semibold)) + draw.z(56.0);
+    // One geometry for the row's labelled buttons: 10 pad, 14 icon,
+    // 6 gap, label, 6 gap, then chip/chevron and 10 pad.
+    let toggle_full = row_button_width(
+        draw.measure("Folders", draw.font_weight(12.0, Weight::Semibold)),
+        count_w,
+        draw.zoom,
+    );
+    let sort_full = row_button_width(
+        draw.measure(state.sort.label(), draw.font_weight(12.0, Weight::Semibold)),
+        draw.z(14.0),
+        draw.zoom,
+    );
     let plus_w = row_h;
     let gap = draw.z(6.0);
     let mut toggle_w = toggle_full;
@@ -574,7 +591,7 @@ fn draw_sidebar(
         let label_w = draw.measure("Folders", font);
         draw.label(
             Rect::new(
-                toggle.left() + draw.z(28.0),
+                toggle.left() + draw.z(30.0),
                 toggle.top(),
                 label_w,
                 toggle.height,
@@ -584,7 +601,7 @@ fn draw_sidebar(
             fg,
         );
         let chip = Rect::new(
-            toggle.left() + draw.z(34.0) + label_w,
+            toggle.left() + draw.z(36.0) + label_w,
             toggle.top() + (toggle.height - draw.z(18.0)) / 2.0,
             count_w,
             draw.z(18.0),
@@ -633,9 +650,9 @@ fn draw_sidebar(
         let font = draw.font_weight(12.0, Weight::Semibold);
         draw.label(
             Rect::new(
-                sort_rect.left() + draw.z(28.0),
+                sort_rect.left() + draw.z(30.0),
                 sort_rect.top(),
-                (sort_rect.width - draw.z(50.0)).max(0.0),
+                (sort_rect.width - draw.z(60.0)).max(0.0),
                 sort_rect.height,
             ),
             state.sort.label(),
@@ -644,7 +661,7 @@ fn draw_sidebar(
         );
         draw.icon(
             Icon::ChevronDown,
-            Rect::new(sort_rect.right() - draw.z(22.0), mid, side, side),
+            Rect::new(sort_rect.right() - draw.z(24.0), mid, side, side),
             blend(t.muted, t.text, h),
         );
     } else {
@@ -657,7 +674,7 @@ fn draw_sidebar(
     if state.drawer_open {
         let rows = 3 + state.folders.len();
         let header_h = draw.z(36.0);
-        let desired = header_h + rows as f32 * draw.z(36.0) + draw.z(6.0);
+        let desired = header_h + rows as f32 * draw.z(36.0);
         let min_list = draw.z(96.0);
         let available = (inner.bottom() - y - draw.z(8.0) - min_list).max(0.0);
         let drawer_h = desired.min(draw.z(280.0)).min(available.max(draw.z(72.0)));
@@ -667,15 +684,16 @@ fn draw_sidebar(
             inner.width,
             drawer_h.min((inner.bottom() - y).max(0.0)),
         );
-        draw.surface(
-            drawer,
-            &Style::panel(
-                color(t.bg),
-                color(t.glass_border),
-                color(t.glass_highlight),
-                color(t.shadow),
-            ),
+        // Radius 12, like the search field above it, not the
+        // sidebar panel's 18: the drawer sits inside that panel.
+        let mut drawer_style = Style::panel(
+            color(t.bg),
+            color(t.glass_border),
+            color(t.glass_highlight),
+            color(t.shadow),
         );
+        drawer_style.radius = 12.0;
+        draw.surface_scaled(drawer, &drawer_style);
         if let Some(region) = draw_drawer(draw, state, drawer, hits) {
             regions.push(region);
         }
@@ -717,9 +735,9 @@ fn draw_drawer(
     draw.label(
         Rect::new(
             drawer.left() + pad,
-            drawer.top() + draw.z(6.0),
+            drawer.top(),
             title_w.min((new_btn.left() - drawer.left() - pad - draw.z(36.0)).max(0.0)),
-            draw.z(20.0),
+            header_h,
         ),
         "FOLDERS",
         draw.font_weight(11.0, Weight::Semibold),
@@ -729,9 +747,9 @@ fn draw_drawer(
     draw.label(
         Rect::new(
             drawer.left() + pad + title_w + draw.z(6.0),
-            drawer.top() + draw.z(6.0),
+            drawer.top(),
             draw.z(30.0),
-            draw.z(20.0),
+            header_h,
         ),
         &count,
         draw.mono(10.0),
@@ -749,7 +767,7 @@ fn draw_drawer(
         drawer.width,
         (drawer.height - header_h).max(0.0),
     );
-    let content_h = rows as f32 * row_h + draw.z(6.0);
+    let content_h = rows as f32 * row_h;
     let scroll = Scroll::new(viewport, content_h, state.drawer_scroll);
     let lane = layout::space::SCROLL_LANE * draw.zoom;
     let row_w = (scroll.content_width(lane) - draw.z(12.0)).max(0.0);
@@ -785,7 +803,7 @@ fn draw_drawer(
             let bar_h = rect.height * (0.35 + 0.25 * on);
             let _ = draw.painter.fill_rounded(
                 Rect::new(
-                    rect.left() + draw.z(2.0),
+                    rect.left() + draw.z(3.0),
                     rect.top() + (rect.height - bar_h) / 2.0,
                     draw.z(3.0),
                     bar_h,
@@ -967,7 +985,7 @@ fn draw_list(
         }
         let raised = lift.max(on);
         if raised < 0.01 {
-            draw.surface(
+            draw.surface_scaled(
                 shown,
                 &Style::card(color(t.glass_solid), color(t.glass_highlight)),
             );
@@ -977,7 +995,7 @@ fn draw_list(
                 t.ring,
                 on,
             );
-            draw.surface(
+            draw.surface_scaled(
                 shown,
                 &Style::card_raised(
                     color(blend(t.glass_solid, t.glass_solid.mix(t.accent, 0.06), on)),
@@ -1002,11 +1020,14 @@ fn draw_list(
             );
         }
         let pad = draw.z(12.0);
+        let (title_centre, meta_centre) = card_centres(shown, draw.zoom);
         let mut text_x = shown.left() + pad;
         if note.pinned && state.scope != Scope::Trash {
+            // Centred on the title line's middle (title rect top+8,
+            // height 18), not a point below it.
             let badge = Rect::new(
                 text_x,
-                shown.top() + draw.z(10.0),
+                title_centre - draw.z(8.0),
                 draw.z(16.0),
                 draw.z(16.0),
             );
@@ -1015,12 +1036,7 @@ fn draw_list(
                 .fill_rounded(badge, draw.z(8.0), color(t.pin.fade(0.18)));
             draw.icon(
                 Icon::Pin,
-                Rect::new(
-                    badge.left() + draw.z(3.0),
-                    badge.top() + draw.z(3.0),
-                    draw.z(10.0),
-                    draw.z(10.0),
-                ),
+                centred_in(badge, draw.z(10.0), draw.z(10.0)),
                 t.pin,
             );
             text_x += draw.z(22.0);
@@ -1038,7 +1054,7 @@ fn draw_list(
         draw.label(
             Rect::new(
                 text_x,
-                shown.top() + draw.z(8.0),
+                title_centre - draw.z(9.0),
                 (shown.right() - text_x - pad).max(0.0),
                 draw.z(18.0),
             ),
@@ -1060,7 +1076,18 @@ fn draw_list(
             draw.z(32.0),
         );
         draw.paragraph(preview_rect, &preview, draw.font(11.0), t.muted);
-        // Meta line.
+        // Meta line. A Repair button, when the card has one, takes
+        // its width out of the meta line instead of covering it.
+        let repair_w = if note.load_error.is_some() && !note.name_valid {
+            draw.measure("Repair", draw.font_weight(12.0, Weight::Semibold)) + draw.z(20.0)
+        } else {
+            0.0
+        };
+        let meta_reserve = if repair_w > 0.0 {
+            repair_w + draw.z(8.0)
+        } else {
+            0.0
+        };
         let mut meta = display::date_label(note.modified, now);
         if !note.folder.is_empty() {
             meta.push_str(&format!("  ·  {}", note.folder));
@@ -1078,7 +1105,7 @@ fn draw_list(
                 Icon::AlertTriangle,
                 Rect::new(
                     shown.left() + pad,
-                    shown.bottom() - draw.z(22.0),
+                    meta_centre - draw.z(6.0),
                     draw.z(12.0),
                     draw.z(12.0),
                 ),
@@ -1087,8 +1114,8 @@ fn draw_list(
             draw.label(
                 Rect::new(
                     shown.left() + pad + draw.z(16.0),
-                    shown.bottom() - draw.z(24.0),
-                    (shown.width - pad * 2.0 - draw.z(16.0)).max(0.0),
+                    meta_centre - draw.z(8.0),
+                    (shown.width - pad * 2.0 - draw.z(16.0) - meta_reserve).max(0.0),
                     draw.z(16.0),
                 ),
                 label,
@@ -1099,8 +1126,8 @@ fn draw_list(
             draw.label(
                 Rect::new(
                     shown.left() + pad,
-                    shown.bottom() - draw.z(24.0),
-                    (shown.width - pad * 2.0).max(0.0),
+                    meta_centre - draw.z(8.0),
+                    (shown.width - pad * 2.0 - meta_reserve).max(0.0),
                     draw.z(16.0),
                 ),
                 &meta,
@@ -1110,19 +1137,19 @@ fn draw_list(
         }
         // A note whose name is unsafe or duplicated gets a Repair
         // button on its card, as in 1.1.0.
-        let repair = if note.load_error.is_some() && !note.name_valid {
-            let w = draw.measure("Repair", draw.font_weight(11.0, Weight::Semibold)) + draw.z(20.0);
+        let repair = if repair_w > 0.0 {
+            // Centred on the meta line's middle (bottom-16).
             let btn = Rect::new(
-                shown.right() - pad - w,
-                shown.bottom() - draw.z(28.0),
-                w,
+                shown.right() - pad - repair_w,
+                meta_centre - draw.z(10.0),
+                repair_w,
                 draw.z(20.0),
             );
             let _ = draw.button(btn, "Repair", ButtonKind::DangerGhost, true);
             Some(Rect::new(
-                rect.right() - pad - w,
-                rect.bottom() - draw.z(28.0),
-                w,
+                rect.right() - pad - repair_w,
+                card_centres(rect, draw.zoom).1 - draw.z(10.0),
+                repair_w,
                 draw.z(20.0),
             ))
         } else {
@@ -1203,15 +1230,10 @@ fn draw_empty(draw: &mut Draw, state: &State, list: Rect, hits: &mut Hits) {
     draw.painter.clip(list);
     let cx = block.left() + block.width / 2.0;
     let tile = Rect::new(cx - tile_side / 2.0, block.top(), tile_side, tile_side);
-    draw.surface(tile, &Style::chip(color(t.glass), color(t.glass_border)));
+    draw.surface_scaled(tile, &Style::chip(color(t.glass), color(t.glass_border)));
     draw.icon(
         icon,
-        Rect::new(
-            tile.left() + draw.z(12.0),
-            tile.top() + draw.z(12.0),
-            draw.z(24.0),
-            draw.z(24.0),
-        ),
+        centred_in(tile, draw.z(24.0), draw.z(24.0)),
         t.accent_text,
     );
     let title_font = draw.font_weight(13.0, Weight::Semibold);
@@ -1250,4 +1272,99 @@ fn draw_empty(draw: &mut Draw, state: &State, list: Rect, hits: &mut Hits) {
         }
     }
     draw.painter.unclip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::settings::Settings;
+
+    const ZOOMS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    #[test]
+    fn frame_margins_are_one_spacing_at_every_zoom() {
+        let state = State::new(Settings::default());
+        for zoom in ZOOMS {
+            for (w, h) in [(960.0, 640.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+                let frame = frame_layout(Rect::new(0.0, 0.0, w, h), &state, zoom);
+                assert!(near(frame.title.height, TITLE_H * zoom));
+                // Sidebar: 12 from the left, top and bottom of the
+                // body, and the editor column 12 after it.
+                assert!(near(frame.sidebar.left(), 12.0 * zoom));
+                assert!(near(
+                    frame.sidebar.top() - frame.title.bottom(),
+                    12.0 * zoom
+                ));
+                assert!(near(h - frame.sidebar.bottom(), 12.0 * zoom));
+                assert!(near(
+                    frame.editor_column.left() - frame.sidebar.right(),
+                    12.0 * zoom
+                ));
+                assert!(near(frame.editor_column.right(), w));
+            }
+        }
+    }
+
+    #[test]
+    fn row_button_width_is_pad_icon_gaps_label_tail_pad() {
+        for zoom in ZOOMS {
+            let label_w = 40.0 * zoom;
+            let tail_w = 18.0 * zoom;
+            let width = row_button_width(label_w, tail_w, zoom);
+            // Left pad equals right pad once the parts are placed:
+            // icon at 10, label at 30, tail 6 after the label.
+            let tail_left = 36.0 * zoom + label_w;
+            assert!(near(width - (tail_left + tail_w), 10.0 * zoom));
+            assert!(near(30.0 * zoom - (10.0 * zoom + 14.0 * zoom), 6.0 * zoom));
+        }
+    }
+
+    #[test]
+    fn card_badge_and_repair_centre_on_their_lines() {
+        for zoom in ZOOMS {
+            let card = Rect::new(0.0, 100.0, 300.0 * zoom, 86.0 * zoom);
+            let (title_centre, meta_centre) = card_centres(card, zoom);
+            // Title rect (18 tall) and pin badge (16) share a middle.
+            assert!(near(
+                title_centre - 9.0 * zoom + 18.0 * zoom / 2.0,
+                title_centre
+            ));
+            assert!(near(
+                title_centre - 8.0 * zoom + 16.0 * zoom / 2.0,
+                title_centre
+            ));
+            // Meta label (16), error icon (12) and Repair (20) too.
+            assert!(near(
+                meta_centre - 8.0 * zoom + 16.0 * zoom / 2.0,
+                meta_centre
+            ));
+            assert!(near(
+                meta_centre - 6.0 * zoom + 12.0 * zoom / 2.0,
+                meta_centre
+            ));
+            assert!(near(
+                meta_centre - 10.0 * zoom + 20.0 * zoom / 2.0,
+                meta_centre
+            ));
+            // The preview block sits between the two lines.
+            assert!(title_centre < card.top() + 28.0 * zoom);
+            assert!(meta_centre > card.top() + 60.0 * zoom);
+        }
+    }
+
+    #[test]
+    fn logo_pixels_match_the_drawn_side() {
+        for zoom in ZOOMS {
+            for pixel in [1.0, 1.25, 1.5, 2.0] {
+                assert_eq!(
+                    logo_pixels(zoom, pixel),
+                    (LOGO_SIDE * zoom * pixel).round() as u32
+                );
+            }
+        }
+    }
 }

@@ -15,18 +15,22 @@ use windows::Win32::Graphics::Direct2D::{
 };
 
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_CLUSTER_METRICS, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_CLUSTER_METRICS, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::model::caret::{BASELINE_RATIO, baseline_for_position, font_metrics_from_design};
 use crate::sys::draw::Color;
+
+pub use crate::model::caret::FontMetrics;
 
 /// A rectangle, in the units a layout is measured in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,12 +166,18 @@ pub struct Line {
     pub baseline: f32,
 }
 
-/// Where the caret stands for a position.
+/// Where the caret stands for a position. `x` is the advance boundary
+/// between the glyph before the position and the glyph after it;
+/// `top` and `height` are the visual line's box. `baseline` is that
+/// line's baseline, which is what the caret bar is hung from: the
+/// line box is 1.7 em tall in the editor and a bar that tall hangs
+/// below the descenders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Caret {
     pub x: f32,
     pub top: f32,
     pub height: f32,
+    pub baseline: f32,
 }
 
 /// What a point on the text is over.
@@ -211,6 +221,7 @@ pub struct Text {
     fonts: IDWriteFontCollection,
     mono: PCWSTR,
     formats: Mutex<HashMap<(Font, Direction, Wrap), IDWriteTextFormat>>,
+    metrics: Mutex<HashMap<Font, Option<FontMetrics>>>,
 }
 
 const SANS: PCWSTR = w!("Segoe UI");
@@ -239,6 +250,7 @@ impl Text {
             fonts,
             mono,
             formats: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(HashMap::new()),
         })
     }
 
@@ -325,7 +337,7 @@ impl Text {
                 layout.SetLineSpacing(
                     DWRITE_LINE_SPACING_METHOD_UNIFORM,
                     spacing,
-                    spacing * 0.8,
+                    spacing * BASELINE_RATIO,
                 )?;
             }
             for style in styles {
@@ -338,14 +350,18 @@ impl Text {
                     startPosition: start,
                     length: len,
                 };
-                if let Some(family) = style.family {
-                    // Segoe UI Semibold is its own family, as in format().
-                    let name = match (family, style.weight) {
-                        (Family::Sans, Some(Weight::Semibold)) => SANS_SEMIBOLD,
-                        (Family::Sans, _) => SANS,
-                        (Family::Serif, _) => SERIF,
-                        (Family::Mono, _) => self.mono,
+                if style.family.is_some() || style.weight.is_some() {
+                    // Segoe UI Semibold is its own family, as in
+                    // format(): a semibold run on a sans base has to
+                    // switch family even when the run names none, or
+                    // DirectWrite is asked for a 600 weight Segoe UI
+                    // does not have and synthesises or substitutes it.
+                    let effective = Font {
+                        family: style.family.unwrap_or(font.family),
+                        size: font.size,
+                        weight: style.weight.unwrap_or(font.weight),
                     };
+                    let (name, _) = self.family_and_weight(effective);
                     layout.SetFontFamilyName(name, range)?;
                 }
                 if let Some(weight) = style.weight {
@@ -396,16 +412,7 @@ impl Text {
         if let Some(found) = formats.get(&(font, direction, wrap)) {
             return Ok(found.clone());
         }
-        // Segoe UI has no half-bold of its own; it is sold as its own family.
-        let (family, weight) = match (font.family, font.weight) {
-            (Family::Sans, Weight::Regular) => (SANS, 400),
-            (Family::Sans, Weight::Semibold) => (SANS_SEMIBOLD, 600),
-            (Family::Sans, Weight::Bold) => (SANS, 700),
-            (Family::Serif, Weight::Bold) => (SERIF, 700),
-            (Family::Serif, _) => (SERIF, 400),
-            (Family::Mono, Weight::Bold) => (self.mono, 700),
-            (Family::Mono, _) => (self.mono, 400),
-        };
+        let (family, weight) = self.family_and_weight(font);
         let reading = if direction == Direction::LeftToRight {
             DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
         } else {
@@ -438,6 +445,74 @@ impl Text {
         };
         formats.insert((font, direction, wrap), format.clone());
         Ok(format)
+    }
+
+    /// The installed family name and numeric weight a font resolves
+    /// to. Segoe UI has no half-bold of its own; it is sold as its own
+    /// family. Serif and mono have no semibold here, so semibold asks
+    /// for their regular face rather than a weight they do not have.
+    /// One place decides this, so formats, styled runs and font
+    /// metrics can never disagree about which face a font is.
+    fn family_and_weight(&self, font: Font) -> (PCWSTR, i32) {
+        match (font.family, font.weight) {
+            (Family::Sans, Weight::Regular) => (SANS, 400),
+            (Family::Sans, Weight::Semibold) => (SANS_SEMIBOLD, 600),
+            (Family::Sans, Weight::Bold) => (SANS, 700),
+            (Family::Serif, Weight::Bold) => (SERIF, 700),
+            (Family::Serif, _) => (SERIF, 400),
+            (Family::Mono, Weight::Bold) => (self.mono, 700),
+            (Family::Mono, _) => (self.mono, 400),
+        }
+    }
+
+    /// The vertical metrics of the face `font` resolves to, scaled to
+    /// its size: ascent, descent, cap height. This is the font box
+    /// the caret bar spans and the cap height preview checkboxes
+    /// centre on. `None` when the family is not installed; callers
+    /// fall back to [`FontMetrics::fallback`]. Cached per font.
+    pub fn font_metrics(&self, font: Font) -> Option<FontMetrics> {
+        let mut cache = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|taken| taken.into_inner());
+        if let Some(found) = cache.get(&font) {
+            return *found;
+        }
+        let measured = self.measure_font_metrics(font);
+        cache.insert(font, measured);
+        measured
+    }
+
+    fn measure_font_metrics(&self, font: Font) -> Option<FontMetrics> {
+        let (name, weight) = self.family_and_weight(font);
+        let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+        unsafe { self.fonts.FindFamilyName(name, &mut index, &mut exists) }.ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        // SAFETY: the family exists in the collection; GetMetrics
+        // fills the struct it is handed and cannot fail.
+        let raw = unsafe {
+            let family = self.fonts.GetFontFamily(index).ok()?;
+            let face = family
+                .GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT(weight),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )
+                .ok()?;
+            let mut raw = DWRITE_FONT_METRICS::default();
+            face.GetMetrics(&mut raw);
+            raw
+        };
+        font_metrics_from_design(
+            raw.designUnitsPerEm,
+            raw.ascent,
+            raw.descent,
+            raw.capHeight,
+            raw.xHeight,
+            font.size,
+        )
     }
 
     /// Does this family's typeface have a glyph for this character? Scripts
@@ -567,7 +642,24 @@ impl Layout {
             x,
             top: y,
             height: metrics.height,
+            baseline: self
+                .baseline_at(position)
+                .unwrap_or(y + metrics.height * BASELINE_RATIO),
         })
+    }
+
+    /// The baseline of the visual line `position` (UTF-16 units) sits
+    /// on. A position at a wrap point belongs to the line it starts,
+    /// which is where its caret is drawn; the end of the text belongs
+    /// to the last line. This is the one baseline the caret, the
+    /// gutter number and the spell squiggle for that line share.
+    pub fn baseline_at(&self, position: u32) -> Option<f32> {
+        let lines: Vec<(u32, u32, f32)> = self
+            .lines
+            .iter()
+            .map(|line| (line.start, line.end, line.baseline))
+            .collect();
+        baseline_for_position(&lines, position)
     }
 
     /// What the point (`x`, `y`) is over.

@@ -563,8 +563,8 @@ mod tests {
     }
 
     // The eight frontend backup tests (lib/backup.test.ts), ported
-    // by name, sanitised the way tools/testmap.py does.
-    // Mapping: "backup framing (LINES:) <name>" -> backup_framing_lines_<name>.
+    // by name: "backup framing (LINES:) <name>" became
+    // backup_framing_lines_<name>.
 
     #[test]
     fn backup_framing_lines_round_trips_plain_notes_byte_for_byte() {

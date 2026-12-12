@@ -5,6 +5,32 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-12
+
+An alignment and bug-fix release. Everything that was off by a little — caret, text, icons, cards, dialogs — now sits where it should, at every zoom.
+
+### Added
+- The find and replace fields, the folder name field, and the quick switcher now show a caret, so you can see where you are typing
+- Text you are still composing with an input method (for example Persian or CJK) now shows in the editor while you type it, with the candidate window next to the caret
+
+### Changed
+- The caret in an empty note sits clear before the placeholder text instead of on top of it, and the placeholder uses the editor font, so the first typed letter lands exactly where the placeholder was
+- Labels everywhere are centred on the letters themselves, not the line box, so text lines up with the icons next to it in buttons, cards, menus, and dialogs
+- Corners, shadows, and borders now grow with the zoom setting instead of staying at their 100% size
+- The status bar hides its items in a strict order when the window is narrow, so items no longer vanish and come back while resizing
+- The source code is now Rust only, with no scripts
+
+### Fixed
+- Clicking in the editor or preview did nothing over the text itself — placing the caret, selecting, double-click, and right-click work again, and preview checkboxes respond
+- Clicking the right half of a letter put the caret before it instead of after it; clicking above the first line jumped to the end of the note
+- Ctrl+End and Ctrl+Home in a long note did not scroll to the caret
+- Dragging the editor scrollbar in a long note disagreed with where the thumb was painted
+- The preview clipped one-line code blocks, stretched tall pictures, ignored table column alignment, and put the heading rule in the wrong place
+- Switching the editor font family kept drawing the old font until restart
+- Keyboard focus in a scrolled dialog could land on a control that stayed hidden instead of scrolling into view
+- Page Up and Page Down moved too far when the zoom was not 100%
+- Slider values could land off their steps, and the filled part of the track showed a sliver past the thumb
+
 ## [2.0.0] - 2026-12-12
 
 Folio is rewritten in Rust from the ground up: one portable file, the same notes, the same folders, the same look. A Folio folder from 1.1.0 opens exactly as it is, and still opens in 1.1.0 afterwards. Every file next to the program keeps its name and format, the sixteen palettes and liquid glass look are unchanged, and it is still fully offline.

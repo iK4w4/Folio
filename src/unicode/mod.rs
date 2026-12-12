@@ -1,5 +1,6 @@
-//! Unicode facts the model needs, from generated tables (see
-//! `tools/gen_unicode.py`): letters, marks, case, decomposition, direction.
+//! Unicode facts the model needs, from tables generated from
+//! Python's unicodedata (Unicode 15.0.0): letters, marks, case,
+//! decomposition, direction.
 
 pub mod props;
 pub mod tables;

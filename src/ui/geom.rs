@@ -169,6 +169,59 @@ impl Rect {
             && point.y >= self.top()
             && point.y < self.bottom()
     }
+
+    /// This rectangle moved the least amount that puts it wholly inside
+    /// `outer`; a rectangle larger than `outer` is pinned to its top-left
+    /// (it cannot fit, but its origin stays where the eye expects it).
+    pub fn clamped_inside(self, outer: Rect) -> Rect {
+        let x = self
+            .x
+            .max(outer.left())
+            .min((outer.right() - self.width).max(outer.left()));
+        let y = self
+            .y
+            .max(outer.top())
+            .min((outer.bottom() - self.height).max(outer.top()));
+        Rect::new(x, y, self.width, self.height)
+    }
+
+    /// The edges rounded to whole device pixels at `scale` pixels per
+    /// point. Left/right and top/bottom round independently, so two
+    /// rectangles that share an edge still share it after snapping —
+    /// rounding origins and sizes separately would open a one-pixel seam
+    /// (or overlap) between neighbours at fractional scales.
+    pub fn snapped_edges(self, scale: f32) -> Rect {
+        if scale <= 0.0 || !scale.is_finite() {
+            return self;
+        }
+        let left = snap(self.left(), scale);
+        let top = snap(self.top(), scale);
+        Rect::from_ltrb(
+            left,
+            top,
+            snap(self.right(), scale).max(left),
+            snap(self.bottom(), scale).max(top),
+        )
+    }
+}
+
+/// One coordinate rounded to the nearest device pixel at `scale` pixels
+/// per point.
+pub fn snap(value: f32, scale: f32) -> f32 {
+    if scale <= 0.0 || !scale.is_finite() {
+        return value;
+    }
+    (value * scale).round() / scale
+}
+
+/// The centre of the device pixel nearest `value`: where a one-pixel
+/// hairline must sit to fill one pixel instead of smearing across two.
+/// A line drawn exactly on a pixel boundary covers half of each neighbour.
+pub fn hairline_centre(value: f32, scale: f32) -> f32 {
+    if scale <= 0.0 || !scale.is_finite() {
+        return value;
+    }
+    ((value * scale).floor() + 0.5) / scale
 }
 
 #[cfg(test)]
@@ -220,6 +273,78 @@ mod tests {
         assert!(!rect.contains(Point::new(30.0, 20.0)));
         assert!(!rect.contains(Point::new(20.0, 30.0)));
         assert!(!rect.contains(Point::new(9.9, 20.0)));
+    }
+
+    #[test]
+    fn neighbours_sharing_an_edge_never_both_claim_it() {
+        // Half-open contains: the shared edge belongs to the right/bottom
+        // neighbour only, at every zoom-scaled position.
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let a = Rect::new(0.0, 0.0, 100.0 * zoom, 40.0 * zoom);
+            let b = Rect::new(a.right(), 0.0, 50.0 * zoom, 40.0 * zoom);
+            let below = Rect::new(0.0, a.bottom(), 100.0 * zoom, 20.0 * zoom);
+            assert!(!a.contains(Point::new(a.right(), 1.0)));
+            assert!(b.contains(Point::new(b.left(), 1.0)));
+            assert!(!a.contains(Point::new(1.0, a.bottom())));
+            assert!(below.contains(Point::new(1.0, below.top())));
+            // Touching rectangles share no area.
+            assert!(a.intersect(b).is_empty());
+            assert!(a.intersect(below).is_empty());
+        }
+    }
+
+    #[test]
+    fn snapping_edges_keeps_neighbours_joined_at_fractional_scales() {
+        // DPI scales (pixels per point), not app zoom: 100/125/150/175%.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let a = Rect::new(10.3, 7.7, 100.4, 40.2);
+            let b = Rect::new(a.right(), 7.7, 50.6, 40.2);
+            let (a, b) = (a.snapped_edges(scale), b.snapped_edges(scale));
+            assert_eq!(a.right(), b.left(), "seam at scale {scale}");
+            assert_eq!(a.top(), b.top());
+            // Every snapped edge is a whole device pixel.
+            for edge in [a.left(), a.top(), a.right(), a.bottom()] {
+                assert!((edge * scale - (edge * scale).round()).abs() < 1e-4);
+            }
+            // Snapping moves an edge by at most half a device pixel.
+            assert!((a.left() - 10.3).abs() <= 0.5 / scale + 1e-4);
+        }
+        // A degenerate scale leaves the rectangle alone.
+        let rect = Rect::new(1.5, 2.5, 3.5, 4.5);
+        assert_eq!(rect.snapped_edges(0.0), rect);
+        assert_eq!(rect.snapped_edges(f32::NAN), rect);
+    }
+
+    #[test]
+    fn a_hairline_sits_in_the_middle_of_one_device_pixel() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for value in [0.0, 10.0, 10.3, 10.9, 333.33] {
+                let centre = hairline_centre(value, scale);
+                let device = centre * scale;
+                assert!(
+                    (device - device.floor() - 0.5).abs() < 1e-4,
+                    "{value} at {scale} -> {centre}"
+                );
+                assert!((centre - value).abs() <= 0.5 / scale + 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn clamping_inside_moves_the_least_amount() {
+        let outer = Rect::new(0.0, 0.0, 640.0, 440.0);
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let ghost = Rect::new(630.0, 430.0, 200.0 * zoom, 34.0 * zoom);
+            let clamped = ghost.clamped_inside(outer);
+            assert_eq!(clamped.right(), outer.right());
+            assert_eq!(clamped.bottom(), outer.bottom());
+            assert_eq!(clamped.size(), ghost.size());
+            let inside = Rect::new(10.0, 10.0, 50.0 * zoom, 20.0 * zoom);
+            assert_eq!(inside.clamped_inside(outer), inside);
+        }
+        // Larger than the outer rect: pinned to its top-left.
+        let big = Rect::new(-5.0, -5.0, 800.0, 600.0).clamped_inside(outer);
+        assert_eq!((big.left(), big.top()), (0.0, 0.0));
     }
 
     #[test]

@@ -100,7 +100,7 @@ You need Rust with the MSVC target and the Visual Studio Build Tools
 itself through rustup.
 
 ```powershell
-.\build.ps1
+cargo build --release --locked
 ```
 
 Output: `target\x86_64-pc-windows-msvc\release\Folio.exe`.
