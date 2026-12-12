@@ -722,8 +722,15 @@ fn build_folded(doc: &Doc) -> FoldedNote {
             .collect::<Vec<_>>()
             .join("\n"),
     };
+    // Prefix and typo matching read this set, so the display
+    // title's and the folder's words belong in it too: a note
+    // filed under "Recipes" is found by "recip" and "recipies".
+    let folded_title = fold(&doc.title);
+    let folded_folder = fold(&doc.folder);
     let folded_words: HashSet<String> = folded_content
         .split(|c: char| !c.is_alphanumeric())
+        .chain(folded_title.split(|c: char| !c.is_alphanumeric()))
+        .chain(folded_folder.split(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect();
@@ -731,8 +738,8 @@ fn build_folded(doc: &Doc) -> FoldedNote {
         content: doc.body.clone(),
         folder: doc.folder.clone(),
         title: doc.title.clone(),
-        folded_title: fold(&doc.title),
-        folded_folder: fold(&doc.folder),
+        folded_title,
+        folded_folder,
         folded_content,
         body_folded,
         folded_words,
@@ -1801,5 +1808,14 @@ mod tests {
         assert!(start > mid, "{start} vs {mid}");
         // Terms match out of order.
         assert!(fuzzy_score("Budget plan", "", "plan budget").is_some());
+    }
+
+    #[test]
+    fn prefix_and_typo_read_folder_words() {
+        let mut filed = doc("a.md", "soup for tonight");
+        filed.folder = "Recipes".to_string();
+        let docs = vec![filed, doc("b.md", "meeting notes")];
+        assert_eq!(names(&docs, "recip"), ["a.md"]);
+        assert_eq!(names(&docs, "recipies"), ["a.md"]);
     }
 }
