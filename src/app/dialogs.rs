@@ -320,17 +320,15 @@ fn choice_button(
     act: DlgAct,
     acts: &mut Vec<DlgHit>,
 ) {
-    let t = draw.theme;
     let visible = rect.intersect(clip);
     let h = draw.hover("choice", visible, !visible.is_empty());
     let p = draw.press("choice-press", visible, !visible.is_empty());
-    let kind = if active {
-        ButtonKind::Accent
-    } else {
-        ButtonKind::Ghost
-    };
-    draw.button_surface(rect, kind, h, p, true);
-    let fg = if active { t.on_accent } else { t.text };
+    let on = draw.spring(
+        crate::app::motion::key("choice-on", rect),
+        if active { 1.0 } else { 0.0 },
+        crate::app::motion::half::SLIDE,
+    );
+    let fg = draw.choice_surface(rect, on, h, p);
     let text_w = draw.measure(label, font);
     // Icon and label move together under a press, as a text
     // button's label does.
@@ -682,25 +680,29 @@ fn preferences(
     for (i, name) in pages.iter().enumerate() {
         let row = Rect::new(body.left(), nav_y, nav_w, draw.z(38.0));
         let chosen = i == page;
-        if chosen {
-            let _ = draw
-                .painter
-                .fill_rounded(row, draw.z(12.0), color(t.raised));
-            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(12.0), 1.5);
-            let _ = draw
-                .painter
-                .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
-        } else if draw.hovered(row) {
-            let _ = draw
-                .painter
-                .fill_rounded(row, draw.z(12.0), color(t.raised.fade(0.6)));
+        // Fill, ring and text all ease with one value; the weight stays
+        // put so the label never changes width.
+        let h = draw.hover("pref-nav", row, true);
+        let on = draw.spring(
+            crate::app::motion::key_of("pref-nav-on", i),
+            if chosen { 1.0 } else { 0.0 },
+            crate::app::motion::half::SLIDE,
+        );
+        let fill = t.raised.fade(f64::from((0.6 * h).max(on)));
+        if fill.a > 0 {
+            let _ = draw.painter.fill_rounded(row, draw.z(10.0), color(fill));
         }
-        let fg = if chosen { t.accent_text } else { t.text };
-        let font = if chosen {
-            draw.font_weight(12.0, Weight::Semibold)
-        } else {
-            draw.font(12.0)
-        };
+        if on > 0.01 {
+            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(10.0), 1.0);
+            let _ = draw.painter.stroke_rounded(
+                ring_rect,
+                ring_radius,
+                1.0,
+                color(t.accent.fade(0.40 * f64::from(on))),
+            );
+        }
+        let fg = blend(t.text, t.accent_text, on);
+        let font = draw.font_weight(12.0, Weight::Semibold);
         draw.label(
             Rect::new(
                 row.left() + draw.z(14.0),
@@ -883,28 +885,25 @@ fn pref_appearance(
         let cell = grid.cell(x, y, i);
         let chosen = state.settings.palette == palette.id;
         let visible = cell.intersect(view);
-        let hover = !visible.is_empty() && draw.hovered(visible);
-        let fill = if chosen {
-            t.raised
-        } else if hover {
-            t.glass_solid.mix(t.accent, 0.08)
-        } else {
-            t.glass_solid
-        };
+        let hover = draw.hover("palette", visible, !visible.is_empty());
+        let on = draw.spring(
+            crate::app::motion::key_of("palette-on", palette.id),
+            if chosen { 1.0 } else { 0.0 },
+            crate::app::motion::half::SLIDE,
+        );
+        let fill = blend(
+            blend(t.glass_solid, t.glass_solid.mix(t.accent, 0.08), hover),
+            t.raised,
+            on,
+        );
         draw.surface_scaled(
             cell,
             &Style::setting_row(
                 color(fill),
-                color(if chosen { t.ring } else { t.border_strong }),
+                color(blend(t.border_strong, t.accent.fade(0.55), on)),
                 color(t.glass_highlight),
             ),
         );
-        if chosen {
-            let (ring_rect, ring_radius) = inner_stroke(cell, draw.z(14.0), 1.5);
-            let _ = draw
-                .painter
-                .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
-        }
         // Six colour slots as a bar.
         let (bar, name_rect, check_rect) = palette_geometry(cell, draw.zoom);
         let slot_w = bar.width / 6.0;
