@@ -20,10 +20,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS,
     DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -154,8 +154,9 @@ pub struct RunStyle {
     pub strike: bool,
 }
 
-/// A line of a layout. Units `start..end` are shown on it; the units after
-/// `end`, up to `newline` of them, are the break that ended it.
+/// A line of a layout. Units `start..end` are shown on it; the `newline`
+/// units after `end` are the break that ended it, and the next line
+/// starts after them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line {
     pub start: u32,
@@ -546,6 +547,16 @@ impl Text {
     }
 }
 
+/// Where one visual line's shown units end and the next line starts,
+/// from DirectWrite's metrics: `length` counts every unit in the line
+/// including its newline, and `newline` of those units are the break.
+/// A wrapped line has `newline` zero and the next line starts where
+/// this one ends.
+fn line_span(start: u32, length: u32, newline: u32) -> (u32, u32) {
+    let next = start + length;
+    (next - newline.min(length), next)
+}
+
 fn installed(fonts: &IDWriteFontCollection, family: PCWSTR) -> bool {
     let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
     unsafe { fonts.FindFamilyName(family, &mut index, &mut exists) }.is_ok() && exists.as_bool()
@@ -566,15 +577,21 @@ impl Layout {
             }
             let (mut top, mut start, mut lines) = (0.0, 0u32, Vec::with_capacity(count as usize));
             for line in raw.iter().take(count as usize) {
+                // DirectWrite's line length counts the newline too:
+                // `newlineLength` is part of `length`, not on top of
+                // it. Adding both shifted every line after the first
+                // break, so a caret there took the wrong line's
+                // baseline.
+                let (end, next) = line_span(start, line.length, line.newlineLength);
                 lines.push(Line {
                     start,
-                    end: start + line.length,
+                    end,
                     newline: line.newlineLength,
                     top,
                     height: line.height,
                     baseline: top + line.baseline,
                 });
-                start += line.length + line.newlineLength;
+                start = next;
                 top += line.height;
             }
             Ok(Layout {
@@ -609,6 +626,13 @@ impl Layout {
         let _ = unsafe { self.layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
     }
 
+    /// Align every line to the trailing edge of the width the layout
+    /// was made for (the right edge of a left-to-right paragraph).
+    pub fn align_trailing(&self) {
+        // SAFETY: a plain setter on the layout this value owns.
+        let _ = unsafe { self.layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) };
+    }
+
     /// The width the lines take, and the height of all of them together.
     pub fn size(&self) -> (f32, f32) {
         (self.width, self.height)
@@ -627,6 +651,20 @@ impl Layout {
     /// Between two units that read in opposite directions a caret has two
     /// places; this is the one reached moving forward through the text.
     pub fn caret(&self, position: u32) -> Result<Caret> {
+        // An empty paragraph has no character to hit against. Its
+        // caret stands at the origin on the first line's baseline —
+        // the same place the first typed character will land — rather
+        // than depending on DirectWrite answering a hit at position
+        // zero of nothing.
+        if self.units.is_empty() {
+            let line = self.lines.first();
+            return Ok(Caret {
+                x: 0.0,
+                top: line.map_or(0.0, |line| line.top),
+                height: line.map_or(self.height, |line| line.height),
+                baseline: line.map_or(self.height * BASELINE_RATIO, |line| line.baseline),
+            });
+        }
         // DirectWrite positions a hit against a character, not a gap: ask
         // for the leading edge of the character at the caret, and at the end
         // of the text for the trailing edge of the last one.
@@ -687,9 +725,11 @@ impl Layout {
     /// Rectangles that together cover the units `start..start + length`.
     pub fn rectangles(&self, start: u32, length: u32) -> Result<Vec<Rect>> {
         // No call may ask DirectWrite for a count first: this build answers a
-        // null buffer with ERROR_INSUFFICIENT_BUFFER. Start with room for a
-        // rectangle per unit and grow if the answer says there are more.
-        let mut room = length as usize + 2;
+        // null buffer with ERROR_INSUFFICIENT_BUFFER. Start small and
+        // grow if the answer says there are more: a selection over a
+        // huge line is a handful of rectangles, and room for one per
+        // unit was tens of megabytes allocated every frame.
+        let mut room = (length as usize + 2).min(16);
         loop {
             let mut raw = vec![DWRITE_HIT_TEST_METRICS::default(); room];
             let mut count = room as u32;
@@ -885,6 +925,18 @@ mod tests {
         assert_eq!(Direction::of("123 שלום"), Direction::RightToLeft);
         assert_eq!(Direction::of("«...» hello"), Direction::LeftToRight);
         assert_eq!(Direction::of("  42 مرحبا"), Direction::RightToLeft);
+    }
+
+    #[test]
+    fn a_line_length_already_counts_its_newline() {
+        // "ab\r\ncd": DirectWrite reports the first line as length 4
+        // with newlineLength 2 — the break is inside the length.
+        assert_eq!(line_span(0, 4, 2), (2, 4));
+        // The second line starts at 4, not 6, and shows 4..6.
+        assert_eq!(line_span(4, 2, 0), (6, 6));
+        // A wrapped line: no newline, the next line starts at its end.
+        assert_eq!(line_span(0, 10, 0), (10, 10));
+        assert_eq!(line_span(10, 5, 1), (14, 15));
     }
 
     #[test]
