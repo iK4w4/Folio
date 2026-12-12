@@ -181,7 +181,10 @@ impl Frost {
             1.0
         };
         let ky = if previous.m22 > 0.0 { previous.m22 } else { k };
-        let radius = radius.clamp(0.0, rect.width.min(rect.height) / 2.0) * k;
+        let radius = radius
+            .max(0.0)
+            .min((rect.width.min(rect.height) / 2.0).max(0.0))
+            * k;
         let rounded = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: rect.left() * k + previous.m31,
