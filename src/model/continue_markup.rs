@@ -212,6 +212,12 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
     let end = clamp_boundary(text, end).max(start);
     let caret = end;
     let (line_start, line_end) = line_bounds(text, caret);
+    // A selection reaching in from an earlier line is the plain
+    // Enter's to replace; markup continuation is for a caret (or
+    // a selection) inside this line.
+    if start < line_start {
+        return None;
+    }
     let line = &text[line_start..line_end];
 
     if let Some(m) = match_list(line) {
@@ -223,7 +229,12 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             return None;
         }
         // Empty item: Enter exits the list (the quote prefix stays).
-        if line[m.full_end..].trim().is_empty() && caret >= line_start + m.full_end {
+        // A selection reaching in from before the line is the plain
+        // Enter's to replace, not the exit's to keep.
+        if line[m.full_end..].trim().is_empty()
+            && caret >= line_start + m.full_end
+            && start >= line_start
+        {
             let kept = format!("{indent}{quote}");
             let new = format!("{}{kept}{}", &text[..line_start], &text[line_end..]);
             return Some(edit_between(text, &new, line_start + kept.len()));
@@ -288,7 +299,10 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             return None;
         }
         // An empty quote line: Enter leaves the quote.
-        if line[full_end..].trim().is_empty() && caret >= line_start + full_end {
+        if line[full_end..].trim().is_empty()
+            && caret >= line_start + full_end
+            && start >= line_start
+        {
             let new = format!("{}{indent}{}", &text[..line_start], &text[line_end..]);
             return Some(edit_between(text, &new, line_start + indent.len()));
         }
@@ -504,5 +518,16 @@ mod tests {
         assert_eq!(backed("- task", 4), None);
         assert_eq!(backed("plain", 3), None);
         assert_eq!(backed("- task", 0), None);
+    }
+
+    #[test]
+    fn enter_exit_keeps_no_selection_from_before_the_line() {
+        let text = "keep this\n- ";
+        assert_eq!(enter(text, 0, text.len()), None);
+        let text = "keep this\n> ";
+        assert_eq!(enter(text, 0, text.len()), None);
+        // A collapsed caret still exits.
+        let text = "- ";
+        assert!(enter(text, text.len(), text.len()).is_some());
     }
 }
