@@ -52,7 +52,9 @@ impl Store {
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
-        if !folder.is_empty() && clean_folder_name(folder).as_deref() != Some(folder) {
+        if folder.eq_ignore_ascii_case("root")
+            || (!folder.is_empty() && clean_folder_name(folder).as_deref() != Some(folder))
+        {
             return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
         }
         Ok(())
@@ -156,21 +158,60 @@ impl Store {
             return;
         }
         let mut metas = registries::read_drafts(&self.drafts_registry_path());
-        let mut changed = false;
+        let Some(old_at) = metas
+            .iter()
+            .position(|m| m.file_name == old_name && m.folder == old_folder)
+        else {
+            return;
+        };
+        // A draft already parked under the new identity is not
+        // overwritten blindly: the newer of the two survives and
+        // the older body goes.
+        if let Some(new_at) = metas
+            .iter()
+            .position(|m| m.file_name == new_name && m.folder == new_folder)
+        {
+            let moment = |m: &DraftEntry| Moment::parse_rfc3339(&m.saved_at).unwrap_or(Moment(0));
+            if moment(&metas[new_at]) >= moment(&metas[old_at]) {
+                let _ = fs::remove_file(self.draft_body_path(old_folder, old_name));
+                metas.remove(old_at);
+                let _ = registries::write_drafts(&self.drafts_registry_path(), &metas);
+                return;
+            }
+            let _ = fs::remove_file(self.draft_body_path(new_folder, new_name));
+            metas.remove(new_at);
+        }
+        // Move the body first — the hashed body, or the legacy
+        // body when that is where the text lives and no other
+        // record still claims the old name. When the move fails
+        // the registry keeps naming the old identity, where the
+        // body still is.
+        let old_body = self.draft_body_path(old_folder, old_name);
+        let new_body = self.draft_body_path(new_folder, new_name);
+        let legacy = self.legacy_draft_body_path(old_name);
+        let source = if old_body.is_file() && !is_symlink_path(&old_body) {
+            Some(old_body)
+        } else if legacy.is_file()
+            && !is_symlink_path(&legacy)
+            && !metas
+                .iter()
+                .any(|m| m.file_name == old_name && m.folder != old_folder)
+        {
+            Some(legacy)
+        } else {
+            None
+        };
+        if let Some(source) = source
+            && source != new_body
+            && atomic::rename_with_retry_locked(&source, &new_body).is_err()
+        {
+            return;
+        }
         for meta in metas.iter_mut() {
             if meta.file_name == old_name && meta.folder == old_folder {
                 meta.file_name = new_name.to_string();
                 meta.folder = new_folder.to_string();
-                changed = true;
             }
-        }
-        if !changed {
-            return;
-        }
-        let old_body = self.draft_body_path(old_folder, old_name);
-        let new_body = self.draft_body_path(new_folder, new_name);
-        if old_body != new_body && old_body.is_file() {
-            let _ = atomic::rename_with_retry_locked(&old_body, &new_body);
         }
         let _ = registries::write_drafts(&self.drafts_registry_path(), &metas);
     }
@@ -422,6 +463,45 @@ mod tests {
             drafts
                 .iter()
                 .any(|d| d.file_name == "orphan.md" && d.folder.is_empty()),
+            "{drafts:?}"
+        );
+    }
+
+    #[test]
+    fn retag_draft_keeps_the_newer_draft_and_carries_a_legacy_body() {
+        let scratch = Scratch::new("draft-retag");
+        let store = Store::for_test(scratch.path());
+        // A newer draft under the new identity survives the retag.
+        store
+            .save_draft("", "old.md", "older parked", "base")
+            .unwrap();
+        store
+            .save_draft("", "new.md", "newer parked", "base")
+            .unwrap();
+        store.retag_draft("", "old.md", "", "new.md");
+        let drafts = store.drafts();
+        let hits: Vec<_> = drafts.iter().filter(|d| d.file_name == "new.md").collect();
+        assert_eq!(hits.len(), 1, "{drafts:?}");
+        assert_eq!(hits[0].content, "newer parked");
+        assert!(drafts.iter().all(|d| d.file_name != "old.md"));
+        // A legacy body follows its record to the new name.
+        fs::create_dir_all(store.drafts_dir()).unwrap();
+        fs::write(store.legacy_draft_body_path("legacy.md"), "legacy parked").unwrap();
+        let mut metas = registries::read_drafts(&store.drafts_registry_path());
+        metas.push(DraftEntry {
+            file_name: "legacy.md".to_string(),
+            folder: String::new(),
+            saved_at: "2026-01-01T00:00:00+00:00".to_string(),
+            base_hash: String::new(),
+            content_hash: String::new(),
+        });
+        registries::write_drafts(&store.drafts_registry_path(), &metas).unwrap();
+        store.retag_draft("", "legacy.md", "", "renamed.md");
+        let drafts = store.drafts();
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.file_name == "renamed.md" && d.content == "legacy parked"),
             "{drafts:?}"
         );
     }
