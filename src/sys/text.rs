@@ -184,6 +184,9 @@ pub struct Caret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub position: u32,
+    /// How many units the character under the point spans (two for an
+    /// emoji, more for a letter with marks).
+    pub length: u32,
     /// The far edge of that unit, in the reading direction.
     pub trailing: bool,
     pub inside: bool,
@@ -675,6 +678,7 @@ impl Layout {
         }?;
         Ok(Hit {
             position: metrics.textPosition,
+            length: metrics.length.max(1),
             trailing: trailing.as_bool(),
             inside: inside.as_bool(),
         })
