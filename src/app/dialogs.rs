@@ -204,8 +204,8 @@ fn check_geometry(row: Rect, zoom: f32) -> (Rect, Rect, Rect) {
     let z = |v: f32| v * zoom;
     let text_w = (row.width - z(76.0)).max(0.0);
     (
-        Rect::new(row.left() + z(14.0), row.top() + z(8.0), text_w, z(18.0)),
-        Rect::new(row.left() + z(14.0), row.top() + z(27.0), text_w, z(16.0)),
+        Rect::new(row.left() + z(14.0), row.top() + z(8.5), text_w, z(18.0)),
+        Rect::new(row.left() + z(14.0), row.top() + z(27.5), text_w, z(16.0)),
         Rect::new(
             row.right() - z(54.0),
             row.top() + (row.height - z(22.0)) / 2.0,
