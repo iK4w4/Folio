@@ -229,8 +229,16 @@ pub fn estimated_line_rows(text: &str, width: f32, font_size: f32) -> usize {
     for ch in text.chars() {
         units += if (ch as u32) >= 0x1100 { 1.0 } else { 0.52 };
     }
-    let per_row = (width / (font_size * 0.52)).max(8.0);
-    ((units * 0.52 / per_row).ceil() as usize).max(1)
+    if font_size <= 0.0 {
+        return 1;
+    }
+    // Units are ems (a narrow character is 0.52 of one); a row
+    // holds width/font_size ems, and never fewer than eight
+    // narrow characters' worth.
+    let ems_per_row = (width / font_size).max(8.0 * 0.52);
+    // The hair off keeps a row that is exactly full at one row,
+    // float dust notwithstanding.
+    (((units / ems_per_row) - 1e-4).ceil() as usize).max(1)
 }
 
 /// The `(top, height)` of the paragraph holding `caret`, for
@@ -779,5 +787,14 @@ mod tests {
         // Smaller than the pane: drawn at its own size.
         assert_eq!(fit_within(100.0, 50.0, 400.0, 208.0), (100.0, 50.0));
         assert_eq!(fit_within(0.0, 50.0, 400.0, 208.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn estimated_rows_count_full_rows() {
+        // 200 narrow characters at 0.52em in a 52em row: two rows.
+        assert_eq!(estimated_line_rows(&"a".repeat(200), 520.0, 10.0), 2);
+        assert_eq!(estimated_line_rows(&"a".repeat(100), 520.0, 10.0), 1);
+        assert_eq!(estimated_line_rows(&"a".repeat(101), 520.0, 10.0), 2);
+        assert_eq!(estimated_line_rows("hello", 520.0, 0.0), 1);
     }
 }
