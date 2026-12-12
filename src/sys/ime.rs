@@ -23,8 +23,8 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::UI::Input::Ime::{
-    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, CPS_COMPLETE, GCS_COMPSTR,
-    GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW,
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW,
     ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
     ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
 };
@@ -100,6 +100,11 @@ impl Ime {
         }
         if flags & GCS_COMPSTR.0 != 0 {
             self.text = read_string(window, GCS_COMPSTR).unwrap_or_default();
+        } else if flags & GCS_RESULTSTR.0 != 0 || flags == 0 {
+            // Committed with nothing left composing, or (some IMEs, Korean
+            // among them) emptied: the inline text must not linger.
+            self.text.clear();
+            self.cursor = 0;
         }
         if flags & GCS_CURSORPOS.0 != 0 {
             if let Some(units) = cursor_units(window) {
@@ -160,15 +165,13 @@ pub fn set_candidate_window(window: HWND, x: i32, y: i32, width: i32, height: i3
     }
 }
 
-/// Throw the composition away (focus left the editor mid-word).
+/// Throw the composition away. The app inserts the composition text
+/// itself first when a click or focus loss ends it, so the word
+/// lands where it was typed; this only tells the IME it is over.
+/// (Completing through the IME instead would park the commit in a
+/// later message, after the caret has moved.)
 pub fn cancel(window: HWND) {
     notify(window, CPS_CANCEL);
-}
-
-/// Finish the composition as it stands, committing its text through the
-/// usual `WM_IME_COMPOSITION` with `GCS_RESULTSTR`.
-pub fn complete(window: HWND) {
-    notify(window, CPS_COMPLETE);
 }
 
 fn notify(window: HWND, action: windows::Win32::UI::Input::Ime::NOTIFY_IME_INDEX) {
