@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn a_png_decodes_back_to_its_pixels() {
-        crate::sys::com::init().unwrap();
+        let _ = crate::sys::com::init(); // the apartment may already be set
         let picture = Picture {
             width: 2,
             height: 1,
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn decoded_pixels_become_a_bitmap() {
-        crate::sys::com::init().unwrap();
+        let _ = crate::sys::com::init(); // the apartment may already be set
         let gfx = Gfx::new().expect("a drawing device");
         let pixels = vec![0u8, 0, 255, 255];
         let made = bitmap(&gfx, &pixels, 1, 1).expect("a 1x1 bitmap");
