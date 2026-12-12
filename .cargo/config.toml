@@ -1,0 +1,5 @@
+# Folio is one Windows program built with the Microsoft toolchain. Saying so
+# here means every Cargo command builds the same exe, whatever a machine's
+# default target is.
+[build]
+target = "x86_64-pc-windows-msvc"

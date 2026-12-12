@@ -1,0 +1,472 @@
+//! Note and folder names: what is safe, and how new names are made.
+//! The rules are 1.1.0's, with one rule for folder names everywhere
+//! `validate_folder_name` says in plain words what
+//! `clean_folder_name` would refuse, and the store asks it before
+//! creating or renaming a folder.
+
+use crate::model::atomic;
+use crate::model::time::{Civil, Moment};
+use crate::unicode::props;
+
+/// Cap on note content, in bytes: 4 MiB, far beyond any real note.
+pub const MAX_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The sixteen palette ids, in 1.1.0's order.
+pub const PALETTE_IDS: [&str; 16] = [
+    "forest",
+    "ember",
+    "sage",
+    "lagoon",
+    "ultraviolet",
+    "indigo",
+    "graphite",
+    "violet",
+    "bronze",
+    "teal",
+    "mist",
+    "lavender",
+    "royal",
+    "tangerine",
+    "amethyst",
+    "rose",
+];
+
+/// The identity key for a name: composed (NFC) and lowercased, so
+/// the same name spelled with different normalisation or case is
+/// the same note, the way the filesystem sees it.
+pub fn name_identity(file_name: &str) -> String {
+    props::to_lowercase(&props::compose_nfc(file_name))
+}
+
+/// Is this a reserved device name (CON, PRN, AUX, NUL, COM1-9,
+/// LPT1-9), with or without an extension already stripped? The
+/// superscript forms COM¹ and kin are reserved too.
+pub fn is_reserved_device_name(base: &str) -> bool {
+    matches!(
+        props::to_uppercase(base).as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM\u{00b9}"
+            | "COM\u{00b2}"
+            | "COM\u{00b3}"
+            | "LPT\u{00b9}"
+            | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    )
+}
+
+/// Clean a folder name the way 1.1.0 did for names arriving from
+/// disk or a backup file: strip the characters a path cannot hold,
+/// trim, and refuse what is left when it is empty, `.` or `..`,
+/// holds invisible characters, ends with a dot, is a reserved
+/// device name, or runs over 100 characters.
+pub fn clean_folder_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    if cleaned.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if cleaned.ends_with('.') {
+        return None;
+    }
+    if is_reserved_device_name(cleaned.split('.').next().unwrap_or("")) {
+        return None;
+    }
+    if cleaned.chars().count() > 100 {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Why a folder name the user typed cannot be used, in plain words,
+/// or `None` when it can. This is the one rule: a name
+/// with a character a path cannot hold is refused with the reason,
+/// not silently rewritten into a different folder.
+pub fn validate_folder_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Some("Enter a folder name.".to_string());
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("Folder names cannot contain < > : \" / \\ | ? *".to_string());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Some("Folder names cannot contain invisible characters.".to_string());
+    }
+    if name == "." || name == ".." {
+        return Some("That folder name is not allowed.".to_string());
+    }
+    if name.ends_with('.') {
+        return Some("Folder names cannot end with a dot.".to_string());
+    }
+    // "Root" is the backup label for notes with no folder, so it can
+    // never be a real folder name.
+    if name.eq_ignore_ascii_case("root") {
+        return Some("\"Root\" is reserved for notes with no folder.".to_string());
+    }
+    if name.chars().count() > 100 {
+        return Some("Folder names cannot be longer than 100 characters.".to_string());
+    }
+    let base = name.split('.').next().unwrap_or("");
+    if is_reserved_device_name(base) {
+        return Some(format!("\"{base}\" is a reserved Windows name."));
+    }
+    None
+}
+
+/// Is this a safe bare `.md` file name: one path component, at most
+/// 200 bytes, none of the characters a path cannot hold, no
+/// invisible characters, no dot or space at the ends of the stem,
+/// and not a reserved device name. A `..` inside the name is fine;
+/// it is one component, not a step up.
+pub fn is_safe_bare_md_name(name: &str) -> bool {
+    if name.is_empty() || !name.to_ascii_lowercase().ends_with(".md") {
+        return false;
+    }
+    if name.len() > 200 {
+        return false;
+    }
+    if name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+    {
+        return false;
+    }
+    let stem = &name[..name.len() - 3];
+    if stem.is_empty() || stem.starts_with('.') || stem.ends_with('.') || stem.ends_with(' ') {
+        return false;
+    }
+    if stem == ".." {
+        return false;
+    }
+    if is_reserved_device_name(stem.split('.').next().unwrap_or("")) {
+        return false;
+    }
+    true
+}
+
+/// The file name without its `.md` ending, matched without regard
+/// to case: `NOTE.MD` and `note.md` are the same file.
+pub fn md_stem(file_name: &str) -> &str {
+    let bytes = file_name.as_bytes();
+    if bytes.len() >= 3
+        && bytes[bytes.len() - 3] == b'.'
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'm')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'd')
+    {
+        &file_name[..file_name.len() - 3]
+    } else {
+        file_name
+    }
+}
+
+/// The longest start of `stem` that still fits with `suffix` inside
+/// the 200-byte name cap, cut on a character boundary.
+pub fn stem_fitting(stem: &str, suffix: &str) -> String {
+    let mut out = String::new();
+    for c in stem.chars() {
+        if out.len() + c.len_utf8() + suffix.len() > 200 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The file-name slug for a note: its first non-empty line, with
+/// the characters a path cannot hold, dots and invisible
+/// characters turned into word separators, words joined by `-`,
+/// cut to 36 characters. Dots become separators so a generated
+/// name never contains `..`.
+pub fn slug(content: &str) -> String {
+    let first_line = content
+        .lines()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let clean: String = first_line
+        .chars()
+        .map(|c| {
+            if c == '.'
+                || c == '\u{feff}'
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || c.is_control()
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    words.join("-").chars().take(36).collect()
+}
+
+/// A fresh note file name for this content at this moment:
+/// `YYYY-MM-DD_HH-MM-SS_<slug>_<8 hex>.md`, or `_note_` when the
+/// content gives no slug. The name is checked against the same
+/// rule saving uses, so a generated name is always saveable.
+pub fn generated_name(content: &str, moment: Moment) -> String {
+    let civil = moment.local();
+    let date_prefix = format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second
+    );
+    let slug = slug(content);
+    let hex = atomic::random_u32();
+    let candidate = if slug.is_empty() {
+        format!("{date_prefix}_note_{hex:08x}.md")
+    } else {
+        format!("{date_prefix}_{slug}_{hex:08x}.md")
+    };
+    if is_safe_bare_md_name(&candidate) {
+        candidate
+    } else {
+        format!("{date_prefix}_note_{hex:08x}.md")
+    }
+}
+
+/// The date and time in a generated name's prefix,
+/// `YYYY-MM-DD_HH-MM-SS`, as (year, month, day, hour, minute,
+/// second). Ranges are checked the way 1.1.0 checked them; whether
+/// the date exists is for the caller.
+pub fn parse_name_timestamp(file_name: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let prefix = file_name.get(..19)?;
+    let (date_part, time_part) = prefix.split_once('_')?;
+    let mut date = date_part.split('-');
+    let year: i32 = date.next()?.parse().ok()?;
+    let month: u32 = date.next()?.parse().ok()?;
+    let day: u32 = date.next()?.parse().ok()?;
+    if date.next().is_some() {
+        return None;
+    }
+    let mut time = time_part.split('-');
+    let hour: u32 = time.next()?.parse().ok()?;
+    let minute: u32 = time.next()?.parse().ok()?;
+    let second: u32 = time.next()?.parse().ok()?;
+    if time.next().is_some() {
+        return None;
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
+/// The moment a generated name's prefix names, read as local time.
+/// A name prefix is a note's stable creation time: saving replaces
+/// the file, but the name keeps the date.
+pub fn created_moment_from_name(file_name: &str) -> Option<Moment> {
+    let (year, month, day, hour, minute, second) = parse_name_timestamp(file_name)?;
+    Moment::from_local(Civil {
+        year,
+        month: month as u8,
+        day: day as u8,
+        hour: hour as u8,
+        minute: minute as u8,
+        second: second.min(59) as u8,
+        tick: 0,
+        offset: 0,
+    })
+}
+
+/// A safe bare `.md` name built from an unsafe one, for repairing
+/// a name placed by hand: characters a path cannot hold become
+/// `-`, dots and spaces at the ends are trimmed, a reserved device
+/// name is prefixed, and the result fits the cap.
+pub fn sanitize_bare_md_name(name: &str) -> String {
+    let stem = md_stem(name);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || c.is_control()
+                || c == '\u{feff}'
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() {
+        cleaned = "note".to_string();
+    }
+    if is_reserved_device_name(cleaned.split('.').next().unwrap_or("")) {
+        cleaned = format!("note-{cleaned}");
+    }
+    let candidate = format!("{}.md", stem_fitting(&cleaned, ".md"));
+    if is_safe_bare_md_name(&candidate) {
+        candidate
+    } else {
+        "note.md".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_name_never_contains_double_dots() {
+        // "Wait... what" would otherwise produce a file name containing
+        // "..", which the name validator rejects — the note would be
+        // listed but every save refused.
+        let name = generated_name("Wait... what?!", Moment::now());
+        assert!(!name.contains(".."), "name must not contain '..': {name}");
+        assert!(
+            is_safe_bare_md_name(&name),
+            "generated name must be valid: {name}"
+        );
+    }
+
+    #[test]
+    fn dotted_names_are_accepted_and_savable() {
+        // A ".." INSIDE a name is a single path component, not a
+        // traversal — it must be accepted so notes that already carry one
+        // stay editable.
+        assert!(is_safe_bare_md_name("2026-01-01_00-00-00_a..b_abcd1234.md"));
+        assert!(!is_safe_bare_md_name("../evil.md"));
+        assert!(!is_safe_bare_md_name("..md"));
+        assert!(!is_safe_bare_md_name("a/b.md"));
+        assert!(!is_safe_bare_md_name("a\\b.md"));
+    }
+
+    #[test]
+    fn created_at_from_name_parses_the_timestamp_prefix() {
+        assert_eq!(
+            parse_name_timestamp("2026-11-12_09-05-03_hello_ab12cd34.md"),
+            Some((2026, 11, 12, 9, 5, 3))
+        );
+        assert_eq!(parse_name_timestamp("no-timestamp-here.md"), None);
+        assert_eq!(
+            parse_name_timestamp("2026-13-45_99-99-99_bad_ab12cd34.md"),
+            None
+        );
+        assert_eq!(
+            parse_name_timestamp("2026-11-12_09-05-03.md"),
+            Some((2026, 11, 12, 9, 5, 3))
+        );
+    }
+
+    #[test]
+    fn slug_turns_dots_into_word_separators() {
+        assert_eq!(slug("Wait... what"), "Wait-what");
+        assert_eq!(slug(" release"), "release");
+        assert_eq!(slug(" \n spaced out "), "spaced-out");
+        assert_eq!(slug(""), "");
+        // The forbidden path characters are REPLACED by a space (not
+        // removed), so the words stay separate.
+        assert_eq!(slug("a/b:c*d?e"), "a-b-c-d-e");
+        assert!(!slug("Wait... what").contains('.'));
+    }
+
+    #[test]
+    fn slug_drops_control_characters() {
+        // A control character is not whitespace, so it must be replaced
+        // explicitly — is_safe_bare_md_name() rejects control characters,
+        // and a name carrying one could never be saved.
+        assert_eq!(slug("hello\u{7}world"), "hello-world");
+        assert_eq!(slug("a\u{0}b"), "a-b");
+        let name = generated_name("hello\u{7}world", Moment::now());
+        assert!(
+            is_safe_bare_md_name(&name),
+            "generated name must be valid: {name:?}"
+        );
+        assert!(!name.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn every_generated_name_is_saveable() {
+        let hostile = [
+            "Wait... what",
+            "\u{7}\u{1}\u{1f}",
+            "a/b\\c:d*e?f\"g<h>i|j",
+            " ",
+            "",
+            "\u{2028}line separator",
+            "CON",
+            "NUL.md",
+        ];
+        for content in hostile {
+            let name = generated_name(content, Moment::now());
+            assert!(
+                is_safe_bare_md_name(&name),
+                "content {content:?} produced an unsaveable name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_device_name_with_extension_rejected() {
+        // Windows reserves CON, PRN, AUX, NUL, COM1-9, LPT1-9 with
+        // or without an extension — "CON.foo.md" is reserved like "CON.md".
+        assert!(!is_safe_bare_md_name("CON.foo.md"));
+        assert!(!is_safe_bare_md_name("con.md"));
+        assert!(!is_safe_bare_md_name("NUL.txt.md"));
+        assert!(is_safe_bare_md_name("concert.md"));
+    }
+
+    #[test]
+    fn folder_validation_says_why_in_plain_words() {
+        assert_eq!(validate_folder_name("Work"), None);
+        assert_eq!(validate_folder_name(" Work "), None);
+        assert_eq!(
+            validate_folder_name("").as_deref(),
+            Some("Enter a folder name.")
+        );
+        assert_eq!(
+            validate_folder_name("a\u{7}b").as_deref(),
+            Some("Folder names cannot contain invisible characters.")
+        );
+        assert!(validate_folder_name("a/b").is_some());
+        assert!(validate_folder_name("Root").is_some());
+        assert!(validate_folder_name("CON").is_some());
+        // The cleaning rule for names from disk agrees on what a
+        // usable folder name looks like once cleaned.
+        assert_eq!(clean_folder_name(" Work ").as_deref(), Some("Work"));
+        assert_eq!(clean_folder_name("CON"), None);
+    }
+
+    #[test]
+    fn identity_ignores_case_and_normalisation() {
+        assert_eq!(name_identity("Café.md"), name_identity("cafe\u{301}.MD"));
+        assert_eq!(name_identity("NOTE.md"), "note.md");
+    }
+}

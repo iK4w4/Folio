@@ -1,0 +1,772 @@
+//! Note operations: scan, create, save, read, duplicate, move,
+//! pin and repair. Saving only ever updates an existing note; a
+//! missing file is refused, never recreated, so a late autosave
+//! cannot resurrect a deleted note.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Kind, Result};
+use crate::model::atomic;
+use crate::model::fnv::fnv1a_hex;
+use crate::model::names::{
+    MAX_CONTENT_BYTES, created_moment_from_name, generated_name, is_safe_bare_md_name, md_stem,
+    sanitize_bare_md_name, stem_fitting,
+};
+use crate::model::notes::{Note, collect_notes, moment_of, note_from_path, read_note_file};
+use crate::model::registries;
+use crate::model::time::Moment;
+use crate::store::Store;
+
+/// What a landed save reports back: the new baseline for the next
+/// conflict check, and the note's stamps.
+#[derive(Debug, Clone)]
+pub struct SaveOutcome {
+    pub content_hash: String,
+    pub modified_at: String,
+    pub modified: Moment,
+    pub size_bytes: u64,
+}
+
+impl Store {
+    /// The whole library, full bodies, newest created first.
+    pub fn scan_notes(&self) -> Result<Vec<Note>> {
+        let pins = registries::read_pins(&self.pins_path());
+        collect_notes(&self.notes_dir(), &pins)
+    }
+
+    /// Create a note with a generated name in a folder (empty for
+    /// the root). Never overwrites an existing note.
+    pub fn create_note(&self, folder: &str, content: &str) -> Result<Note> {
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(Error::new(Kind::TooLarge, "Note is too large to save."));
+        }
+        let _guard = self.lock_registry();
+        let target_dir = self.resolve_folder_dir(folder)?;
+        let canonical_folder = self.folder_label_of_dir(&target_dir);
+        if !target_dir.exists() {
+            fs::create_dir_all(&target_dir).map_err(|cause| {
+                Error::caused(Kind::Io, "cannot create the folder", cause).with_path(&target_dir)
+            })?;
+        }
+        let file_name = self.unique_bare_name(&generated_name(content, Moment::now()));
+        let file_path = target_dir.join(&file_name);
+        atomic::write_with_budget(
+            &file_path,
+            content.as_bytes(),
+            atomic::RENAME_BUDGET_LOCKED_MS,
+        )?;
+        self.note_written(&file_path, content);
+        // The creation time is the one in the generated name, so
+        // this note already agrees with what a scan reports.
+        let created = created_moment_from_name(&file_name).unwrap_or_else(Moment::now);
+        let note = Note {
+            folder: canonical_folder,
+            size_bytes: content.len() as u64,
+            content_hash: fnv1a_hex(content.as_bytes()),
+            file_name,
+            content: content.to_string(),
+            created_at: created.rfc3339(),
+            modified_at: created.rfc3339(),
+            created,
+            modified: created,
+            pinned: false,
+            load_error: None,
+            name_valid: true,
+            needs_transcode: false,
+            trashed_at: None,
+        };
+        self.mark_changed();
+        Ok(note)
+    }
+
+    /// Save an existing note. When `base_hash` is given and the
+    /// file no longer holds that content, the save is refused as a
+    /// conflict unless `force` is set. The previous text is kept
+    /// as a revision, a legacy-format original is kept byte for
+    /// byte, and the note's parked draft is cleared.
+    pub fn save_note(
+        &self,
+        folder: &str,
+        file_name: &str,
+        content: &str,
+        base_hash: Option<&str>,
+        force: bool,
+    ) -> Result<SaveOutcome> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(Error::new(Kind::TooLarge, "Note is too large to save."));
+        }
+        let _guard = self.lock_registry();
+        let (path, folder_label) = self
+            .locate_in_folder(folder, file_name)
+            .ok_or_else(|| Error::new(Kind::NotFound, "Note not found on disk."))?;
+        // The name on disk may differ in case or normalisation.
+        let disk_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file_name)
+            .to_string();
+        let current = read_note_file(&path);
+        if let Some(error) = &current.load_error {
+            if error == "too_large" {
+                return Err(Error::new(
+                    Kind::TooLarge,
+                    "This note is too large to save.",
+                ));
+            }
+            return Err(Error::new(
+                Kind::Io,
+                format!("Could not read the current note ({error}); save cancelled."),
+            ));
+        }
+        if current.needs_transcode
+            && let Ok(raw_bytes) = fs::read(&path)
+        {
+            self.snapshot_raw_bytes(&disk_name, &raw_bytes);
+        }
+        if !force
+            && let Some(expected) = base_hash
+            && fnv1a_hex(current.content.as_bytes()) != expected
+        {
+            return Err(Error::new(
+                Kind::Conflict,
+                "This note changed on disk since it was loaded.",
+            ));
+        }
+        if current.content != content {
+            let force_snapshot = !self.history_has_entries(&disk_name);
+            self.snapshot_revision(&disk_name, &current.content, force_snapshot);
+        }
+        atomic::write_with_budget(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
+        self.note_written(&path, content);
+        self.clear_draft_entry(&folder_label, &disk_name);
+        self.mark_changed();
+        let modified = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .map(moment_of)
+            .unwrap_or_else(|_| Moment::now());
+        Ok(SaveOutcome {
+            content_hash: fnv1a_hex(content.as_bytes()),
+            modified_at: modified.rfc3339(),
+            modified,
+            size_bytes: content.len() as u64,
+        })
+    }
+
+    /// Read one note in full.
+    pub fn read_note(&self, folder: &str, file_name: &str) -> Result<Note> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        let (path, folder_label) = self
+            .locate_in_folder(folder, file_name)
+            .ok_or_else(|| Error::new(Kind::NotFound, "Note not found."))?;
+        let disk_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file_name)
+            .to_string();
+        let pins = registries::read_pins(&self.pins_path());
+        let metadata = fs::metadata(&path).ok();
+        Ok(note_from_path(
+            &path,
+            &disk_name,
+            folder_label,
+            metadata,
+            &pins,
+        ))
+    }
+
+    /// Duplicate a note into the same folder under a fresh
+    /// generated name, with the same content.
+    pub fn duplicate_note(&self, folder: &str, file_name: &str) -> Result<Note> {
+        let source = self.read_note(folder, file_name)?;
+        if source.load_error.as_deref() == Some("too_large") {
+            return Err(Error::new(
+                Kind::TooLarge,
+                "Note is too large to duplicate.",
+            ));
+        }
+        if let Some(error) = &source.load_error {
+            return Err(Error::new(
+                Kind::Io,
+                format!("Could not read the note ({error}); duplicate cancelled."),
+            ));
+        }
+        self.create_note(&source.folder, &source.content)
+    }
+
+    /// Move notes to a folder. A same-name note already there
+    /// keeps its file; the incoming note becomes `<stem>_moved.md`,
+    /// then `_moved_N.md`, and its pin, draft and history follow.
+    /// Returns false when nothing matched.
+    pub fn move_notes(&self, notes: &[(String, String)], dest: &str) -> Result<bool> {
+        if notes.len() > 500 {
+            return Err(Error::internal("Too many notes in one batch."));
+        }
+        let _guard = self.lock_registry();
+        let dest_dir = self.resolve_folder_dir(dest)?;
+        if !dest_dir.exists() {
+            fs::create_dir_all(&dest_dir).map_err(|cause| {
+                Error::caused(Kind::Io, "cannot create the folder", cause).with_path(&dest_dir)
+            })?;
+        }
+        let dest_label = self.folder_label_of_dir(&dest_dir);
+        let mut failures = 0usize;
+        let mut matched = 0usize;
+        let mut moved_any = false;
+        for (folder, name) in notes {
+            if !is_safe_bare_md_name(name) {
+                continue;
+            }
+            // The named copy first; a bare name with no folder copy
+            // falls back to wherever the note lives, as 1.1.0 did.
+            let located = self
+                .locate_in_folder(folder, name)
+                .or_else(|| self.find_note_path(name));
+            let Some((old_path, old_folder)) = located else {
+                continue;
+            };
+            matched += 1;
+            let disk_name = old_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(name)
+                .to_string();
+            let new_path = dest_dir.join(&disk_name);
+            if old_path == new_path {
+                continue;
+            }
+            if new_path.exists()
+                && let (Ok(a), Ok(b)) = (old_path.canonicalize(), new_path.canonicalize())
+                && a == b
+            {
+                continue;
+            }
+            if new_path.exists() {
+                let stem = md_stem(&disk_name);
+                let mut suffix = "_moved.md".to_string();
+                let mut candidate_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
+                let mut candidate = dest_dir.join(&candidate_name);
+                let mut n = 0u32;
+                while candidate.exists() {
+                    n += 1;
+                    suffix = format!("_moved_{n}.md");
+                    candidate_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
+                    candidate = dest_dir.join(&candidate_name);
+                }
+                if atomic::rename_with_retry_locked(&old_path, &candidate).is_err() {
+                    failures += 1;
+                } else {
+                    moved_any = true;
+                    self.transfer_pin(&old_folder, &disk_name, &dest_label, &candidate_name);
+                    self.retag_draft(&old_folder, &disk_name, &dest_label, &candidate_name);
+                    self.rename_history_dir(&disk_name, &candidate_name);
+                    self.note_removed(&old_path);
+                    self.note_written(&candidate, &read_note_file(&candidate).content);
+                }
+            } else if atomic::rename_with_retry_locked(&old_path, &new_path).is_err() {
+                failures += 1;
+            } else {
+                moved_any = true;
+                self.transfer_pin(&old_folder, &disk_name, &dest_label, &disk_name);
+                self.retag_draft(&old_folder, &disk_name, &dest_label, &disk_name);
+                self.note_removed(&old_path);
+                self.note_written(&new_path, &read_note_file(&new_path).content);
+            }
+        }
+        if moved_any {
+            self.mark_changed();
+        }
+        if failures > 0 {
+            return Err(Error::new(
+                Kind::Partial,
+                format!(
+                    "{failures} note(s) could not be moved (the destination may be locked or read-only)."
+                ),
+            ));
+        }
+        Ok(matched > 0)
+    }
+
+    /// Pin or unpin one note. Unpinning also drops a legacy bare
+    /// entry, which would otherwise keep every copy pinned.
+    pub fn toggle_pin(&self, folder: &str, file_name: &str, pinned: bool) -> Result<bool> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        if !folder.is_empty()
+            && crate::model::names::clean_folder_name(folder).as_deref() != Some(folder)
+        {
+            return Err(Error::new(Kind::InvalidName, "Invalid folder name"));
+        }
+        let _guard = self.lock_registry();
+        if !self.note_exists_anywhere(file_name) {
+            return Err(Error::new(Kind::NotFound, "Note not found."));
+        }
+        let mut pins = registries::read_pins(&self.pins_path());
+        if pinned {
+            pins.insert(registries::pin_key(folder, file_name));
+        } else {
+            pins.remove(&registries::pin_key(folder, file_name));
+            pins.remove(file_name);
+        }
+        registries::write_pins(&self.pins_path(), &pins)?;
+        Ok(true)
+    }
+
+    /// Rename a note whose name is unsafe or duplicated to a
+    /// sanitised, unique name in the same folder. Its pin, draft
+    /// and history follow.
+    pub fn repair_name(&self, folder: &str, file_name: &str) -> Result<Note> {
+        if file_name.is_empty()
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name == "."
+            || file_name == ".."
+            || !crate::model::notes::has_md_extension(Path::new(file_name))
+        {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        let dir = self.resolve_folder_dir(folder)?;
+        let _guard = self.lock_registry();
+        let path = dir.join(file_name);
+        if !path.is_file() || crate::model::notes::is_symlink_path(&path) {
+            return Err(Error::new(Kind::NotFound, "Note not found."));
+        }
+        let folder_label = self.folder_label_of_dir(&dir);
+        let pins = registries::read_pins(&self.pins_path());
+        // Already safe and the copy a bare-name lookup resolves to:
+        // nothing to repair. A safe duplicate still repairs.
+        if is_safe_bare_md_name(file_name)
+            && let Some((found, _)) = self.find_note_path(file_name)
+            && found == path
+        {
+            let metadata = fs::metadata(&path).ok();
+            return Ok(note_from_path(
+                &path,
+                file_name,
+                folder_label,
+                metadata,
+                &pins,
+            ));
+        }
+        let target_name = self.unique_bare_name(&sanitize_bare_md_name(file_name));
+        let dest = dir.join(&target_name);
+        atomic::rename_with_retry_locked(&path, &dest).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot rename the note", cause).with_path(&path)
+        })?;
+        self.transfer_pin(&folder_label, file_name, &folder_label, &target_name);
+        self.retag_draft(&folder_label, file_name, &folder_label, &target_name);
+        self.rename_history_dir(file_name, &target_name);
+        self.note_removed(&path);
+        self.note_written(&dest, &read_note_file(&dest).content);
+        self.mark_changed();
+        let metadata = fs::metadata(&dest).ok();
+        Ok(note_from_path(
+            &dest,
+            &target_name,
+            folder_label,
+            metadata,
+            &pins,
+        ))
+    }
+
+    pub(crate) fn export_path_for(dir: &Path, file_name: &str, content: &str) -> PathBuf {
+        let candidate = dir.join(file_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        if crate::model::notes::read_note_content(&candidate) == content {
+            return candidate;
+        }
+        let stem = md_stem(file_name);
+        let mut n = 1u32;
+        loop {
+            let candidate = dir.join(format!("{stem}_{n}.md"));
+            if !candidate.exists() {
+                return candidate;
+            }
+            if crate::model::notes::read_note_content(&candidate) == content {
+                return candidate;
+            }
+            if n == u32::MAX {
+                return dir.join(format!("{stem}_{n}_{}.md", atomic::random_u64()));
+            }
+            n += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn save_note_round_trips_and_rejects_missing_note() {
+        let scratch = Scratch::new("save-round-trip");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "hello world").unwrap();
+        store
+            .save_note("", &note.file_name, "hello world EDITED", None, false)
+            .unwrap();
+        let notes = store.scan_notes().unwrap();
+        let back = notes
+            .iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap();
+        assert_eq!(back.content, "hello world EDITED");
+
+        // A missing file must be refused, never recreated: writing
+        // it would resurrect a note a late autosave raced with a
+        // delete.
+        let ghost = "ghost-note.md";
+        assert!(
+            store
+                .save_note("", ghost, "ghost content", None, false)
+                .is_err()
+        );
+        assert!(!store.notes_dir().join(ghost).is_file());
+    }
+
+    #[test]
+    fn save_note_rejects_oversized_content() {
+        let scratch = Scratch::new("save-oversized");
+        let store = Store::for_test(scratch.path());
+        let big = "x".repeat(MAX_CONTENT_BYTES + 1);
+        assert!(
+            store.save_note("", "big.md", &big, None, false).is_err(),
+            "oversized content must be rejected"
+        );
+        assert!(store.create_note("", &big).is_err());
+    }
+
+    #[test]
+    fn read_note_content_keeps_invalid_utf8_lossy() {
+        // A .md file with invalid bytes must not read as empty: the
+        // note would show blank and a save would destroy the
+        // original. The readable text survives.
+        let scratch = Scratch::new("read-lossy");
+        let store = Store::for_test(scratch.path());
+        let path = store.notes_dir().join("badutf8.md");
+        let mut bytes = b"hello ".to_vec();
+        bytes.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+        bytes.extend_from_slice(b" world");
+        fs::write(&path, &bytes).unwrap();
+        let content = crate::model::notes::read_note_content(&path);
+        assert!(content.starts_with("hello "), "{content:?}");
+        assert!(content.ends_with(" world"), "{content:?}");
+        assert!(!content.is_empty());
+        // And through the scan, flagged for the older format.
+        let notes = store.scan_notes().unwrap();
+        let note = notes.iter().find(|n| n.file_name == "badutf8.md").unwrap();
+        assert!(note.content.starts_with("hello "));
+        assert!(note.needs_transcode);
+    }
+
+    #[test]
+    fn save_note_round_trips_a_dotted_file_name() {
+        let scratch = Scratch::new("save-dotted");
+        let store = Store::for_test(scratch.path());
+        let file_name = "dotted..name.md";
+        assert!(is_safe_bare_md_name(file_name));
+        let path = store.notes_dir().join(file_name);
+        fs::write(&path, "first").unwrap();
+        store
+            .save_note("", file_name, "second", None, false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[test]
+    fn created_at_is_taken_from_the_file_name_and_survives_a_save() {
+        let scratch = Scratch::new("created-stable");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "stable creation time").unwrap();
+        let before = store
+            .scan_notes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap()
+            .created_at;
+        store
+            .save_note("", &note.file_name, "edited", None, false)
+            .unwrap();
+        let after = store
+            .scan_notes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap()
+            .created_at;
+        assert_eq!(before, after, "created_at must not change when edited");
+        assert!(!before.is_empty());
+    }
+
+    #[test]
+    fn create_note_created_at_matches_get_notes() {
+        let scratch = Scratch::new("created-matches");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "created at agrees").unwrap();
+        let listed = store
+            .scan_notes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap();
+        assert_eq!(note.created_at, listed.created_at);
+    }
+
+    #[test]
+    fn collect_notes_flags_folder_copy_of_duplicate_name() {
+        let scratch = Scratch::new("collect-duplicate");
+        let store = Store::for_test(scratch.path());
+        let folder = "dupfolder";
+        let bare = "dupnote.md";
+        fs::create_dir_all(store.notes_dir().join(folder)).unwrap();
+        fs::write(store.notes_dir().join(bare), "root copy").unwrap();
+        fs::write(store.notes_dir().join(folder).join(bare), "folder copy").unwrap();
+        let notes = store.scan_notes().unwrap();
+        let root = notes
+            .iter()
+            .find(|n| n.file_name == bare && n.folder.is_empty())
+            .unwrap();
+        assert!(root.name_valid, "root copy stays canonical");
+        assert!(root.load_error.is_none(), "{:?}", root.load_error);
+        let copy = notes
+            .iter()
+            .find(|n| n.file_name == bare && n.folder == folder)
+            .unwrap();
+        assert!(!copy.name_valid, "folder copy is flagged");
+        assert_eq!(copy.load_error.as_deref(), Some("duplicate_name"));
+    }
+
+    #[test]
+    fn find_note_path_labels_a_root_directory_as_root() {
+        let scratch = Scratch::new("find-root-label");
+        let store = Store::for_test(scratch.path());
+        let dir = store.notes_dir().join("Root");
+        fs::create_dir_all(&dir).unwrap();
+        let name = "rootlabel.md";
+        fs::write(dir.join(name), "in the Root dir").unwrap();
+        let (path, folder) = store.find_note_path(name).unwrap();
+        assert_eq!(folder, "", "a note in Notes/Root is a root note");
+        assert_eq!(path, dir.join(name));
+        // The scan labels it the same way, and saving by its label works.
+        let notes = store.scan_notes().unwrap();
+        assert_eq!(notes[0].folder, "");
+        store
+            .save_note("", name, "edited in Root", None, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(name)).unwrap(),
+            "edited in Root"
+        );
+    }
+
+    #[test]
+    fn move_notes_keeps_both_files_on_name_collision() {
+        let scratch = Scratch::new("move-collision");
+        let store = Store::for_test(scratch.path());
+        let folder = "movetest";
+        assert!(store.create_folder(folder).unwrap());
+        let name = "movecollide.md";
+        fs::write(store.notes_dir().join(folder).join(name), "IN FOLDER").unwrap();
+        fs::write(store.notes_dir().join(name), "IN ROOT").unwrap();
+        assert!(
+            store
+                .move_notes(&[(String::new(), name.to_string())], folder)
+                .unwrap()
+        );
+        let notes = store.scan_notes().unwrap();
+        let contents: Vec<String> = notes.iter().map(|n| n.content.clone()).collect();
+        assert!(contents.contains(&"IN FOLDER".to_string()), "{contents:?}");
+        assert!(contents.contains(&"IN ROOT".to_string()), "{contents:?}");
+        let moved_names: Vec<String> = notes
+            .iter()
+            .filter(|n| n.content == "IN ROOT")
+            .map(|n| n.file_name.clone())
+            .collect();
+        assert_eq!(moved_names.len(), 1, "{moved_names:?}");
+        assert_ne!(moved_names[0], name, "moved note must be suffixed");
+        assert_eq!(moved_names[0], "movecollide_moved.md");
+    }
+
+    #[test]
+    fn move_notes_suffix_rename_carries_history() {
+        let scratch = Scratch::new("move-history");
+        let store = Store::for_test(scratch.path());
+        let folder = "movehist";
+        assert!(store.create_folder(folder).unwrap());
+        let name = "movehist.md";
+        fs::write(store.notes_dir().join(folder).join(name), "IN FOLDER").unwrap();
+        fs::write(store.notes_dir().join(name), "IN ROOT").unwrap();
+        let hist = store.history_dir().join(name);
+        fs::create_dir_all(&hist).unwrap();
+        fs::write(hist.join("20260101-000000.md"), "an old revision").unwrap();
+
+        assert!(
+            store
+                .move_notes(&[(String::new(), name.to_string())], folder)
+                .unwrap()
+        );
+        let moved_name = "movehist_moved.md";
+        assert!(
+            store
+                .history_dir()
+                .join(moved_name)
+                .join("20260101-000000.md")
+                .is_file(),
+            "the history must follow the suffixed name"
+        );
+        assert!(!store.history_dir().join(name).exists());
+    }
+
+    #[test]
+    fn toggle_pin_persists_in_get_notes() {
+        let scratch = Scratch::new("toggle-pin");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "pin me").unwrap();
+        assert!(store.toggle_pin("", &note.file_name, true).unwrap());
+        let notes = store.scan_notes().unwrap();
+        let back = notes
+            .iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap();
+        assert!(back.pinned);
+        let pins = registries::read_pins(&store.pins_path());
+        assert!(pins.contains(&registries::pin_key("", &note.file_name)));
+        assert!(store.toggle_pin("", &note.file_name, false).unwrap());
+        let notes = store.scan_notes().unwrap();
+        let back = notes
+            .iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap();
+        assert!(!back.pinned);
+    }
+
+    #[test]
+    fn toggle_pin_rejects_unknown_note() {
+        let scratch = Scratch::new("toggle-pin-unknown");
+        let store = Store::for_test(scratch.path());
+        assert!(store.toggle_pin("", "pin-ghost.md", true).is_err());
+        assert!(store.toggle_pin("", "not-a-note.txt", true).is_err());
+    }
+
+    #[test]
+    fn composite_pins_pin_one_folder_copy_only() {
+        let scratch = Scratch::new("composite-pins");
+        let store = Store::for_test(scratch.path());
+        let folder = "pinfolder";
+        let bare = "pinme.md";
+        fs::create_dir_all(store.notes_dir().join(folder)).unwrap();
+        fs::write(store.notes_dir().join(bare), "root copy").unwrap();
+        fs::write(store.notes_dir().join(folder).join(bare), "folder copy").unwrap();
+
+        store.toggle_pin(folder, bare, true).unwrap();
+        let notes = store.scan_notes().unwrap();
+        let root = notes
+            .iter()
+            .find(|n| n.file_name == bare && n.folder.is_empty())
+            .unwrap();
+        let copy = notes
+            .iter()
+            .find(|n| n.file_name == bare && n.folder == folder)
+            .unwrap();
+        assert!(
+            !root.pinned,
+            "the root copy is not pinned by a composite pin"
+        );
+        assert!(copy.pinned, "the folder copy is pinned");
+
+        // A legacy bare pin pins both copies.
+        fs::write(
+            store.pins_path(),
+            format!("{{\"version\":1,\"pins\":[\"{bare}\"]}}"),
+        )
+        .unwrap();
+        let notes = store.scan_notes().unwrap();
+        assert!(
+            notes
+                .iter()
+                .filter(|n| n.file_name == bare)
+                .all(|n| n.pinned),
+            "a bare legacy pin pins every copy"
+        );
+    }
+
+    #[test]
+    fn save_note_conflict_check() {
+        let scratch = Scratch::new("save-conflict");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "conflict check").unwrap();
+        let outcome = store
+            .save_note(
+                "",
+                &note.file_name,
+                "edited once",
+                Some(&note.content_hash),
+                false,
+            )
+            .unwrap();
+        assert_ne!(outcome.content_hash, note.content_hash);
+        let err = store
+            .save_note(
+                "",
+                &note.file_name,
+                "edited twice",
+                Some(&note.content_hash),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Conflict);
+        let on_disk = store
+            .scan_notes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.file_name == note.file_name)
+            .unwrap();
+        assert_eq!(on_disk.content, "edited once");
+        // Forcing the save lands it anyway.
+        store
+            .save_note(
+                "",
+                &note.file_name,
+                "edited twice",
+                Some(&note.content_hash),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join(&note.file_name)).unwrap(),
+            "edited twice"
+        );
+    }
+
+    #[test]
+    fn a_note_over_the_cap_is_flagged_not_read() {
+        let scratch = Scratch::new("note-too-large");
+        let store = Store::for_test(scratch.path());
+        let path = store.notes_dir().join("huge.md");
+        fs::write(&path, vec![b'x'; MAX_CONTENT_BYTES + 1]).unwrap();
+        let notes = store.scan_notes().unwrap();
+        let note = notes.iter().find(|n| n.file_name == "huge.md").unwrap();
+        assert_eq!(note.load_error.as_deref(), Some("too_large"));
+        assert!(note.content.is_empty());
+        assert_eq!(note.size_bytes, (MAX_CONTENT_BYTES + 1) as u64);
+        // Saving over it is refused with the size kind.
+        let err = store
+            .save_note("", "huge.md", "small", None, false)
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::TooLarge);
+        // And the backup guard refuses a scan holding it.
+        store.mark_changed();
+        assert!(store.flush_backup(None).is_err());
+        assert!(!store.backup_path().exists());
+    }
+}

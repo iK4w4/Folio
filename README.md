@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/icon-1024.png" width="120" alt="Folio icon">
+  <img src="assets/icon.png" width="120" alt="Folio icon">
 </p>
 
 <h1 align="center">Folio</h1>
@@ -13,8 +13,8 @@
 <p align="center">
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
-  <img src="https://img.shields.io/badge/built_with-Tauri_2_·_Rust_·_React-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~10.8_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
+  <img src="https://img.shields.io/badge/download_size-2.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -27,11 +27,17 @@
 
 ## Screenshots
 
-![Folio in Light mode, Split view](screenshots/light-white.png)
-*Light mode — Mist Slate, Split view with live preview*
+<p align="center">
+  <img src="screenshots/dark-split.png" alt="Folio in dark mode, editing and previewing a note side by side">
+</p>
 
-![Folio in Light mode, Preferences open](screenshots/light-blue.png)
-*Light mode — Royal Blue, Preferences with the sixteen palettes*
+<p align="center">
+  <img src="screenshots/light-preview.png" alt="Folio in light mode, reading a formatted note">
+</p>
+
+<p align="center">
+  <img src="screenshots/preferences-appearance.png" alt="Preferences, choosing one of the sixteen color palettes">
+</p>
 
 ## Download
 
@@ -54,9 +60,10 @@ USB drive. Everything it needs lives next to the exe.
 | **Previous versions** | Every note keeps earlier versions of itself, restorable from the note's menu |
 | **Crash recovery** | Work in progress is parked on disk as you type and offered back after a crash or power cut |
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
-| **Opens any encoding** | Notes saved as UTF-16 or in legacy Persian/Arabic code pages open correctly, and convert to UTF-8 when saved |
+| **Opens any encoding** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters, and convert to UTF-8 when saved |
 | **Backup file** | `All Notes.txt` next to the exe holds the whole collection, rewritten after every change — the previous copy is kept as `All Notes.previous.txt`, and every backup carries an integrity check |
 | **Themes** | Dark and Light mode, sixteen color palettes, an adjustable glass effect, zoom 90–150% |
+| **Gentle motion** | Dialogs, menus, cards and panes fade and slide in; follows Windows' "Show animations" setting and costs nothing when idle |
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Single instance** | Opening Folio again focuses the running window instead of a second copy |
 | **Fully offline** | No accounts, no cloud, no tracking, no network calls |
@@ -84,20 +91,21 @@ folio.log         a plain log file, written only when something goes wrong
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
-The Export button also copies `All Notes.txt` to a `Folio` folder in your Documents, so a copy survives outside the app folder.
+A copy of `All Notes.txt` is also kept in step in a `Folio` folder in your Documents, so a copy survives outside the app folder. Preferences → Backup can save a backup copy wherever you like.
 
 ## Build from source
 
-You need Node.js 22+, Rust (stable, MSVC), and WebView2
-(preinstalled on Windows 10/11).
+You need Rust with the MSVC target and the Visual Studio Build Tools
+(C++ linker). The pinned toolchain in `rust-toolchain.toml` installs
+itself through rustup.
 
-```bash
-npm install
-npm run tauri build
+```powershell
+.\build.ps1
 ```
 
-Output: `src-tauri/target/release/folio.exe`. Cross-compiling from
-Linux works with `cargo-xwin`: `cargo xwin build --release --target x86_64-pc-windows-msvc`.
+Output: `target\x86_64-pc-windows-msvc\release\Folio.exe`.
+Cross-compiling from Linux works with `cargo-xwin`:
+`cargo xwin build --release --target x86_64-pc-windows-msvc`.
 
 ## Security
 
@@ -112,14 +120,14 @@ Don't keep secrets in Folio unless the folder itself is protected
 **The backup lives in the same folder.** `All Notes.txt` (and its
 previous copy) protect you against a bad save or a deleted note,
 not against losing the folder or the disk. Copy the folder — or use
-Settings → Export — to keep a second copy somewhere else.
+Preferences → Backup — to keep a second copy somewhere else.
 
 Each note is capped at 4 MB of text, which is far beyond any real
 note.
 
 ## Credits
 
-Created by **iK4w4** —
+Made by **iK4w4** —
 [GitHub](https://github.com/iK4w4) ·
 [YouTube](https://www.youtube.com/@iK4w4) ·
 Telegram [@AskKawaBot](https://t.me/AskKawaBot)

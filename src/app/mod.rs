@@ -1,0 +1,4641 @@
+//! Starting Folio and running its window: the frame, the input, the timers
+//! and the threads. Screens live in `render`, `editor` and `dialogs`; every
+//! change to the data goes through `actions`.
+
+pub mod actions;
+pub mod dialogs;
+pub mod draw;
+pub mod editor;
+pub mod motion;
+pub mod render;
+pub mod state;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1, ID2D1DeviceContext4,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::Matrix3x2;
+
+use crate::app::dialogs::{DlgAct, Glass, ToggleKind};
+use crate::app::draw::{Draw, color};
+use crate::app::editor::EditorCache;
+use crate::app::render::{Frame, Hit, Hits};
+use crate::app::state::*;
+use crate::error::Result;
+use crate::model::log::Log;
+use crate::model::paths;
+use crate::model::theme::{self, Theme};
+use crate::store::Store;
+use crate::sys::blur::Frost;
+use crate::sys::gfx::{Gfx, Surface, SwapChain};
+use crate::sys::text::Text;
+use crate::sys::window::{self, Events, Options, Window};
+use crate::sys::{clipboard, ime, pool, shell, single_instance, spell, watcher};
+use crate::ui::geom::{Point, Rect};
+use crate::ui::icons::IconSet;
+use crate::ui::layout::{Scroll, Slider, SliderKey};
+
+/// A decoded preview picture, ready to draw.
+pub struct Picture {
+    bitmap: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+}
+
+impl Picture {
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn draw(&self, context: &ID2D1DeviceContext4, dest: Rect) {
+        let rect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+            left: dest.left(),
+            top: dest.top(),
+            right: dest.right(),
+            bottom: dest.bottom(),
+        };
+        // Pictures are nearly always shown smaller than they are; the
+        // high-quality filter keeps fine detail and text in them from
+        // shimmering into jagged noise.
+        unsafe {
+            context.DrawBitmap(
+                &self.bitmap,
+                Some(&rect),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            )
+        };
+    }
+}
+
+/// Load a preview image: a `data:` picture, or a file beside the note.
+/// Remote pictures are never fetched. Anything else is nothing.
+pub fn load_preview_image(state: &State, src: &str) -> Option<Picture> {
+    let bytes = if let Some(rest) = src.strip_prefix("data:") {
+        let (_, encoded) = rest.split_once(',')?;
+        decode_base64(encoded)?
+    } else if src.contains("://") {
+        return None;
+    } else {
+        let note = state.selected_note()?;
+        let decoded = percent_decode(src);
+        let folder = DATA_FOLDER.with(|f| f.borrow().clone())?;
+        let path = folder.join("Notes").join(&note.folder).join(decoded);
+        let canonical = path.canonicalize().ok()?;
+        let notes_root = folder.join("Notes").canonicalize().ok()?;
+        if !canonical.starts_with(&notes_root) {
+            return None;
+        }
+        std::fs::read(&canonical).ok()?
+    };
+    let (width, height, pixels) = crate::sys::image::decode(&bytes)?;
+    // The bitmap needs the drawing device; the app hands it over through a
+    // thread-local set at frame start, because the preview cache lives
+    // inside the draw.
+    GFX.with(|gfx| {
+        let gfx = gfx.borrow();
+        let gfx = gfx.as_ref()?;
+        let bitmap = crate::sys::image::bitmap(gfx, &pixels, width, height).ok()?;
+        Some(Picture {
+            bitmap,
+            width,
+            height,
+        })
+    })
+}
+
+thread_local! {
+    static GFX: std::cell::RefCell<Option<Gfx>> = const { std::cell::RefCell::new(None) };
+    static DATA_FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Start Folio and run until its window closes. If that fails, the reason
+/// goes to the log and to `folio-startup-error.txt` beside the exe, as it
+/// does in 1.1.0.
+pub fn run() -> Result<()> {
+    let folder = paths::program_folder()?;
+    let log = Arc::new(Log::open(&folder));
+    crate::panic::report_to(log.clone());
+    let started = start(&folder, &log);
+    if let Err(error) = &started {
+        log.error(error);
+        let message = format!("error while running Folio application: {error}\n");
+        let _ = std::fs::write(folder.join("folio-startup-error.txt"), message);
+    }
+    started
+}
+
+fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| folder.to_path_buf());
+    // One Folio at a time: a second launch hands its note file to the first.
+    let _guard = match single_instance::claim() {
+        Some(guard) => Some(guard),
+        None => {
+            single_instance::send_to_first(&args, &cwd);
+            return Ok(());
+        }
+    };
+    crate::sys::com::init()?;
+    window::sharp_on_every_screen()?;
+    let store = Arc::new(Store::open(folder.to_path_buf(), log.clone())?);
+    let (settings, _recovered) = store.load_settings().unwrap_or_default();
+    let mut state = State::new(settings);
+    DATA_FOLDER.with(|f| *f.borrow_mut() = Some(folder.to_path_buf()));
+    {
+        let mut actions = actions::Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.refresh();
+    }
+    let problems = store.health();
+    if !problems.is_empty() {
+        state.banners.push(Banner::Health(problems));
+    }
+    for draft in store.drafts() {
+        let changed_on_disk = state
+            .notes
+            .iter()
+            .find(|n| n.folder == draft.folder && n.file_name == draft.file_name)
+            .is_some_and(|n| n.content_hash != draft.base_hash);
+        let title = crate::model::display::title(&draft.content);
+        state.banners.push(Banner::Draft {
+            folder: draft.folder,
+            file_name: draft.file_name,
+            title,
+            changed_on_disk,
+        });
+    }
+    let options = Options {
+        title: "Folio",
+        width: 960,
+        height: 640,
+        min_width: 640,
+        min_height: 440,
+    };
+    let mut app = App::new(log.clone(), folder.to_path_buf(), store, state);
+    app.launch_args = args.into_iter().map(|arg| (arg, cwd.clone())).collect();
+    window::run(&options, &mut app).map(|_code| ())
+}
+
+/// What a background job handed back.
+enum Done {
+    Backup(std::result::Result<String, String>),
+    Export(std::result::Result<String, String>),
+}
+
+/// A slider being dragged: the act, and the track geometry captured at
+/// press time so a zoom change mid-drag does not chase its own layout.
+#[derive(Clone)]
+struct SliderDrag {
+    act: DlgAct,
+    track: Rect,
+    zoom: f32,
+}
+
+/// Which scrollable region a thumb drag belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScrollTarget {
+    Dialog,
+    Drawer,
+    List,
+    Menu { submenu: bool },
+    Editor,
+    Preview,
+}
+
+/// A scrollbar thumb being dragged, with the geometry from press time.
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    target: ScrollTarget,
+    viewport: Rect,
+    max: f32,
+    start_y: f32,
+    start_offset: f32,
+    zoom: f32,
+}
+
+/// The value range of each slider act: zoom, glassiness, editor size.
+fn slider_range(act: &DlgAct) -> Option<(f32, f32)> {
+    match act {
+        DlgAct::SliderZoom => Some((90.0, 150.0)),
+        DlgAct::SliderGlass => Some((0.0, 100.0)),
+        DlgAct::SliderSize => Some((12.0, 26.0)),
+        _ => None,
+    }
+}
+
+/// The agreed slider geometry: the act rect is the hit rect and the track;
+/// the thumb (18 points at zoom 1) travels inside it.
+fn slider_for(act: &DlgAct, track: Rect, zoom: f32) -> Option<Slider> {
+    let (min, max) = slider_range(act)?;
+    Some(Slider {
+        track,
+        thumb_d: 18.0 * zoom,
+        min,
+        max,
+        step: 1.0,
+    })
+}
+
+/// A layout `Scroll` for a region reported as viewport + max offset.
+fn scroll_from(viewport: Rect, max: f32, offset: f32) -> Scroll {
+    Scroll::new(viewport, viewport.height + max.max(0.0), offset)
+}
+
+/// Offset after pressing the scrollbar track at `y`: on the thumb it stays,
+/// above or below it pages toward the press.
+fn track_press_offset(scroll: &Scroll, y: f32, zoom: f32) -> f32 {
+    let thumb = scroll.thumb(12.0 * zoom, 30.0 * zoom);
+    if thumb.height <= 0.0 || (y >= thumb.top() && y <= thumb.bottom()) {
+        scroll.offset
+    } else if y < thumb.top() {
+        scroll.clamp_offset(scroll.offset - scroll.viewport.height * 0.9)
+    } else {
+        scroll.clamp_offset(scroll.offset + scroll.viewport.height * 0.9)
+    }
+}
+
+/// Whether `point` grabs the scrollbar lane at the viewport's right edge.
+fn in_scroll_lane(viewport: Rect, point: Point, zoom: f32) -> bool {
+    point.x >= viewport.right() - 14.0 * zoom
+        && point.x <= viewport.right() + 2.0 * zoom
+        && point.y >= viewport.top()
+        && point.y <= viewport.bottom()
+}
+
+struct App {
+    log: Arc<Log>,
+    folder: PathBuf,
+    store: Arc<Store>,
+    state: State,
+    window: Option<Window>,
+    gfx: Option<Gfx>,
+    chain: Option<SwapChain>,
+    surface: Option<Surface>,
+    surface_size: crate::sys::PixelSize,
+    frost: Option<Frost>,
+    text: Option<Text>,
+    icons: Option<IconSet>,
+    theme: Theme,
+    cache: EditorCache,
+    layouts: draw::Layouts,
+    motion: motion::Motion,
+    /// Is the 60 Hz frame timer running for an animation?
+    animating: bool,
+    /// Is Windows tracking the pointer's exit from the window for us?
+    tracking_leave: bool,
+    hits: Hits,
+    dlg_acts: Vec<(Rect, DlgAct)>,
+    frame: Frame,
+    mouse: Point,
+    mouse_down: bool,
+    down_at: Point,
+    down_hit: Option<Hit>,
+    drag_note: Option<(String, String)>,
+    dragging: bool,
+    /// The icon's own pixels, decoded once.
+    logo_src: Option<(u32, u32, Vec<u8>)>,
+    logo_tried: bool,
+    /// The icon shrunk to each pixel size on screen, so it is drawn one
+    /// picture pixel to one screen pixel: sharp at any scale.
+    logos: Vec<(u32, ID2D1Bitmap1)>,
+    dragging_slider: Option<SliderDrag>,
+    dragging_scroll: Option<ScrollDrag>,
+    dlg_focus: Option<usize>,
+    /// A dialog button pressed and not yet released.
+    pending_act: Option<DlgAct>,
+    dialog_scroll_view: Option<dialogs::ScrollView>,
+    menu_scroll_views: Vec<dialogs::ScrollView>,
+    scene_scroll_regions: Vec<render::ScrollRegion>,
+    dialog_seen: Option<(u8, usize)>,
+    caret_since: Instant,
+    /// The caret's blink phase in the last frame drawn.
+    caret_shown: bool,
+    /// Does the window have the keyboard? The caret only blinks when so.
+    focused: bool,
+    /// A frame has been asked for and not drawn yet.
+    frame_pending: std::cell::Cell<bool>,
+    last_edit: Option<Instant>,
+    settings_dirty_since: Option<Instant>,
+    search_dirty_since: Option<Instant>,
+    spell_dirty_since: Option<Instant>,
+    spell_ranges: Vec<(usize, usize)>,
+    spell_key: String,
+    checker: Option<spell::Spell>,
+    ime: ime::Ime,
+    watcher: Option<watcher::Watcher>,
+    watch_dirty: Arc<std::sync::atomic::AtomicBool>,
+    jobs: Vec<Receiver<Done>>,
+    backup_due: Instant,
+    launch_args: Vec<(String, PathBuf)>,
+    closing: bool,
+}
+
+impl App {
+    fn new(log: Arc<Log>, folder: PathBuf, store: Arc<Store>, state: State) -> App {
+        let theme = derive_theme(&state.settings);
+        App {
+            log,
+            folder,
+            store,
+            state,
+            window: None,
+            gfx: None,
+            chain: None,
+            surface: None,
+            surface_size: crate::sys::PixelSize::default(),
+            frost: None,
+            text: None,
+            icons: None,
+            theme,
+            cache: EditorCache::default(),
+            layouts: HashMap::new(),
+            motion: motion::Motion::new(),
+            animating: false,
+            tracking_leave: false,
+            hits: Hits::new(),
+            dlg_acts: Vec::new(),
+            frame: Frame::default(),
+            mouse: Point::new(-100.0, -100.0),
+            mouse_down: false,
+            down_at: Point::ZERO,
+            down_hit: None,
+            drag_note: None,
+            dragging: false,
+            logo_src: None,
+            logo_tried: false,
+            logos: Vec::new(),
+            dragging_slider: None,
+            dragging_scroll: None,
+            dlg_focus: None,
+            pending_act: None,
+            dialog_scroll_view: None,
+            menu_scroll_views: Vec::new(),
+            scene_scroll_regions: Vec::new(),
+            dialog_seen: None,
+            caret_since: Instant::now(),
+            caret_shown: true,
+            focused: true,
+            frame_pending: std::cell::Cell::new(false),
+            last_edit: None,
+            settings_dirty_since: None,
+            search_dirty_since: None,
+            spell_dirty_since: None,
+            spell_ranges: Vec::new(),
+            spell_key: String::new(),
+            checker: None,
+            ime: ime::Ime::new(),
+            watcher: None,
+            watch_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            jobs: Vec::new(),
+            backup_due: Instant::now() + Duration::from_secs(5),
+            launch_args: Vec::new(),
+            closing: false,
+        }
+    }
+
+    fn zoom(&self) -> f32 {
+        (self.state.settings.zoom as f32 / 100.0).clamp(0.9, 1.5)
+    }
+
+    fn refresh_theme(&mut self) {
+        self.theme = derive_theme(&self.state.settings);
+    }
+
+    /// Ask for one frame. Asks that arrive before it is drawn share it, so
+    /// a burst of pointer moves draws once, not once per move.
+    fn ask_frame(&self) {
+        if let Some(window) = self.window {
+            if !self.frame_pending.replace(true) {
+                window::post(window, window::FRAME);
+            }
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.state.toast(text);
+        self.ask_frame();
+    }
+
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty_since = Some(Instant::now());
+        self.refresh_theme();
+        self.ask_frame();
+    }
+
+    /// Is the caret in the shown half of its blink? Hidden while another
+    /// window has the keyboard, as Windows hides its own carets.
+    fn caret_phase(&self) -> bool {
+        self.focused && self.caret_since.elapsed().as_millis() % 1060 < 530
+    }
+
+    fn mark_edited(&mut self) {
+        self.last_edit = Some(Instant::now());
+        self.spell_dirty_since = Some(Instant::now());
+        self.caret_since = Instant::now();
+        self.ask_frame();
+    }
+
+    /// Open a dialog fresh: its page starts at the top, keyboard focus
+    /// starts unset (Tab picks the first control).
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.state.dialog = Some(dialog);
+        self.state.dialog_scroll = 0.0;
+        self.dlg_focus = None;
+        self.dialog_scroll_view = None;
+    }
+
+    fn close_dialog(&mut self) {
+        self.state.dialog = None;
+        self.state.dialog_scroll = 0.0;
+        self.dlg_focus = None;
+        self.dialog_scroll_view = None;
+    }
+}
+
+impl Events for App {
+    fn opened(&mut self, window: Window) -> Result<()> {
+        let gfx = Gfx::new()?;
+        let chain = gfx.swap_chain(window, window::size(window))?;
+        let text = Text::new()?;
+        let icons = {
+            let context = gfx.context2();
+            let painter = crate::sys::draw::Painter::new(context);
+            IconSet::new(&painter)?
+        };
+        let frost = Frost::new(gfx.context2())?;
+        self.window = Some(window);
+        self.chain = Some(chain);
+        self.text = Some(text);
+        self.icons = Some(icons);
+        self.frost = Some(frost);
+        GFX.with(|slot| *slot.borrow_mut() = Some(gfx.clone()));
+        self.gfx = Some(gfx);
+        // Watch the data folder for changes made outside Folio.
+        let dirty = self.watch_dirty.clone();
+        let wake = window.0.0 as isize;
+        self.watcher = watcher::Watcher::start(&self.folder, move || {
+            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            window::post(
+                Window(windows::Win32::Foundation::HWND(
+                    wake as *mut core::ffi::c_void,
+                )),
+                window::WAKE,
+            );
+        })
+        .ok();
+        unsafe {
+            SetTimer(Some(window.0), 1, 100, None);
+        }
+        window::show(window);
+        // A note file given on the command line opens in Folio.
+        let args = std::mem::take(&mut self.launch_args);
+        for (arg, cwd) in args {
+            self.open_launch_arg(&arg, &cwd);
+        }
+        window::post(window, window::FRAME);
+        Ok(())
+    }
+
+    fn message(
+        &mut self,
+        window: Window,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match message {
+            WM_SIZE => {
+                if let (Some(gfx), Some(chain)) = (&self.gfx, &mut self.chain) {
+                    if let Err(error) = chain.resize(gfx, window::size(window)) {
+                        self.log.error(&error.into());
+                    }
+                }
+                self.surface = None;
+                window::post(window, window::FRAME);
+                Some(LRESULT(0))
+            }
+            WM_DPICHANGED => {
+                self.surface = None;
+                self.layouts.clear();
+                self.cache.lines.clear();
+                window::post(window, window::FRAME);
+                None
+            }
+            window::FRAME | WM_PAINT => {
+                window::validated(window);
+                self.draw_frame(window);
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                if wparam.0 == ANIMATION_TIMER {
+                    self.draw_frame(window);
+                } else {
+                    self.tick(window);
+                }
+                Some(LRESULT(0))
+            }
+            window::WAKE => {
+                self.tick(window);
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                self.close(window);
+                Some(LRESULT(0))
+            }
+            WM_COPYDATA => {
+                if let Some((args, cwd)) = single_instance::parse_copydata(lparam) {
+                    for arg in &args {
+                        self.open_launch_arg(arg, &cwd);
+                    }
+                    unsafe {
+                        let _ = ShowWindow(window.0, SW_RESTORE);
+                        let _ = SetForegroundWindow(window.0);
+                    }
+                    self.ask_frame();
+                }
+                Some(LRESULT(1))
+            }
+            WM_NCHITTEST => self.hit_test(window, lparam),
+            WM_MOUSEMOVE => {
+                self.mouse_move(window, lparam);
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_leave = false;
+                self.mouse = Point::new(-100.0, -100.0);
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                self.mouse_down(window, lparam, false);
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN => {
+                self.mouse_down(window, lparam, true);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                self.mouse_up(window, lparam);
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                self.mouse_down = false;
+                self.dragging_slider = None;
+                self.dragging_scroll = None;
+                self.dragging = false;
+                self.drag_note = None;
+                self.down_hit = None;
+                self.pending_act = None;
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDBLCLK => {
+                self.double_click(window, lparam);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                self.wheel(window, wparam, lparam, false);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEHWHEEL => {
+                self.wheel(window, wparam, lparam, true);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Every key that does something is drawn at once, whatever
+                // it changed.
+                if self.key_down(window, wparam) {
+                    self.ask_frame();
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            WM_CHAR => {
+                self.char_input(wparam);
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
+            WM_IME_STARTCOMPOSITION => {
+                self.ime.on_start();
+                Some(LRESULT(0))
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.ime.on_end();
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
+            WM_IME_COMPOSITION => {
+                let composition = self.ime.on_composition(window.0, lparam.0 as u32);
+                if let Some(committed) = composition.committed {
+                    if !committed.is_empty() {
+                        self.insert_text(&committed);
+                    }
+                }
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
+            WM_IME_SETCONTEXT => {
+                // Let Windows handle it, minus the composition window:
+                // the composition text is drawn inline by the editor.
+                let lparam = ime::suppress_composition_window(lparam);
+                Some(unsafe { DefWindowProcW(window.0, message, wparam, lparam) })
+            }
+            WM_SETTINGCHANGE => {
+                // "Show animations" may have been switched in Windows.
+                crate::ui::anim::refresh();
+                self.ask_frame();
+                None
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.focused = message == WM_SETFOCUS;
+                self.caret_since = Instant::now();
+                if message == WM_KILLFOCUS {
+                    self.flush_current();
+                }
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    fn settled(&mut self, window: Window) {
+        self.draw_frame(window);
+    }
+}
+
+impl App {
+    fn open_launch_arg(&mut self, arg: &str, cwd: &Path) {
+        let path = if Path::new(arg).is_absolute() {
+            PathBuf::from(arg)
+        } else {
+            cwd.join(arg)
+        };
+        if let Some((folder, name)) = note_identity(&self.folder, &path) {
+            self.state.scope = if folder.is_empty() {
+                Scope::All
+            } else {
+                Scope::Folder(folder.clone())
+            };
+            self.actions().select(folder.clone(), name.clone(), true);
+            self.state.focus = Focus::Editor;
+        }
+    }
+
+    fn close(&mut self, window: Window) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        // Everything typed is saved before the window goes away.
+        self.actions().flush_current();
+        if self.settings_dirty_since.is_some() {
+            let _ = self.store.save_settings(&self.state.settings);
+        }
+        let _ = self.store.flush_backup(shell::documents_dir().as_deref());
+        if let Some(watcher) = self.watcher.take() {
+            watcher.stop();
+        }
+        window::destroy(window);
+    }
+
+    fn flush_current(&mut self) {
+        self.actions().flush_current();
+    }
+
+    /// Files changed outside Folio: reload the list, keep unsaved text,
+    /// adopt disk text where the editor is clean.
+    fn reconcile(&mut self) {
+        let before: Vec<(String, String, String)> = self
+            .state
+            .notes
+            .iter()
+            .map(|n| {
+                (
+                    n.folder.clone(),
+                    n.file_name.clone(),
+                    n.content_hash.clone(),
+                )
+            })
+            .collect();
+        self.actions().refresh();
+        for (folder, name, hash) in before {
+            let changed = self
+                .state
+                .notes
+                .iter()
+                .find(|n| n.folder == folder && n.file_name == name)
+                .is_some_and(|n| n.content_hash != hash);
+            if changed {
+                let dirty = self
+                    .state
+                    .sessions
+                    .get(&format!("{folder}\n{name}"))
+                    .is_some_and(|s| s.dirty());
+                if !dirty {
+                    self.actions().adopt_disk_text(&folder, &name);
+                }
+            }
+        }
+    }
+
+    /// The 100 ms heartbeat: autosave, settings, search, spelling, backup,
+    /// watcher, toast and the caret blink.
+    fn tick(&mut self, window: Window) {
+        let now = Instant::now();
+        let mut redraw = false;
+        if let Some(since) = self.last_edit {
+            if now.duration_since(since) >= Duration::from_millis(500) {
+                self.last_edit = None;
+                self.actions().flush_current();
+                redraw = true;
+            }
+        }
+        if let Some(since) = self.settings_dirty_since {
+            if now.duration_since(since) >= Duration::from_millis(400) {
+                self.settings_dirty_since = None;
+                if let Err(error) = self.store.save_settings(&self.state.settings) {
+                    self.log.error(&error);
+                }
+            }
+        }
+        if let Some(since) = self.search_dirty_since {
+            if now.duration_since(since) >= Duration::from_millis(120) {
+                self.search_dirty_since = None;
+                self.state.search_applied = self.state.search.clone();
+                self.actions().ensure_selection();
+                redraw = true;
+            }
+        }
+        if let Some(since) = self.spell_dirty_since {
+            if now.duration_since(since) >= Duration::from_millis(400) {
+                self.spell_dirty_since = None;
+                self.run_spell();
+                redraw = true;
+            }
+        }
+        if self
+            .watch_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.reconcile();
+            redraw = true;
+        }
+        if now >= self.backup_due {
+            self.backup_due = now + Duration::from_secs(1);
+            self.maybe_backup();
+        }
+        let mut done = Vec::new();
+        self.jobs.retain(|job| match job.try_recv() {
+            Ok(message) => {
+                done.push(message);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        for message in done {
+            match message {
+                Done::Backup(Ok(_)) => {}
+                Done::Backup(Err(error)) => self.toast(format!("Backup failed — {error}")),
+                Done::Export(Ok(path)) => self.toast(format!("Exported to {path}")),
+                Done::Export(Err(error)) => self.toast(format!("Export failed — {error}")),
+            }
+            redraw = true;
+        }
+        if let Some((_, since)) = &self.state.toast {
+            let elapsed = since.elapsed().as_millis();
+            if elapsed >= TOAST_MS {
+                self.state.toast = None;
+                redraw = true;
+            } else if elapsed + TOAST_FADE_MS >= TOAST_MS {
+                // A frame inside the fade window, so the fade-out
+                // actually plays instead of vanishing from opaque.
+                redraw = true;
+            }
+        }
+        // Split view: the preview follows the editor's top line exactly,
+        // by source line.
+        if self.state.settings.view_mode == "split" {
+            self.sync_preview();
+        }
+        // Caret blink: a frame only when the caret turns on or off, not
+        // every tick, so a still window draws twice a second at most.
+        if self.state.focus == Focus::Editor
+            && self.state.dialog.is_none()
+            && self.caret_phase() != self.caret_shown
+        {
+            redraw = true;
+        }
+        if redraw {
+            window::post(window, window::FRAME);
+        }
+    }
+
+    fn maybe_backup(&mut self) {
+        if !self.store.backup_due() {
+            return;
+        }
+        let store = self.store.clone();
+        let receiver = pool::Pool::new(1).run(move || {
+            let documents = shell::documents_dir();
+            Done::Backup(
+                store
+                    .flush_backup(documents.as_deref())
+                    .map(|_| String::new())
+                    .map_err(|e| e.to_string()),
+            )
+        });
+        self.jobs.push(receiver);
+    }
+
+    fn run_spell(&mut self) {
+        if !self.state.settings.spell_check || self.state.scope == Scope::Trash {
+            self.spell_ranges.clear();
+            return;
+        }
+        let Some(note) = self.state.selected_note().cloned() else {
+            return;
+        };
+        let content = self
+            .state
+            .sessions
+            .get(&note.key())
+            .map(|s| s.buffer.text().to_string())
+            .unwrap_or_else(|| note.content.clone());
+        let key = format!("{}:{}", note.key(), content.len());
+        if key == self.spell_key && !self.spell_ranges.is_empty() {
+            return;
+        }
+        self.spell_key = key;
+        if self.checker.is_none() {
+            self.checker = spell::Spell::new();
+        }
+        self.spell_ranges = match &self.checker {
+            Some(checker) => checker.check(&content),
+            None => Vec::new(),
+        };
+    }
+}
+
+impl App {
+    fn actions(&mut self) -> actions::Actions<'_> {
+        actions::Actions {
+            state: &mut self.state,
+            store: &self.store,
+        }
+    }
+
+    /// One frame: the scene into the backdrop picture, then the picture and
+    /// everything frosted over it onto the window.
+    fn draw_frame(&mut self, window: Window) {
+        self.frame_pending.set(false);
+        self.motion.begin();
+        self.draw_scene_and_overlays(window);
+        self.motion.end();
+        self.keep_animating(window);
+    }
+
+    fn draw_scene_and_overlays(&mut self, window: Window) {
+        // The real icon, decoded once.
+        if !self.logo_tried {
+            self.logo_tried = true;
+            self.logo_src = crate::sys::image::decode(include_bytes!("../../assets/icon.png"));
+        }
+        // A dialog opened outside this file (a notice from actions) or a
+        // Preferences page change starts at the top with fresh focus.
+        let dialog_key = match &self.state.dialog {
+            None => None,
+            Some(Dialog::Preferences { page }) => Some((0, *page)),
+            Some(Dialog::About) => Some((1, 0)),
+            Some(Dialog::Shortcuts) => Some((2, 0)),
+            Some(Dialog::QuickSwitcher { .. }) => Some((3, 0)),
+            Some(Dialog::Confirm(_)) => Some((4, 0)),
+            Some(Dialog::Notice { .. }) => Some((5, 0)),
+            Some(Dialog::Versions { .. }) => Some((6, 0)),
+            Some(Dialog::FolderForm { .. }) => Some((7, 0)),
+        };
+        if dialog_key != self.dialog_seen {
+            self.dialog_seen = dialog_key;
+            self.state.dialog_scroll = 0.0;
+            self.dlg_focus = None;
+            self.dialog_scroll_view = None;
+        }
+        let zoom = self.zoom();
+        // One-shot transitions, solved before any drawing borrows the
+        // motion table: the dialog and menu arriving, the toast sliding in.
+        let ease = crate::ui::anim::Ease::OutCubic;
+        let dialog_appear = match dialog_key {
+            Some(key) => self.motion.enter(
+                motion::key_of("dialog", 0u8),
+                motion::key_of("dialog-kind", key.0),
+                motion::dur::DIALOG,
+                0.0,
+                ease,
+            ),
+            None => 1.0,
+        };
+        let menu_appear = match &self.state.menu {
+            Some(menu) => self.motion.enter(
+                motion::key_of("menu", 0u8),
+                motion::key_of(
+                    &format!("{:?}", menu.kind),
+                    (menu.x.round() as i32, menu.y.round() as i32),
+                ),
+                motion::dur::MENU,
+                0.0,
+                ease,
+            ),
+            None => 1.0,
+        };
+        let toast_appear = match &self.state.toast {
+            Some((text, since)) => self.motion.enter(
+                motion::key_of("toast", 0u8),
+                motion::key_of("toast-text", (text, since)),
+                motion::dur::TOAST,
+                0.0,
+                crate::ui::anim::Ease::OutBack,
+            ),
+            None => 1.0,
+        };
+        let (Some(gfx), Some(chain), Some(text), Some(icons)) =
+            (&self.gfx, &self.chain, &self.text, &mut self.icons)
+        else {
+            return;
+        };
+        let pixels = window::size(window);
+        if pixels.width == 0 || pixels.height == 0 {
+            return;
+        }
+        if self.surface.is_none() || self.surface_size != pixels {
+            match gfx.surface(pixels) {
+                Ok(surface) => {
+                    self.surface = Some(surface);
+                    self.surface_size = pixels;
+                }
+                Err(error) => {
+                    self.log.error(&error.into());
+                    return;
+                }
+            }
+        }
+        let dpi = window::dpi(window) as f32;
+        let k = dpi / 96.0;
+        // The icon at the exact pixel sizes this frame shows it: the title
+        // bar's and the About dialog's.
+        let wanted = [
+            crate::app::render::logo_pixels(zoom, k),
+            (64.0 * zoom * k).round() as u32,
+        ];
+        self.logos.retain(|(side, _)| wanted.contains(side));
+        if let Some((width, height, pixels)) = &self.logo_src {
+            for side in wanted {
+                if side == 0 || self.logos.iter().any(|(s, _)| *s == side) {
+                    continue;
+                }
+                let small = crate::ui::pixels::shrink(pixels, *width, *height, side, side);
+                if small.is_empty() {
+                    continue;
+                }
+                let (w, h) = (side.min(*width), side.min(*height));
+                if let Ok(bitmap) = crate::sys::image::bitmap(gfx, &small, w, h) {
+                    self.logos.push((side, bitmap));
+                }
+            }
+        }
+        let points = Point::new(pixels.width as f32 / k, pixels.height as f32 / k);
+        self.frame =
+            render::frame_layout(Rect::new(0.0, 0.0, points.x, points.y), &self.state, zoom);
+        let caret_on = self.focused && self.caret_since.elapsed().as_millis() % 1060 < 530;
+        self.caret_shown = caret_on;
+        let mut scene_regions: Vec<render::ScrollRegion> = Vec::new();
+        let mut menu_views: Vec<dialogs::ScrollView> = Vec::new();
+        let mut dialog_view: Option<dialogs::ScrollView> = None;
+        let theme = self.theme;
+        let mut hits = Hits::new();
+        let mut dlg_acts: Vec<(Rect, DlgAct)> = Vec::new();
+        // Scene.
+        let surface = self.surface.as_ref().unwrap();
+        let drawn = surface.draw(gfx, |context| {
+            unsafe {
+                context.SetTransform(&Matrix3x2::scale(k, k));
+            }
+            let mut draw = Draw {
+                painter: crate::sys::draw::Painter::new(context),
+                text,
+                icons,
+                theme: &theme,
+                zoom,
+                bold_ui: self.state.settings.ui_bold,
+                mouse: self.mouse,
+                mouse_down: self.mouse_down,
+                clicked: false,
+                layouts: &mut self.layouts,
+                motion: &mut self.motion,
+                logos: &self.logos,
+                pixel: k,
+            };
+            scene_regions = render::draw_scene(
+                &mut draw,
+                &self.state,
+                &self.frame,
+                &mut hits,
+                window::is_maximized(window),
+            );
+            editor::draw_editor(
+                &mut draw,
+                &self.state,
+                self.frame.editor_column,
+                &mut hits.0,
+                &mut self.cache,
+                caret_on,
+                &self.spell_ranges,
+            );
+        });
+        if let Err(error) = drawn {
+            self.log.error(&error.into());
+            return;
+        }
+        // Frosted overlays over the scene picture.
+        if let Some(frost) = &mut self.frost {
+            let _ = frost.set_backdrop_scaled(
+                surface.bitmap(),
+                self.state.settings.glassiness as f32,
+                k,
+            );
+        }
+        let backdrop = surface.bitmap().clone();
+        let presented = chain.draw(gfx, window::dpi(window), |context| {
+            unsafe {
+                context.SetDpi(96.0, 96.0);
+                context.SetTransform(&Matrix3x2::scale(k, k));
+                let dest = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: points.x,
+                    bottom: points.y,
+                };
+                context.DrawBitmap(
+                    &backdrop,
+                    Some(&dest),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+            let mut draw = Draw {
+                painter: crate::sys::draw::Painter::new(context),
+                text,
+                icons,
+                theme: &theme,
+                zoom,
+                bold_ui: self.state.settings.ui_bold,
+                mouse: self.mouse,
+                mouse_down: self.mouse_down,
+                clicked: false,
+                layouts: &mut self.layouts,
+                motion: &mut self.motion,
+                logos: &self.logos,
+                pixel: k,
+            };
+            let mut glass = Glass {
+                frost: self.frost.as_mut(),
+            };
+            let window_rect = Rect::new(0.0, 0.0, points.x, points.y);
+            if let Some(menu) = self.state.menu.clone() {
+                // One call draws the menu and its submenu, and reports
+                // both scroll regions.
+                menu_views = dialogs::draw_menu(
+                    &mut draw,
+                    &menu,
+                    window_rect,
+                    &mut glass,
+                    &mut hits.0,
+                    menu_appear,
+                );
+            }
+            dialog_view = dialogs::draw_dialog(
+                &mut draw,
+                &self.state,
+                window_rect,
+                &mut glass,
+                &mut hits.0,
+                &mut dlg_acts,
+                self.dlg_focus,
+                dialog_appear,
+            );
+            draw_toast(&mut draw, &self.state, points, toast_appear);
+            draw_drag_ghost(
+                &mut draw,
+                &self.state,
+                self.mouse,
+                self.dragging,
+                &self.drag_note,
+            );
+        });
+        match presented.and_then(|()| chain.present()) {
+            Ok(()) => {}
+            Err(error) => self.log.error(&error.into()),
+        }
+        self.hits = hits;
+        self.dlg_acts = dlg_acts;
+        self.scene_scroll_regions = scene_regions;
+        self.menu_scroll_views = menu_views;
+        self.dialog_scroll_view = dialog_view;
+        // Keep every offset inside the range its painter just reported.
+        if let Some(view) = &self.dialog_scroll_view {
+            self.state.dialog_scroll = self.state.dialog_scroll.clamp(0.0, view.max.max(0.0));
+        }
+        for region in &self.scene_scroll_regions {
+            let max = region.max.max(0.0);
+            if region.drawer {
+                self.state.drawer_scroll = self.state.drawer_scroll.clamp(0.0, max);
+            } else {
+                self.state.list_scroll = self.state.list_scroll.clamp(0.0, max);
+            }
+        }
+        if let Some(menu) = &mut self.state.menu {
+            for view in &self.menu_scroll_views {
+                let max = view.max.max(0.0);
+                if view.submenu {
+                    if let Some(submenu) = &mut menu.submenu {
+                        submenu.scroll = submenu.scroll.clamp(0.0, max);
+                    }
+                } else {
+                    menu.scroll = menu.scroll.clamp(0.0, max);
+                }
+            }
+        }
+    }
+
+    /// While anything moves, a 60 Hz timer keeps frames coming; once all
+    /// of it rests the timer stops and the window draws only on change.
+    fn keep_animating(&mut self, window: Window) {
+        let moving = self.motion.moving();
+        if moving == self.animating {
+            return;
+        }
+        self.animating = moving;
+        unsafe {
+            if moving {
+                SetTimer(Some(window.0), ANIMATION_TIMER, 15, None);
+            } else {
+                let _ = KillTimer(Some(window.0), ANIMATION_TIMER);
+            }
+        }
+    }
+}
+
+/// Is `hit` a button that acts when released over it? Cards, text areas,
+/// the search field and menu items answer the press itself.
+fn acts_on_release(hit: &Hit) -> bool {
+    !matches!(
+        hit,
+        Hit::NoteCard(..)
+            | Hit::EditorArea
+            | Hit::PreviewArea
+            | Hit::SearchField
+            | Hit::MenuItem(_)
+            | Hit::MenuSubItem(_)
+            | Hit::ScrollList
+            | Hit::ScrollEditor
+            | Hit::ScrollPreview
+            | Hit::TitleDrag
+    )
+}
+
+/// The timer that drives animation frames; the 100 ms housekeeping timer
+/// is id 1.
+const ANIMATION_TIMER: usize = 2;
+
+/// Sent once the pointer leaves the window, after `TrackMouseEvent`.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// How long a toast stays, and how long it takes to fade away at the end.
+const TOAST_MS: u128 = 2600;
+const TOAST_FADE_MS: u128 = 320;
+
+fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
+    let Some((text, since)) = &state.toast else {
+        return;
+    };
+    let t = draw.theme;
+    let elapsed = since.elapsed().as_millis();
+    let leave = if elapsed + TOAST_FADE_MS >= TOAST_MS {
+        draw.motion.hold();
+        (TOAST_MS.saturating_sub(elapsed)) as f32 / TOAST_FADE_MS as f32
+    } else {
+        1.0
+    };
+    let opacity = appear.clamp(0.0, 1.0) * leave.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let font = draw.font_weight(12.0, crate::sys::text::Weight::Semibold);
+    let text_w = draw
+        .measure(text, font)
+        .min(points.x - draw.z(120.0))
+        .max(0.0);
+    let icon_side = draw.z(16.0);
+    let width = text_w + icon_side + draw.z(10.0) + draw.z(36.0);
+    let rise = (1.0 - appear) * draw.z(18.0);
+    let rect = Rect::new(
+        (points.x - width) / 2.0,
+        points.y - draw.z(64.0) + rise,
+        width,
+        draw.z(40.0),
+    );
+    draw.painter.push_opacity(opacity);
+    let mut style = crate::ui::paint::Style::dialog(
+        color(t.glass_strong),
+        color(t.glass_border),
+        color(t.glass_highlight),
+        color(t.shadow),
+    );
+    style.radius = rect.height / 2.0;
+    draw.surface(rect, &style);
+    let failed = text.contains("failed") || text.contains("Could not") || text.contains("Couldn");
+    let (icon, tint) = if failed {
+        (crate::ui::icons::Icon::AlertTriangle, t.danger)
+    } else {
+        (crate::ui::icons::Icon::CheckCircle2, t.ok)
+    };
+    draw.icon(
+        icon,
+        Rect::new(
+            rect.left() + draw.z(16.0),
+            rect.top() + (rect.height - icon_side) / 2.0,
+            icon_side,
+            icon_side,
+        ),
+        tint,
+    );
+    draw.label(
+        Rect::new(
+            rect.left() + draw.z(16.0) + icon_side + draw.z(10.0),
+            rect.top(),
+            text_w,
+            rect.height,
+        ),
+        text,
+        font,
+        t.text,
+    );
+    draw.painter.pop_layer();
+}
+
+fn draw_drag_ghost(
+    draw: &mut Draw,
+    state: &State,
+    mouse: Point,
+    dragging: bool,
+    drag_note: &Option<(String, String)>,
+) {
+    if !dragging {
+        return;
+    }
+    let Some((folder, name)) = drag_note else {
+        return;
+    };
+    let title = state
+        .notes
+        .iter()
+        .find(|n| &n.folder == folder && &n.file_name == name)
+        .map(|n| crate::model::display::title(&n.content))
+        .unwrap_or_default();
+    let t = draw.theme;
+    let rect = Rect::new(
+        mouse.x + draw.z(14.0),
+        mouse.y + draw.z(10.0),
+        draw.z(200.0),
+        draw.z(34.0),
+    );
+    draw.surface(
+        rect,
+        &crate::ui::paint::Style::card_raised(
+            color(t.glass_strong),
+            color(t.glass_border),
+            color(t.glass_highlight),
+            color(t.shadow),
+        ),
+    );
+    draw.label(
+        Rect::new(
+            rect.left() + draw.z(12.0),
+            rect.top(),
+            rect.width - draw.z(24.0),
+            rect.height,
+        ),
+        &title,
+        draw.font(12.0),
+        t.text,
+    );
+}
+
+impl App {
+    fn point(&self, window: Window, lparam: LPARAM) -> Point {
+        let x = (lparam.0 & 0xffff) as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+        let k = window::dpi(window) as f32 / 96.0;
+        Point::new(x / k, y / k)
+    }
+
+    fn hit_test(&mut self, window: Window, lparam: LPARAM) -> Option<LRESULT> {
+        // Screen coordinates to client points.
+        let mut point = windows::Win32::Foundation::POINT {
+            x: (lparam.0 & 0xffff) as i16 as i32,
+            y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(window.0, &mut point);
+        }
+        let k = window::dpi(window) as f32 / 96.0;
+        let p = Point::new(point.x as f32 / k, point.y as f32 / k);
+        let size = window::size(window);
+        let w = size.width as f32 / k;
+        let h = size.height as f32 / k;
+        let edge = 6.0;
+        let maximized = window::is_maximized(window);
+        if !maximized {
+            let left = p.x < edge;
+            let right = p.x > w - edge;
+            let top = p.y < edge;
+            let bottom = p.y > h - edge;
+            let code = match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => 0,
+            };
+            if code != 0 {
+                return Some(LRESULT(code as isize));
+            }
+        }
+        if p.y < render::TITLE_H * self.zoom() {
+            match self.hits.at(p) {
+                Some(Hit::TitleDrag) | None => return Some(LRESULT(HTCAPTION as isize)),
+                _ => {}
+            }
+        }
+        Some(LRESULT(HTCLIENT as isize))
+    }
+
+    /// Current offset of a scroll region.
+    fn scroll_offset(&self, target: ScrollTarget) -> f32 {
+        match target {
+            ScrollTarget::Dialog => self.state.dialog_scroll,
+            ScrollTarget::Drawer => self.state.drawer_scroll,
+            ScrollTarget::List => self.state.list_scroll,
+            ScrollTarget::Menu { submenu } => self.state.menu.as_ref().map_or(0.0, |menu| {
+                if submenu {
+                    menu.submenu.as_ref().map_or(0.0, |sub| sub.scroll)
+                } else {
+                    menu.scroll
+                }
+            }),
+            ScrollTarget::Editor => self.cache.scroll,
+            ScrollTarget::Preview => self
+                .state
+                .selected_note()
+                .and_then(|note| self.state.sessions.get(&note.key()))
+                .map_or(0.0, |s| s.preview_scroll),
+        }
+    }
+
+    fn set_scroll_offset(&mut self, target: ScrollTarget, offset: f32) {
+        let offset = offset.max(0.0);
+        match target {
+            ScrollTarget::Dialog => self.state.dialog_scroll = offset,
+            ScrollTarget::Drawer => self.state.drawer_scroll = offset,
+            ScrollTarget::List => self.state.list_scroll = offset,
+            ScrollTarget::Menu { submenu } => {
+                if let Some(menu) = &mut self.state.menu {
+                    if submenu {
+                        if let Some(sub) = &mut menu.submenu {
+                            sub.scroll = offset;
+                        }
+                    } else {
+                        menu.scroll = offset;
+                    }
+                }
+            }
+            ScrollTarget::Editor => {
+                if let Some(session) = self.state.session() {
+                    session.editor_scroll = offset;
+                }
+            }
+            ScrollTarget::Preview => {
+                if let Some(session) = self.state.session() {
+                    session.preview_scroll = offset;
+                }
+            }
+        }
+    }
+
+    /// Start a scrollbar drag when `point` grabs the lane of a region that
+    /// actually scrolls. A press on the track pages first, then drags.
+    fn begin_scroll_drag(
+        &mut self,
+        target: ScrollTarget,
+        viewport: Rect,
+        max: f32,
+        point: Point,
+    ) -> bool {
+        let zoom = self.zoom();
+        if max <= 0.5 || !in_scroll_lane(viewport, point, zoom) {
+            return false;
+        }
+        let scroll = scroll_from(viewport, max, self.scroll_offset(target));
+        let start_offset = track_press_offset(&scroll, point.y, zoom);
+        self.set_scroll_offset(target, start_offset);
+        self.dragging_scroll = Some(ScrollDrag {
+            target,
+            viewport,
+            max,
+            start_y: point.y,
+            start_offset,
+            zoom,
+        });
+        true
+    }
+
+    /// Try the stored regions of one layer, topmost first.
+    fn try_scroll_drag(&mut self, point: Point) -> bool {
+        if self.state.menu.is_some() {
+            // Submenu first: it paints over the parent menu.
+            let views: Vec<(Rect, f32, bool)> = self
+                .menu_scroll_views
+                .iter()
+                .map(|v| (v.viewport, v.max, v.submenu))
+                .collect();
+            for (viewport, max, submenu) in views.into_iter().rev() {
+                if self.begin_scroll_drag(ScrollTarget::Menu { submenu }, viewport, max, point) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if self.state.dialog.is_some() {
+            if let Some(view) = &self.dialog_scroll_view {
+                let (viewport, max) = (view.viewport, view.max);
+                return self.begin_scroll_drag(ScrollTarget::Dialog, viewport, max, point);
+            }
+            return false;
+        }
+        let regions: Vec<(Rect, f32, bool)> = self
+            .scene_scroll_regions
+            .iter()
+            .map(|r| (r.viewport, r.max, r.drawer))
+            .collect();
+        for (viewport, max, drawer) in regions.into_iter().rev() {
+            let target = if drawer {
+                ScrollTarget::Drawer
+            } else {
+                ScrollTarget::List
+            };
+            if self.begin_scroll_drag(target, viewport, max, point) {
+                return true;
+            }
+        }
+        // Editor thumb: viewport and content height from the last frame.
+        if let Some((rect, _)) = self
+            .hits
+            .0
+            .iter()
+            .rev()
+            .find(|(_, hit)| *hit == Hit::ScrollEditor)
+            .cloned()
+        {
+            let content_h = self
+                .cache
+                .rows
+                .iter()
+                .map(|(_, _, top, height)| top + height)
+                .fold(0.0f32, f32::max)
+                + 64.0 * self.zoom();
+            let max = (content_h - rect.height).max(0.0);
+            if self.begin_scroll_drag(ScrollTarget::Editor, rect, max, point) {
+                return true;
+            }
+        }
+        if let Some((rect, _)) = self
+            .hits
+            .0
+            .iter()
+            .rev()
+            .find(|(_, hit)| *hit == Hit::ScrollPreview)
+            .cloned()
+        {
+            let max = (self.cache.preview_total - rect.height).max(0.0);
+            if max > 0.0 && self.begin_scroll_drag(ScrollTarget::Preview, rect, max, point) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The editor's scroll maximum from the last frame, when known.
+    fn editor_scroll_max(&self) -> Option<f32> {
+        let (rect, _) = self
+            .hits
+            .0
+            .iter()
+            .rev()
+            .find(|(_, hit)| *hit == Hit::ScrollEditor)?;
+        if self.cache.rows.is_empty() {
+            return None;
+        }
+        let content_h = self
+            .cache
+            .rows
+            .iter()
+            .map(|(_, _, top, height)| top + height)
+            .fold(0.0f32, f32::max)
+            + 64.0 * self.zoom();
+        Some((content_h - rect.height).max(0.0))
+    }
+
+    /// Live-apply a slider value: state changes now, saving is debounced
+    /// by the settings timer and flushed on close.
+    fn apply_slider_value(&mut self, act: &DlgAct, value: f32) {
+        let value = value.round() as i32;
+        match act {
+            DlgAct::SliderZoom => self.state.settings.zoom = value.clamp(90, 150),
+            DlgAct::SliderGlass => self.state.settings.glassiness = value.clamp(0, 100),
+            DlgAct::SliderSize => {
+                self.state.settings.editor_font_size = value.clamp(12, 26);
+                self.cache.lines.clear();
+            }
+            _ => return,
+        }
+        self.mark_settings_dirty();
+    }
+
+    fn slider_value(&self, act: &DlgAct) -> f32 {
+        match act {
+            DlgAct::SliderZoom => self.state.settings.zoom as f32,
+            DlgAct::SliderGlass => self.state.settings.glassiness as f32,
+            DlgAct::SliderSize => self.state.settings.editor_font_size as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// Press on a slider: value jumps to the pointer, then the drag owns
+    /// the pointer (capture) until release, wherever it wanders.
+    fn begin_slider_drag(&mut self, act: DlgAct, track: Rect) {
+        let zoom = self.zoom();
+        if let Some(slider) = slider_for(&act, track, zoom) {
+            let value = slider.value_at(self.mouse.x);
+            self.apply_slider_value(&act, value);
+        }
+        self.dragging_slider = Some(SliderDrag { act, track, zoom });
+    }
+
+    fn continue_slider_drag(&mut self) {
+        let Some(drag) = self.dragging_slider.clone() else {
+            return;
+        };
+        if let Some(slider) = slider_for(&drag.act, drag.track, drag.zoom) {
+            let value = slider.value_at(self.mouse.x);
+            if (value - self.slider_value(&drag.act)).abs() > f32::EPSILON {
+                self.apply_slider_value(&drag.act, value);
+            }
+        }
+    }
+
+    fn mouse_move(&mut self, window: Window, lparam: LPARAM) {
+        self.mouse = self.point(window, lparam);
+        // Ask Windows to say when the pointer leaves, so hover states
+        // clear instead of sticking to the last control touched.
+        if !self.tracking_leave {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window.0,
+                dwHoverTime: 0,
+            };
+            self.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+        }
+        if self.mouse_down && self.dragging_slider.is_some() {
+            // Slider capture drag: the value follows the pointer even
+            // outside the track; the Slider math clamps it.
+            self.continue_slider_drag();
+        } else if self.mouse_down && self.dragging_scroll.is_some() {
+            let drag = self.dragging_scroll.unwrap();
+            let scroll = scroll_from(drag.viewport, drag.max, drag.start_offset);
+            let offset = scroll.drag_offset(
+                drag.start_offset,
+                self.mouse.y - drag.start_y,
+                30.0 * drag.zoom,
+            );
+            self.set_scroll_offset(drag.target, offset);
+        } else if self.mouse_down {
+            if let Some((folder, name)) = self.drag_note.clone() {
+                let dx = self.mouse.x - self.down_at.x;
+                let dy = self.mouse.y - self.down_at.y;
+                if dx * dx + dy * dy > 36.0 {
+                    self.dragging = true;
+                }
+                let _ = (folder, name);
+            }
+            if self.state.focus == Focus::Editor && self.down_hit == Some(Hit::EditorArea) {
+                self.editor_click(self.mouse, true);
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn mouse_down(&mut self, window: Window, lparam: LPARAM, right: bool) {
+        self.mouse = self.point(window, lparam);
+        self.mouse_down = true;
+        self.down_at = self.mouse;
+        unsafe {
+            let _ = SetCapture(window.0);
+            let _ = SetFocus(Some(window.0));
+        }
+        if right {
+            // A dialog is modal: right-clicks do not reach through it,
+            // and never press its controls. A menu just closes.
+            if self.state.menu.is_some() {
+                self.state.menu = None;
+            } else if self.state.dialog.is_none() {
+                let hit = self.hits.at(self.mouse);
+                self.down_hit = None;
+                self.right_click(hit);
+            }
+            // A right press opens a menu or nothing; it holds no drag, so
+            // the pointer is not kept captured until some later release.
+            self.mouse_down = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.ask_frame();
+            return;
+        }
+        // Menu layer: its scrollbar lanes first, then its items; a press
+        // anywhere else closes it (handled by the hit match below).
+        if self.state.menu.is_some() && self.try_scroll_drag(self.mouse) {
+            self.ask_frame();
+            return;
+        }
+        // Dialog layer (modal): controls, then its scrollbar lane; every
+        // other press is swallowed so nothing behind the scrim fires.
+        if self.state.dialog.is_some() {
+            if let Some((index, rect, act)) = self
+                .dlg_acts
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (rect, _))| rect.contains(self.mouse))
+                .map(|(index, (rect, act))| (index, *rect, *act))
+            {
+                self.dlg_focus = Some(index);
+                if slider_range(&act).is_some() {
+                    self.begin_slider_drag(act, rect);
+                } else {
+                    // Buttons act on release, as Windows' own do: the press
+                    // shows, and sliding off before letting go cancels.
+                    self.pending_act = Some(act);
+                }
+            } else {
+                let _ = self.try_scroll_drag(self.mouse);
+            }
+            self.ask_frame();
+            return;
+        }
+        // Scene scrollbar lanes win over the cards and text beneath them.
+        if self.state.menu.is_none() && self.try_scroll_drag(self.mouse) {
+            self.ask_frame();
+            return;
+        }
+        let hit = self.hits.at(self.mouse);
+        self.down_hit = hit.clone();
+        if self.state.menu.is_some()
+            && !matches!(hit, Some(Hit::MenuItem(_)) | Some(Hit::MenuSubItem(_)))
+        {
+            // This press only closes the menu; its release must not open
+            // it again or press what is under it.
+            self.state.menu = None;
+            self.down_hit = None;
+            self.ask_frame();
+            return;
+        }
+        match hit {
+            Some(Hit::NoteCard(folder, name)) => {
+                self.drag_note = Some((folder.clone(), name.clone()));
+                self.actions().select(folder, name, false);
+                self.state.focus = Focus::List;
+            }
+            Some(Hit::EditorArea) => {
+                self.state.focus = Focus::Editor;
+                self.editor_click(self.mouse, false);
+            }
+            Some(Hit::PreviewArea) => {
+                self.preview_click(self.mouse);
+            }
+            Some(Hit::SearchField) => self.state.focus = Focus::Search,
+            Some(Hit::MenuItem(index)) => self.menu_pick(index, false),
+            Some(Hit::MenuSubItem(index)) => self.menu_pick(index, true),
+            // Buttons act on release (see `mouse_up`).
+            Some(_) => {}
+            None => {
+                if self.state.menu.is_some() {
+                    self.state.menu = None;
+                }
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn mouse_up(&mut self, window: Window, lparam: LPARAM) {
+        self.mouse = self.point(window, lparam);
+        self.mouse_down = false;
+        // A slider released outside its track still lands on the clamped
+        // value under the pointer, then the settings save is queued.
+        if self.dragging_slider.is_some() {
+            self.continue_slider_drag();
+            self.dragging_slider = None;
+            self.mark_settings_dirty();
+        }
+        self.dragging_scroll = None;
+        // A button pressed and released on the same control acts now.
+        if let Some(act) = self.pending_act.take() {
+            let still_on = self
+                .dlg_acts
+                .iter()
+                .rev()
+                .find(|(rect, _)| rect.contains(self.mouse))
+                .is_some_and(|(_, under)| *under == act);
+            if still_on && self.state.dialog.is_some() {
+                self.dialog_action(act);
+            }
+        }
+        if !self.dragging
+            && self.state.dialog.is_none()
+            && let Some(pressed) = self.down_hit.clone()
+            && acts_on_release(&pressed)
+            && self.hits.at(self.mouse).as_ref() == Some(&pressed)
+        {
+            self.activate(pressed, window);
+        }
+        if self.dragging {
+            if let Some((folder, name)) = self.drag_note.take() {
+                if let Some(dest) = self.drop_folder(self.mouse) {
+                    if dest != folder {
+                        self.actions().move_note(&folder, &name, &dest);
+                        self.toast(if dest.is_empty() {
+                            "Moved to No folder".to_string()
+                        } else {
+                            format!("Moved to {dest}")
+                        });
+                    }
+                }
+            }
+        }
+        self.dragging = false;
+        self.drag_note = None;
+        self.down_hit = None;
+        // Released last: WM_CAPTURECHANGED clears drag state, and the
+        // drop above must see it first.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.ask_frame();
+    }
+
+    fn drop_folder(&self, point: Point) -> Option<String> {
+        for (rect, hit) in self.hits.0.iter().rev() {
+            if rect.contains(point) {
+                match hit {
+                    Hit::ScopeFolder(name) => return Some(name.clone()),
+                    Hit::ScopeNoFolder => return Some(String::new()),
+                    Hit::ScopeAll => return Some(String::new()),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn double_click(&mut self, window: Window, lparam: LPARAM) {
+        self.mouse = self.point(window, lparam);
+        if self.state.dialog.is_some() || self.state.menu.is_some() {
+            return;
+        }
+        match self.hits.at(self.mouse) {
+            Some(Hit::NoteCard(folder, name)) => {
+                self.actions().select(folder, name, true);
+                self.state.focus = Focus::Editor;
+            }
+            Some(Hit::EditorArea) => {
+                self.state.focus = Focus::Editor;
+                self.editor_double_click(self.mouse);
+            }
+            _ => {}
+        }
+        self.ask_frame();
+    }
+
+    fn wheel(&mut self, window: Window, wparam: WPARAM, lparam: LPARAM, _horizontal: bool) {
+        let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+        let mut point = windows::Win32::Foundation::POINT {
+            x: (lparam.0 & 0xffff) as i16 as i32,
+            y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(window.0, &mut point);
+        }
+        let k = window::dpi(window) as f32 / 96.0;
+        let p = Point::new(point.x as f32 / k, point.y as f32 / k);
+        self.mouse = p;
+        let step = delta * 48.0 * self.zoom();
+        // Topmost layer first: menu, then dialog, then the scene. Every
+        // offset clamps to the maximum its painter reported.
+        if self.state.menu.is_some() {
+            let views: Vec<(Rect, f32, bool)> = self
+                .menu_scroll_views
+                .iter()
+                .map(|v| (v.viewport, v.max, v.submenu))
+                .collect();
+            for (viewport, max, submenu) in views.into_iter().rev() {
+                if viewport.contains(p) {
+                    let target = ScrollTarget::Menu { submenu };
+                    let offset = (self.scroll_offset(target) - step).clamp(0.0, max.max(0.0));
+                    self.set_scroll_offset(target, offset);
+                    break;
+                }
+            }
+            self.ask_frame();
+            return;
+        }
+        if self.state.dialog.is_some() {
+            if let Some(view) = &self.dialog_scroll_view {
+                let max = view.max.max(0.0);
+                // Anywhere over the modal dialog scrolls its page.
+                self.state.dialog_scroll = (self.state.dialog_scroll - step).clamp(0.0, max);
+            }
+            self.ask_frame();
+            return;
+        }
+        // Drawer and list regions from the last frame.
+        let regions: Vec<(Rect, f32, bool)> = self
+            .scene_scroll_regions
+            .iter()
+            .map(|r| (r.viewport, r.max, r.drawer))
+            .collect();
+        for (viewport, max, drawer) in regions.into_iter().rev() {
+            if viewport.contains(p) {
+                let target = if drawer {
+                    ScrollTarget::Drawer
+                } else {
+                    ScrollTarget::List
+                };
+                let offset = (self.scroll_offset(target) - step).clamp(0.0, max.max(0.0));
+                self.set_scroll_offset(target, offset);
+                self.ask_frame();
+                return;
+            }
+        }
+        match self.hits.at(p) {
+            Some(Hit::ScrollEditor) | Some(Hit::EditorArea) => {
+                let max = self.editor_scroll_max();
+                if let Some(session) = self.state.session() {
+                    session.editor_scroll = (session.editor_scroll - step).max(0.0);
+                    if let Some(max) = max {
+                        session.editor_scroll = session.editor_scroll.min(max);
+                    }
+                }
+            }
+            Some(Hit::ScrollPreview) | Some(Hit::PreviewArea) => {
+                let max = self
+                    .hits
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(_, hit)| *hit == Hit::ScrollPreview)
+                    .map(|(rect, _)| (self.cache.preview_total - rect.height).max(0.0));
+                if let Some(session) = self.state.session() {
+                    session.preview_scroll = (session.preview_scroll - step).max(0.0);
+                    if let Some(max) = max {
+                        session.preview_scroll = session.preview_scroll.min(max);
+                    }
+                }
+            }
+            Some(Hit::ScrollList) => {
+                self.state.list_scroll = (self.state.list_scroll - step).max(0.0);
+            }
+            _ => {
+                if p.x < self.frame.editor_column.left() && !self.state.focus_mode {
+                    self.state.list_scroll = (self.state.list_scroll - step).max(0.0);
+                }
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn right_click(&mut self, hit: Option<Hit>) {
+        match hit {
+            Some(Hit::NoteCard(folder, name)) => {
+                self.actions().select(folder.clone(), name.clone(), false);
+                let trash = self.state.scope == Scope::Trash;
+                self.open_note_menu(folder, name, trash);
+            }
+            Some(Hit::ScopeFolder(name)) => self.open_folder_menu(name),
+            Some(Hit::EditorArea) => {
+                self.state.focus = Focus::Editor;
+                self.open_editor_text_menu();
+            }
+            _ => {
+                self.state.menu = None;
+            }
+        }
+    }
+}
+
+impl App {
+    fn activate(&mut self, hit: Hit, window: Window) {
+        match hit {
+            Hit::TitleDrag => {}
+            Hit::Minimize => unsafe {
+                let _ = ShowWindow(window.0, SW_MINIMIZE);
+            },
+            Hit::Maximize => unsafe {
+                let _ = ShowWindow(
+                    window.0,
+                    if window::is_maximized(window) {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            },
+            Hit::Close => self.close(window),
+            Hit::NewNote | Hit::EmptyAction => {
+                self.actions().new_note();
+                self.state.focus = Focus::Editor;
+            }
+            Hit::Shortcuts => self.open_dialog(Dialog::Shortcuts),
+            Hit::Preferences => self.open_dialog(Dialog::Preferences { page: 0 }),
+            Hit::About => self.open_dialog(Dialog::About),
+            Hit::ClearSearch => {
+                self.state.search.clear();
+                self.state.search_applied.clear();
+                self.state.focus = Focus::Search;
+            }
+            Hit::FoldersToggle => {
+                self.state.drawer_open = !self.state.drawer_open;
+            }
+            Hit::NewFolder => {
+                self.state.folder_name.clear();
+                self.open_dialog(Dialog::FolderForm { error: None });
+                self.state.focus = Focus::FolderName;
+            }
+            Hit::SortMenu => self.open_sort_menu(),
+            Hit::ScopeAll => self.actions().set_scope(Scope::All),
+            Hit::ScopeNoFolder => self.actions().set_scope(Scope::NoFolder),
+            Hit::ScopeFolder(name) => self.actions().set_scope(Scope::Folder(name)),
+            Hit::ScopeTrash => self.actions().set_scope(Scope::Trash),
+            Hit::Repair(folder, name) => self.actions().repair_name(&folder, &name),
+            Hit::FolderPick => self.open_folder_pick_menu(),
+            Hit::PinToggle => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    self.actions().toggle_pin(&folder, &name);
+                }
+            }
+            Hit::ViewMode(mode) => {
+                self.state.settings.view_mode = mode.to_string();
+                self.mark_settings_dirty();
+            }
+            Hit::Undo => self.undo(),
+            Hit::Redo => self.redo(),
+            Hit::MoreMenu => self.open_more_menu(),
+            Hit::Toolbar(index) => self.toolbar(index),
+            Hit::FindClose => {
+                self.state.find_open = false;
+                self.state.focus = Focus::Editor;
+            }
+            Hit::FindNext => self.find_step(true),
+            Hit::FindPrev => self.find_step(false),
+            Hit::ReplaceOne => self.replace_one(),
+            Hit::ReplaceAll => self.replace_all(),
+            Hit::BannerButton(index, button) => self.banner_button(index, button),
+            Hit::Versions => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    self.open_versions(folder, name);
+                }
+            }
+            Hit::ExportNote => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    self.actions().export_note(&folder, &name);
+                }
+            }
+            Hit::TrashNote => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    if self.state.scope == Scope::Trash {
+                        self.open_dialog(Dialog::Confirm(Confirm {
+                            title: "Delete Forever?".into(),
+                            message: "This note will be deleted forever. This cannot be undone."
+                                .into(),
+                            danger: true,
+                            action: ConfirmAction::DeleteForever { file_name: name },
+                            input: None,
+                        }));
+                    } else {
+                        self.confirm_trash(folder, name);
+                    }
+                }
+            }
+            Hit::FindOpen => self.open_find(),
+            Hit::FocusMode => {
+                self.state.focus_mode = !self.state.focus_mode;
+            }
+            _ => {}
+        }
+        self.ask_frame();
+    }
+
+    fn open_find(&mut self) {
+        self.state.find_open = true;
+        self.state.focus = Focus::Find;
+        if let Some(session) = self.state.session() {
+            let selected = session.buffer.selected_text();
+            if !selected.is_empty() && !selected.contains('\n') {
+                self.state.find_query = selected.to_string();
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn banner_button(&mut self, index: usize, button: usize) {
+        let Some(banner) = self.state.banners.get(index).cloned() else {
+            return;
+        };
+        match banner {
+            Banner::Health(_) | Banner::LoadFailed(_) => {
+                self.state.banners.remove(index);
+                self.actions().refresh();
+            }
+            Banner::Draft {
+                folder,
+                file_name,
+                changed_on_disk,
+                ..
+            } => {
+                if button == 0 {
+                    if changed_on_disk {
+                        self.open_dialog(Dialog::Confirm(Confirm {
+                            title: "Restore Unsaved Text?".into(),
+                            message: "The file also changed on disk since this text was written. Restoring replaces the current file text with the recovered text.".into(),
+                            danger: false,
+                            action: ConfirmAction::DraftConflict,
+                            input: None,
+                        }));
+                        self.state.pending_draft = Some((folder, file_name));
+                    } else {
+                        self.restore_draft(&folder, &file_name);
+                        self.state.banners.remove(index);
+                    }
+                } else {
+                    let _ = self.store.clear_draft(&folder, &file_name, "");
+                    self.state.banners.remove(index);
+                }
+            }
+            Banner::SaveFailed {
+                folder, file_name, ..
+            } => {
+                if button == 0 {
+                    self.actions().save_note(&folder, &file_name, false);
+                }
+                self.state.banners.remove(index);
+            }
+        }
+    }
+
+    fn restore_draft(&mut self, folder: &str, name: &str) {
+        if let Some(draft) = self
+            .store
+            .drafts()
+            .into_iter()
+            .find(|d| d.folder == folder && d.file_name == name)
+        {
+            self.actions()
+                .select(folder.to_string(), name.to_string(), true);
+            if let Some(session) = self.state.session() {
+                let caret = draft.content.len();
+                session.buffer.set_text(&draft.content);
+                session.buffer.set_selection(caret, caret);
+                session.history.reset(&draft.content, caret);
+            }
+            self.mark_edited();
+        }
+        let _ = self.store.clear_draft(folder, name, "");
+    }
+
+    fn menu_item(
+        label: &str,
+        icon: Option<crate::ui::icons::Icon>,
+        action: MenuAction,
+    ) -> MenuItem {
+        MenuItem {
+            label: label.to_string(),
+            hint: None,
+            icon,
+            danger: false,
+            disabled: false,
+            checked: false,
+            action,
+        }
+    }
+
+    fn open_note_menu(&mut self, folder: String, name: String, trash: bool) {
+        use crate::ui::icons::Icon;
+        let pinned = self
+            .state
+            .notes
+            .iter()
+            .any(|n| n.folder == folder && n.file_name == name && n.pinned);
+        let items = if trash {
+            vec![
+                Self::menu_item("Restore", Some(Icon::RotateCcw), MenuAction::RestoreNote),
+                Self::menu_item("-", None, MenuAction::None),
+                MenuItem {
+                    danger: true,
+                    ..Self::menu_item(
+                        "Delete Forever",
+                        Some(Icon::Trash2),
+                        MenuAction::DeleteForever,
+                    )
+                },
+            ]
+        } else {
+            vec![
+                Self::menu_item(
+                    if pinned { "Unpin" } else { "Pin" },
+                    Some(Icon::Pin),
+                    MenuAction::Pin,
+                ),
+                Self::menu_item("Duplicate", Some(Icon::Copy), MenuAction::Duplicate),
+                Self::menu_item("Copy Markdown", Some(Icon::Copy), MenuAction::CopyMarkdown),
+                Self::menu_item("Export Note…", Some(Icon::Download), MenuAction::ExportNote),
+                Self::menu_item(
+                    "Download Note",
+                    Some(Icon::Download),
+                    MenuAction::DownloadNote,
+                ),
+                Self::menu_item(
+                    "Move to Folder",
+                    Some(Icon::FolderInput),
+                    MenuAction::Submenu,
+                ),
+                Self::menu_item("-", None, MenuAction::None),
+                MenuItem {
+                    danger: true,
+                    ..Self::menu_item("Move to Trash", Some(Icon::Trash2), MenuAction::TrashNote)
+                },
+            ]
+        };
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 230.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::Note {
+                folder,
+                file_name: name,
+                trash,
+            },
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn open_folder_menu(&mut self, name: String) {
+        use crate::ui::icons::Icon;
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 200.0 * self.zoom(),
+            items: vec![
+                Self::menu_item("Rename Folder", Some(Icon::Edit2), MenuAction::RenameFolder),
+                MenuItem {
+                    danger: true,
+                    ..Self::menu_item(
+                        "Delete Folder",
+                        Some(Icon::Trash2),
+                        MenuAction::DeleteFolder,
+                    )
+                },
+            ],
+            active: None,
+            submenu: None,
+            kind: MenuKind::Folder { name },
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn open_sort_menu(&mut self) {
+        let items = [Sort::Created, Sort::Newest, Sort::Oldest, Sort::Az]
+            .into_iter()
+            .map(|sort| MenuItem {
+                checked: self.state.sort == sort,
+                ..Self::menu_item(sort.label(), None, MenuAction::Sort(sort))
+            })
+            .collect();
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 180.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::Sort,
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn open_more_menu(&mut self) {
+        use crate::ui::icons::Icon;
+        let Some((folder, name)) = self.state.selected.clone() else {
+            return;
+        };
+        let trash = self.state.scope == Scope::Trash;
+        let mut items = vec![
+            MenuItem {
+                checked: self.state.focus_mode,
+                ..Self::menu_item("Focus Mode", Some(Icon::Maximize), MenuAction::FocusMode)
+            },
+            Self::menu_item(
+                "Previous Versions",
+                Some(Icon::History),
+                MenuAction::PreviousVersions,
+            ),
+            Self::menu_item("-", None, MenuAction::None),
+        ];
+        if trash {
+            items.push(Self::menu_item(
+                "Restore",
+                Some(Icon::RotateCcw),
+                MenuAction::RestoreNote,
+            ));
+            items.push(MenuItem {
+                danger: true,
+                ..Self::menu_item(
+                    "Delete Forever",
+                    Some(Icon::Trash2),
+                    MenuAction::DeleteForever,
+                )
+            });
+        } else {
+            items.push(Self::menu_item(
+                "Duplicate",
+                Some(Icon::Copy),
+                MenuAction::Duplicate,
+            ));
+            items.push(Self::menu_item(
+                "Copy Markdown",
+                Some(Icon::Copy),
+                MenuAction::CopyMarkdown,
+            ));
+            items.push(Self::menu_item(
+                "Export Note…",
+                Some(Icon::Download),
+                MenuAction::ExportNote,
+            ));
+            items.push(Self::menu_item(
+                "Download Note",
+                Some(Icon::Download),
+                MenuAction::DownloadNote,
+            ));
+            items.push(Self::menu_item("-", None, MenuAction::None));
+            items.push(MenuItem {
+                danger: true,
+                ..Self::menu_item("Move to Trash", Some(Icon::Trash2), MenuAction::TrashNote)
+            });
+        }
+        self.state.menu = Some(Menu {
+            x: (self.mouse.x - 230.0 * self.zoom()).max(8.0),
+            y: self.mouse.y,
+            width: 230.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::Note {
+                folder,
+                file_name: name,
+                trash,
+            },
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn open_folder_pick_menu(&mut self) {
+        use crate::ui::icons::Icon;
+        let Some((folder, name)) = self.state.selected.clone() else {
+            return;
+        };
+        let mut items = vec![MenuItem {
+            checked: folder.is_empty(),
+            ..Self::menu_item(
+                "No folder",
+                Some(Icon::Folder),
+                MenuAction::MoveToFolder(String::new()),
+            )
+        }];
+        for info in &self.state.folders {
+            items.push(MenuItem {
+                checked: info.name == folder,
+                ..Self::menu_item(
+                    &info.name.clone(),
+                    Some(Icon::Folder),
+                    MenuAction::MoveToFolder(info.name.clone()),
+                )
+            });
+        }
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 220.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::MoveTo {
+                folder,
+                file_name: name,
+            },
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn open_editor_text_menu(&mut self) {
+        use crate::ui::icons::Icon;
+        let has_selection = self
+            .state
+            .session()
+            .is_some_and(|s| s.buffer.has_selection());
+        let read_only =
+            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope == Scope::Trash;
+        let mut items = vec![
+            MenuItem {
+                disabled: !has_selection || read_only,
+                ..Self::menu_item("Cut", Some(Icon::Scissors), MenuAction::Cut)
+            },
+            MenuItem {
+                disabled: !has_selection,
+                ..Self::menu_item("Copy", Some(Icon::Copy), MenuAction::Copy)
+            },
+            MenuItem {
+                disabled: read_only,
+                ..Self::menu_item("Paste", Some(Icon::ClipboardPaste), MenuAction::Paste)
+            },
+            Self::menu_item("Select All", None, MenuAction::SelectAll),
+        ];
+        // Spelling suggestions for the word under the caret.
+        if self.state.settings.spell_check && !read_only {
+            if let Some((word, suggestions)) = self.spell_suggestions() {
+                items.push(Self::menu_item("-", None, MenuAction::None));
+                for suggestion in suggestions {
+                    items.push(Self::menu_item(
+                        &suggestion.clone(),
+                        Some(Icon::Check),
+                        MenuAction::SpellFix(suggestion),
+                    ));
+                }
+                items.push(Self::menu_item(
+                    &format!("Add “{word}” to Dictionary"),
+                    None,
+                    MenuAction::SpellAdd(word.clone()),
+                ));
+                items.push(Self::menu_item(
+                    &format!("Ignore “{word}”"),
+                    None,
+                    MenuAction::SpellIgnore(word),
+                ));
+            }
+        }
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 240.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::EditorText,
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
+    fn spell_suggestions(&mut self) -> Option<(String, Vec<String>)> {
+        let session = self.state.session()?;
+        let caret = session.buffer.caret();
+        let (start, end) = self
+            .spell_ranges
+            .iter()
+            .find(|(s, e)| caret >= *s && caret <= *e)
+            .copied()?;
+        let word = session.buffer.text()[start..end].to_string();
+        if self.checker.is_none() {
+            self.checker = spell::Spell::new();
+        }
+        let suggestions = self
+            .checker
+            .as_ref()
+            .map(|c| c.suggest(&word))
+            .unwrap_or_default();
+        Some((word, suggestions.into_iter().take(5).collect()))
+    }
+
+    fn menu_pick(&mut self, index: usize, submenu: bool) {
+        let Some(menu) = self.state.menu.clone() else {
+            return;
+        };
+        let items = if submenu {
+            menu.submenu
+                .as_ref()
+                .map(|s| s.items.clone())
+                .unwrap_or_default()
+        } else {
+            menu.items.clone()
+        };
+        let Some(item) = items.get(index).cloned() else {
+            return;
+        };
+        if item.disabled || item.label == "-" {
+            return;
+        }
+        if item.action == MenuAction::Submenu {
+            self.open_move_submenu(&menu);
+            self.ask_frame();
+            return;
+        }
+        self.state.menu = None;
+        self.menu_action(&menu.kind, item.action);
+        self.ask_frame();
+    }
+
+    fn open_move_submenu(&mut self, menu: &Menu) {
+        use crate::ui::icons::Icon;
+        let MenuKind::Note {
+            folder, file_name, ..
+        } = &menu.kind
+        else {
+            return;
+        };
+        let mut items = vec![MenuItem {
+            checked: folder.is_empty(),
+            ..Self::menu_item(
+                "No folder",
+                Some(Icon::Folder),
+                MenuAction::MoveToFolder(String::new()),
+            )
+        }];
+        for info in &self.state.folders {
+            items.push(MenuItem {
+                checked: &info.name == folder,
+                ..Self::menu_item(
+                    &info.name.clone(),
+                    Some(Icon::Folder),
+                    MenuAction::MoveToFolder(info.name.clone()),
+                )
+            });
+        }
+        let zoom = self.zoom();
+        if let Some(open) = &mut self.state.menu {
+            open.submenu = Some(Box::new(Menu {
+                x: open.x + open.width + 4.0,
+                y: open.y,
+                width: 200.0 * zoom,
+                items,
+                active: None,
+                submenu: None,
+                kind: MenuKind::MoveTo {
+                    folder: folder.clone(),
+                    file_name: file_name.clone(),
+                },
+                keyboard: false,
+                scroll: 0.0,
+            }));
+        }
+    }
+
+    fn menu_action(&mut self, kind: &MenuKind, action: MenuAction) {
+        match (kind, action) {
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::Pin,
+            ) => self.actions().toggle_pin(folder, file_name),
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::Duplicate,
+            ) => self.actions().duplicate(folder, file_name),
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::CopyMarkdown,
+            ) => {
+                self.actions().copy_markdown(folder, file_name);
+                self.toast("Markdown copied");
+            }
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::ExportNote,
+            ) => self.actions().export_note(folder, file_name),
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::DownloadNote,
+            ) => {
+                self.actions().download_note(folder, file_name);
+                self.toast("Downloaded to your Downloads folder");
+            }
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::TrashNote,
+            ) => self.confirm_trash(folder.clone(), file_name.clone()),
+            (MenuKind::Note { file_name, .. }, MenuAction::RestoreNote) => {
+                self.actions().restore_note(file_name);
+                self.toast("Note restored");
+            }
+            (MenuKind::Note { file_name, .. }, MenuAction::DeleteForever) => {
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Delete Forever?".into(),
+                    message: "This note will be deleted forever. This cannot be undone.".into(),
+                    danger: true,
+                    action: ConfirmAction::DeleteForever {
+                        file_name: file_name.clone(),
+                    },
+                    input: None,
+                }));
+            }
+            (MenuKind::MoveTo { folder, file_name }, MenuAction::MoveToFolder(dest)) => {
+                if &dest != folder {
+                    self.actions().move_note(folder, file_name, &dest);
+                }
+            }
+            (MenuKind::Folder { name }, MenuAction::RenameFolder) => {
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Rename Folder".into(),
+                    message: "The notes inside stay where they are.".into(),
+                    danger: false,
+                    action: ConfirmAction::RenameFolder { name: name.clone() },
+                    input: Some(name.clone()),
+                }));
+                self.state.focus = Focus::Dialog;
+            }
+            (MenuKind::Folder { name }, MenuAction::DeleteFolder) => {
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Delete Folder?".into(),
+                    message: format!("“{name}” and every note inside it will move to Trash."),
+                    danger: true,
+                    action: ConfirmAction::DeleteFolder { name: name.clone() },
+                    input: None,
+                }));
+            }
+            (_, MenuAction::Sort(sort)) => {
+                self.state.sort = sort;
+                self.actions().ensure_selection();
+            }
+            (_, MenuAction::FocusMode) => {
+                self.state.focus_mode = !self.state.focus_mode;
+            }
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::PreviousVersions,
+            ) => self.open_versions(folder.clone(), file_name.clone()),
+            (_, MenuAction::Cut) => self.cut(),
+            (_, MenuAction::Copy) => self.copy(),
+            (_, MenuAction::Paste) => self.paste(),
+            (_, MenuAction::SelectAll) => {
+                if let Some(session) = self.state.session() {
+                    session.buffer.select_all();
+                }
+            }
+            (_, MenuAction::SpellFix(word)) => self.spell_fix(&word),
+            (_, MenuAction::SpellAdd(word)) => {
+                if let Some(checker) = &self.checker {
+                    checker.add(&word);
+                }
+                self.spell_key.clear();
+                self.run_spell();
+            }
+            (_, MenuAction::SpellIgnore(word)) => {
+                if let Some(checker) = &self.checker {
+                    checker.ignore(&word);
+                }
+                self.spell_key.clear();
+                self.run_spell();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_trash(&mut self, folder: String, name: String) {
+        let title = self
+            .state
+            .notes
+            .iter()
+            .find(|n| n.folder == folder && n.file_name == name)
+            .map(|n| crate::model::display::title(&n.content))
+            .unwrap_or_else(|| "Untitled".into());
+        self.open_dialog(Dialog::Confirm(Confirm {
+            title: "Move to Trash?".into(),
+            message: format!("“{title}” will move to Trash. You can restore it from there."),
+            danger: false,
+            action: ConfirmAction::TrashNote {
+                folder,
+                file_name: name,
+            },
+            input: None,
+        }));
+    }
+
+    fn open_versions(&mut self, folder: String, name: String) {
+        let list = self.store.revisions(&folder, &name);
+        self.state.versions_list = list
+            .into_iter()
+            .map(|r| {
+                let label = if r.is_binary {
+                    format!("{} (original file)", r.created_at)
+                } else {
+                    r.created_at.clone()
+                };
+                (r.id, label, format!("{} bytes", r.size_bytes))
+            })
+            .collect();
+        self.open_dialog(Dialog::Versions {
+            folder,
+            file_name: name,
+        });
+    }
+
+    fn spell_fix(&mut self, word: &str) {
+        let Some(session) = self.state.session() else {
+            return;
+        };
+        let caret = session.buffer.caret();
+        let Some((start, end)) = self
+            .spell_ranges
+            .iter()
+            .find(|(s, e)| caret >= *s && caret <= *e)
+            .copied()
+        else {
+            return;
+        };
+        self.edit(|session| {
+            session.buffer.replace_range(start, end, word);
+        });
+    }
+}
+
+impl App {
+    fn dialog_action(&mut self, act: DlgAct) {
+        match act {
+            DlgAct::Close | DlgAct::Cancel => {
+                self.close_dialog();
+                self.state.focus = Focus::List;
+            }
+            DlgAct::Confirm => self.confirm_dialog(),
+            DlgAct::Page(page) => {
+                if let Some(Dialog::Preferences { page: current }) = &mut self.state.dialog {
+                    if *current != page {
+                        *current = page;
+                        // A new page starts at the top, focus unset.
+                        self.state.dialog_scroll = 0.0;
+                        self.dlg_focus = None;
+                        self.dialog_scroll_view = None;
+                    }
+                }
+            }
+            // A text field act only takes keyboard focus (set by the
+            // press or by Tab); there is nothing to activate.
+            DlgAct::Field => {}
+            DlgAct::Palette(id) => {
+                self.state.settings.palette = id.to_string();
+                self.mark_settings_dirty();
+            }
+            DlgAct::Mode(dark) => {
+                self.state.settings.theme = if dark { "dark".into() } else { "light".into() };
+                self.mark_settings_dirty();
+            }
+            DlgAct::Zoom(zoom) => {
+                self.state.settings.zoom = zoom.clamp(90, 150);
+                self.mark_settings_dirty();
+            }
+            DlgAct::Glassiness(value) => {
+                self.state.settings.glassiness = value.clamp(0, 100);
+                self.mark_settings_dirty();
+            }
+            DlgAct::Toggle(kind) => {
+                match kind {
+                    ToggleKind::UiBold => {
+                        self.state.settings.ui_bold = !self.state.settings.ui_bold
+                    }
+                    ToggleKind::SpellCheck => {
+                        self.state.settings.spell_check = !self.state.settings.spell_check;
+                        self.spell_key.clear();
+                        self.spell_dirty_since = Some(Instant::now());
+                    }
+                    ToggleKind::LineNumbers => {
+                        self.state.settings.line_numbers = !self.state.settings.line_numbers
+                    }
+                }
+                self.mark_settings_dirty();
+            }
+            DlgAct::EditorSize(size) => {
+                self.state.settings.editor_font_size = size.clamp(12, 26);
+                self.cache.lines.clear();
+                self.mark_settings_dirty();
+            }
+            DlgAct::EditorFont(family) => {
+                self.state.settings.editor_font_family = family.to_string();
+                self.cache.lines.clear();
+                self.mark_settings_dirty();
+            }
+            DlgAct::BackupRestore => {
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Restore from Backup?".into(),
+                    message: "Notes in the backup that are missing will be added back. Nothing you have now is overwritten.".into(),
+                    danger: false,
+                    action: ConfirmAction::RestoreBackup,
+                    input: None,
+                }));
+            }
+            DlgAct::BackupCopy => {
+                let store = self.store.clone();
+                let receiver = pool::Pool::new(1).run(move || {
+                    Done::Export(
+                        store
+                            .save_backup_copy(shell::documents_dir().as_deref())
+                            .map(|p| p.display().to_string())
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                self.jobs.push(receiver);
+            }
+            DlgAct::ExportFiles => {
+                let store = self.store.clone();
+                let receiver = pool::Pool::new(1)
+                    .run(move || Done::Export(store.export_all().map_err(|e| e.to_string())));
+                self.jobs.push(receiver);
+            }
+            DlgAct::OpenDataFolder => {
+                shell::open_folder(&self.folder);
+            }
+            DlgAct::Support => {
+                shell::open_url("https://t.me/AskKawaBot");
+            }
+            DlgAct::Github => {
+                shell::open_url("https://github.com/iK4w4/Folio");
+            }
+            DlgAct::QuickPick(index) => {
+                if let Some(Dialog::QuickSwitcher { query, .. }) = &self.state.dialog {
+                    let picks = actions::quick_picks(&self.state, query);
+                    if let Some((folder, name)) = picks.get(index).cloned() {
+                        self.close_dialog();
+                        self.actions().select(folder, name, true);
+                        self.state.focus = Focus::Editor;
+                    }
+                }
+            }
+            DlgAct::VersionRestore(index) => {
+                if let Some(Dialog::Versions { folder, file_name }) = self.state.dialog.clone() {
+                    if let Some((id, _, _)) = self.state.versions_list.get(index).cloned() {
+                        match self.store.read_revision(&folder, &file_name, &id) {
+                            Ok(text) => {
+                                self.close_dialog();
+                                self.actions()
+                                    .select(folder.clone(), file_name.clone(), true);
+                                if let Some(session) = self.state.session() {
+                                    let caret = text.len();
+                                    session.buffer.set_text(&text);
+                                    session.buffer.set_selection(caret, caret);
+                                    session.history.record(
+                                        &text,
+                                        caret,
+                                        caret,
+                                        crate::model::history::Kind::Other,
+                                        true,
+                                    );
+                                    session.dirty_since = Some(Instant::now());
+                                }
+                                self.mark_edited();
+                                self.toast("Previous version restored");
+                            }
+                            Err(error) => {
+                                self.open_dialog(Dialog::Notice {
+                                    title: "Restore Failed".into(),
+                                    message: actions::plain_error(&error),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            // Sliders are driven by pointer drag (mouse_down/move/up) and
+            // by arrow keys; activating one changes nothing by itself.
+            DlgAct::SliderZoom | DlgAct::SliderGlass | DlgAct::SliderSize => {}
+        }
+        self.ask_frame();
+    }
+
+    fn confirm_dialog(&mut self) {
+        let Some(Dialog::Confirm(confirm)) = self.state.dialog.clone() else {
+            // Folder form confirm.
+            if matches!(self.state.dialog, Some(Dialog::FolderForm { .. })) {
+                let name = self.state.folder_name.trim().to_string();
+                match self.actions().create_folder(&name) {
+                    Ok(()) => {
+                        self.close_dialog();
+                        self.actions().set_scope(Scope::Folder(name));
+                        self.state.focus = Focus::List;
+                    }
+                    Err(error) => {
+                        self.open_dialog(Dialog::FolderForm { error: Some(error) });
+                    }
+                }
+            }
+            return;
+        };
+        self.close_dialog();
+        match confirm.action {
+            ConfirmAction::TrashNote { folder, file_name } => {
+                self.actions().trash_note(&folder, &file_name);
+                self.toast("Moved to Trash");
+            }
+            ConfirmAction::DeleteForever { file_name } => {
+                self.actions().delete_forever(&file_name);
+                self.toast("Deleted forever");
+            }
+            ConfirmAction::EmptyTrash => {
+                self.actions().empty_trash();
+                self.toast("Trash emptied");
+            }
+            ConfirmAction::DeleteFolder { name } => {
+                self.actions().delete_folder(&name);
+                self.toast("Folder moved to Trash");
+            }
+            ConfirmAction::RenameFolder { name } => {
+                let new_name = confirm.input.unwrap_or_default();
+                self.actions().rename_folder(&name, &new_name);
+            }
+            ConfirmAction::DraftConflict => {
+                if let Some((folder, name)) = self.state.pending_draft.take() {
+                    self.restore_draft(&folder, &name);
+                    self.state.banners.retain(|b| !matches!(b, Banner::Draft { folder: f, file_name: n, .. } if f == &folder && n == &name));
+                }
+            }
+            ConfirmAction::RestoreBackup => {
+                let store = self.store.clone();
+                let receiver = pool::Pool::new(1)
+                    .run(move || Done::Export(store.restore_backup().map_err(|e| e.to_string())));
+                self.jobs.push(receiver);
+                self.toast("Restoring from backup…");
+            }
+        }
+        self.ask_frame();
+    }
+}
+
+impl App {
+    /// Run one edit on the open note: record history, mark dirty, redraw.
+    fn edit(&mut self, change: impl FnOnce(&mut NoteSession)) {
+        self.edit_kind(crate::model::history::Kind::Other, true, change);
+    }
+
+    fn edit_kind(
+        &mut self,
+        kind: crate::model::history::Kind,
+        force: bool,
+        change: impl FnOnce(&mut NoteSession),
+    ) {
+        if self.state.scope == Scope::Trash {
+            return;
+        }
+        let Some(session) = self.state.session() else {
+            return;
+        };
+        if session.read_only() {
+            return;
+        }
+        let before_text = session.buffer.text().to_string();
+        let before_caret = session.buffer.caret();
+        change(session);
+        let after_text = session.buffer.text().to_string();
+        let after_caret = session.buffer.caret();
+        if before_text != after_text {
+            session
+                .history
+                .record(&after_text, before_caret, after_caret, kind, force);
+            session.dirty_since = Some(Instant::now());
+            self.mark_edited();
+        }
+        self.caret_since = Instant::now();
+        self.ask_frame();
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let text = text.to_string();
+        self.edit_kind(crate::model::history::Kind::Type, false, |session| {
+            session.buffer.insert(&text);
+        });
+    }
+
+    fn undo(&mut self) {
+        if let Some(session) = self.state.session() {
+            if let Some((text, caret)) = session.history.undo() {
+                session.buffer.set_text(&text);
+                session.buffer.set_selection(caret, caret);
+                session.dirty_since = Some(Instant::now());
+                self.mark_edited();
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn redo(&mut self) {
+        if let Some(session) = self.state.session() {
+            if let Some((text, caret)) = session.history.redo() {
+                session.buffer.set_text(&text);
+                session.buffer.set_selection(caret, caret);
+                session.dirty_since = Some(Instant::now());
+                self.mark_edited();
+            }
+        }
+        self.ask_frame();
+    }
+
+    fn cut(&mut self) {
+        let selected = self.state.session().and_then(|s| {
+            let text = s.buffer.selected_text();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        });
+        if let Some(text) = selected {
+            clipboard::set_text(&text);
+            self.edit_kind(crate::model::history::Kind::Delete, false, |session| {
+                session.buffer.delete_selection();
+            });
+        }
+    }
+
+    fn copy(&mut self) {
+        // Copy with no selection copies nothing and leaves the clipboard
+        // alone.
+        if let Some(session) = self.state.session() {
+            let text = session.buffer.selected_text();
+            if !text.is_empty() {
+                clipboard::set_text(text);
+            }
+        }
+    }
+
+    fn paste(&mut self) {
+        if let Some(text) = clipboard::get_text() {
+            if !text.is_empty() {
+                self.insert_text(&text);
+            }
+        }
+    }
+
+    /// Byte offset under a point in the editor, from the last frame's rows.
+    fn editor_offset(&mut self, point: Point) -> Option<usize> {
+        let rect = self.cache.text_rect;
+        if rect.width <= 0.0 {
+            return None;
+        }
+        let y = point.y - rect.top() + self.cache.scroll;
+        let row = self
+            .cache
+            .rows
+            .iter()
+            .find(|(_, _, top, height)| y >= *top && y < top + height)
+            .or_else(|| self.cache.rows.last())?;
+        let (start, end, top, _) = *row;
+        let content = self.state.session().map(|s| s.buffer.text().to_string())?;
+        let text = &content[start..end.min(content.len())];
+        let font = editor::editor_font(&self.state, self.zoom());
+        let text_engine = self.text.as_ref()?;
+        let layout = text_engine
+            .layout_styled(
+                text,
+                font,
+                rect.width,
+                crate::sys::text::Wrap::AtWords,
+                crate::sys::text::Direction::of(text),
+                Some(font.size * 1.7),
+                &[],
+            )
+            .ok()?;
+        let hit = layout.hit(point.x - rect.left(), y - top).ok()?;
+        let byte = crate::textedit::buffer::utf16_to_byte(text, hit.position as usize);
+        Some(start + byte)
+    }
+
+    fn editor_click(&mut self, point: Point, extend: bool) {
+        let Some(offset) = self.editor_offset(point) else {
+            return;
+        };
+        if let Some(session) = self.state.session() {
+            if extend {
+                let anchor = session.buffer.anchor();
+                session.buffer.set_selection(anchor, offset);
+            } else {
+                session.buffer.set_selection(offset, offset);
+            }
+        }
+        self.caret_since = Instant::now();
+        self.ask_frame();
+    }
+
+    fn editor_double_click(&mut self, point: Point) {
+        let Some(offset) = self.editor_offset(point) else {
+            return;
+        };
+        if let Some(session) = self.state.session() {
+            session.buffer.select_word_at(offset);
+        }
+        self.ask_frame();
+    }
+
+    fn preview_click(&mut self, point: Point) {
+        // Task checkboxes and links are recorded as Toolbar hits with the
+        // source line encoded; plain preview clicks do nothing.
+        if let Some(Hit::Toolbar(code)) = self.hits.at(point) {
+            if code >= 1000 {
+                self.toggle_task(code - 1000);
+            }
+        }
+    }
+
+    fn toggle_task(&mut self, index: usize) {
+        if self.state.scope == Scope::Trash {
+            return;
+        }
+        self.edit(|session| {
+            let text = session.buffer.text().to_string();
+            if let Some((pos, checked)) = crate::model::markdown::find_task_checkbox(&text, index) {
+                let caret = session.buffer.caret();
+                let replacement = if checked { " " } else { "x" };
+                session.buffer.replace_range(pos, pos + 1, replacement);
+                session.buffer.set_selection(caret, caret);
+            }
+        });
+    }
+
+    fn toolbar(&mut self, index: usize) {
+        if index >= 1000 {
+            self.toggle_task(index - 1000);
+            return;
+        }
+        self.state.focus = Focus::Editor;
+        // Toolbar order matches editor.rs: bold italic strike code | h1 h2
+        // h3 | list ordered tasks quote codeblock | link image rule.
+        match index {
+            0 => self.wrap_selection("**", "**", "bold text"),
+            1 => self.wrap_selection("*", "*", "italic text"),
+            2 => self.wrap_selection("~~", "~~", "struck text"),
+            3 => self.wrap_selection("`", "`", "code"),
+            5 => self.line_prefix("# "),
+            6 => self.line_prefix("## "),
+            7 => self.line_prefix("### "),
+            9 => self.line_prefix("- "),
+            10 => self.line_prefix("1. "),
+            11 => self.line_prefix("- [ ] "),
+            12 => self.line_prefix("> "),
+            13 => self.code_block(),
+            15 => self.insert_link(),
+            16 => self.wrap_selection("![", "](image.png)", "alt text"),
+            17 => self.insert_text("\n\n---\n\n"),
+            _ => {}
+        }
+    }
+
+    fn wrap_selection(&mut self, before: &str, after: &str, placeholder: &str) {
+        let (before, after, placeholder) = (
+            before.to_string(),
+            after.to_string(),
+            placeholder.to_string(),
+        );
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            let selected = session.buffer.text()[start..end].to_string();
+            let inner = if selected.is_empty() {
+                placeholder.clone()
+            } else {
+                selected
+            };
+            let replacement = format!("{before}{inner}{after}");
+            session.buffer.replace_range(start, end, &replacement);
+            let inner_start = start + before.len();
+            session
+                .buffer
+                .set_selection(inner_start, inner_start + inner.len());
+        });
+    }
+
+    fn line_prefix(&mut self, prefix: &str) {
+        let prefix = prefix.to_string();
+        self.edit(|session| {
+            let caret = session.buffer.caret();
+            let text = session.buffer.text().to_string();
+            let line_start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+            session
+                .buffer
+                .replace_range(line_start, line_start, &prefix);
+            session
+                .buffer
+                .set_selection(caret + prefix.len(), caret + prefix.len());
+        });
+    }
+
+    fn code_block(&mut self) {
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            let selected = session.buffer.text()[start..end].to_string();
+            let inner = if selected.is_empty() {
+                "code".to_string()
+            } else {
+                selected
+            };
+            let replacement = format!("```\n{inner}\n```");
+            session.buffer.replace_range(start, end, &replacement);
+            session
+                .buffer
+                .set_selection(start + 4, start + 4 + inner.len());
+        });
+    }
+
+    fn insert_link(&mut self) {
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            let selected = session.buffer.text()[start..end].to_string();
+            let label = if selected.is_empty() {
+                "link text".to_string()
+            } else {
+                selected
+            };
+            let replacement = format!("[{label}](https://)");
+            session.buffer.replace_range(start, end, &replacement);
+            let url_start = start + label.len() + 3;
+            session.buffer.set_selection(url_start, url_start + 8);
+        });
+    }
+
+    fn find_matches(&mut self) -> Vec<(usize, usize)> {
+        if self.state.find_query.is_empty() {
+            return Vec::new();
+        }
+        let query = self.state.find_query.clone();
+        let Some(session) = self.state.session() else {
+            return Vec::new();
+        };
+        crate::model::search::find_ranges(session.buffer.text(), &query)
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            return;
+        }
+        let (sel_start, sel_end) = self
+            .state
+            .session()
+            .map_or((0, 0), |s| s.buffer.selection());
+        // Forward starts at the end of the current match, so a match that
+        // touches it (find "a" in "aaa") is the next one, not skipped.
+        let index = if forward {
+            matches
+                .iter()
+                .position(|(start, _)| *start >= sel_end)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|(start, _)| *start < sel_start)
+                .unwrap_or(matches.len() - 1)
+        };
+        self.select_match(&matches, index);
+    }
+
+    fn select_match(&mut self, matches: &[(usize, usize)], index: usize) {
+        self.state.find_current = index;
+        let (start, end) = matches[index];
+        if let Some(session) = self.state.session() {
+            session.buffer.set_selection(start, end);
+        }
+        self.scroll_caret_into_view();
+        self.ask_frame();
+    }
+
+    /// Replace the match that is selected; with none selected, first
+    /// select the next match so the person sees what will change.
+    fn replace_one(&mut self) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            return;
+        }
+        let selection = self.state.session().map(|s| s.buffer.selection());
+        let Some(index) = selection.and_then(|sel| matches.iter().position(|m| *m == sel)) else {
+            self.find_step(true);
+            return;
+        };
+        let (start, end) = matches[index];
+        let replacement = self.state.replace_text.clone();
+        let after = start + replacement.len();
+        self.edit(|session| {
+            session.buffer.replace_range(start, end, &replacement);
+            session.buffer.set_selection(after, after);
+        });
+        // Look on from just after the replacement, never inside it.
+        let matches = self.find_matches();
+        if let Some(next) = matches.iter().position(|(s, _)| *s >= after) {
+            self.select_match(&matches, next);
+        } else if !matches.is_empty() {
+            self.select_match(&matches, 0);
+        }
+    }
+
+    /// Replace every match in the note, however many: the matcher stops
+    /// at its cap, so the text is walked in passes until none are left.
+    fn replace_all(&mut self) {
+        let query = self.state.find_query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let Some(text) = self.state.session().map(|s| s.buffer.text().to_string()) else {
+            return;
+        };
+        let replacement = self.state.replace_text.clone();
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0;
+        let mut count = 0usize;
+        loop {
+            let ranges = crate::model::search::find_ranges(&text[from..], &query);
+            if ranges.is_empty() {
+                break;
+            }
+            let mut last = 0;
+            for (start, end) in &ranges {
+                out.push_str(&text[from + last..from + start]);
+                out.push_str(&replacement);
+                last = *end;
+            }
+            count += ranges.len();
+            from += last;
+            if ranges.len() < crate::model::search::FIND_RANGES_CAP {
+                break;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        out.push_str(&text[from..]);
+        self.edit(|session| {
+            let caret = session.buffer.caret().min(out.len());
+            session.buffer.set_text(&out);
+            session.buffer.set_selection(caret, caret);
+        });
+        self.state.find_current = 0;
+        self.toast(if count == 1 {
+            "Replaced 1 match".to_string()
+        } else {
+            format!("Replaced {count} matches")
+        });
+    }
+
+    fn scroll_caret_into_view(&mut self) {
+        let Some(session) = self.state.session() else {
+            return;
+        };
+        let caret = session.buffer.caret();
+        if let Some((_, _, top, height)) = self
+            .cache
+            .rows
+            .iter()
+            .find(|(s, e, _, _)| caret >= *s && caret <= *e)
+        {
+            let view = self.cache.text_rect.height;
+            if *top < session.editor_scroll {
+                session.editor_scroll = *top;
+            } else if top + height > session.editor_scroll + view {
+                session.editor_scroll = top + height - view;
+            }
+        }
+    }
+}
+
+fn derive_theme(settings: &crate::model::settings::Settings) -> Theme {
+    Theme::derive(
+        theme::palette(&settings.palette),
+        theme::Mode::from_setting(&settings.theme),
+        settings.glassiness,
+    )
+}
+
+fn key_down_now(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+impl App {
+    /// True when the key was handled and Windows should not see it again.
+    fn key_down(&mut self, _window: Window, wparam: WPARAM) -> bool {
+        let vk = wparam.0 as u32;
+        let ctrl = key_down_now(VK_CONTROL.0 as i32);
+        let shift = key_down_now(VK_SHIFT.0 as i32);
+        let alt = key_down_now(VK_MENU.0 as i32);
+        // Menus eat navigation first.
+        if self.state.menu.is_some() {
+            return self.menu_key(vk, shift);
+        }
+        if self.state.dialog.is_some() {
+            return self.dialog_key(vk, ctrl, shift);
+        }
+        // Global bindings.
+        if ctrl && !alt {
+            match vk {
+                0x4E => {
+                    // N
+                    self.actions().new_note();
+                    self.state.focus = Focus::Editor;
+                    return true;
+                }
+                0x4F => {
+                    // O
+                    self.open_dialog(Dialog::QuickSwitcher {
+                        query: String::new(),
+                        active: 0,
+                    });
+                    return true;
+                }
+                0x46 if shift => {
+                    // Shift+F focus mode
+                    self.state.focus_mode = !self.state.focus_mode;
+                    self.ask_frame();
+                    return true;
+                }
+                0x46 => {
+                    // F
+                    if self.state.focus == Focus::Editor || self.state.focus == Focus::Find {
+                        self.open_find();
+                    } else {
+                        self.state.focus = Focus::Search;
+                    }
+                    self.ask_frame();
+                    return true;
+                }
+                0x45 => {
+                    // E cycle view
+                    let next = match self.state.settings.view_mode.as_str() {
+                        "edit" => "split",
+                        "split" => "preview",
+                        _ => "edit",
+                    };
+                    self.state.settings.view_mode = next.into();
+                    self.mark_settings_dirty();
+                    return true;
+                }
+                0x50 if shift => {
+                    // Shift+P pin
+                    if let Some((folder, name)) = self.state.selected.clone() {
+                        self.actions().toggle_pin(&folder, &name);
+                    }
+                    self.ask_frame();
+                    return true;
+                }
+                0x54 if shift => {
+                    // Shift+T restore last trashed
+                    if let Some(note) = self.state.trash.first() {
+                        let name = note.file_name.clone();
+                        self.actions().restore_note(&name);
+                        self.toast("Note restored");
+                    }
+                    self.ask_frame();
+                    return true;
+                }
+                0xBF => {
+                    // /
+                    self.open_dialog(Dialog::Shortcuts);
+                    self.ask_frame();
+                    return true;
+                }
+                0xBB => {
+                    // =
+                    self.state.settings.zoom = (self.state.settings.zoom + 10).min(150);
+                    self.mark_settings_dirty();
+                    return true;
+                }
+                0xBD => {
+                    // -
+                    self.state.settings.zoom = (self.state.settings.zoom - 10).max(90);
+                    self.mark_settings_dirty();
+                    return true;
+                }
+                0x30 => {
+                    // 0
+                    self.state.settings.zoom = 100;
+                    self.mark_settings_dirty();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match vk {
+            0x1B => {
+                // Esc
+                if self.state.find_open {
+                    self.state.find_open = false;
+                    self.state.focus = Focus::Editor;
+                } else if self.state.focus_mode {
+                    self.state.focus_mode = false;
+                } else if !self.state.search.is_empty() {
+                    self.state.search.clear();
+                    self.state.search_applied.clear();
+                } else if self.state.focus == Focus::Editor {
+                    self.state.focus = Focus::List;
+                }
+                self.ask_frame();
+                true
+            }
+            0x2E if self.state.focus != Focus::Editor
+                && self.state.focus != Focus::Search
+                && self.state.focus != Focus::Find
+                && self.state.focus != Focus::Replace =>
+            {
+                // Delete: trash the open note (or delete forever in Trash).
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    if self.state.scope == Scope::Trash {
+                        self.open_dialog(Dialog::Confirm(Confirm {
+                            title: "Delete Forever?".into(),
+                            message: "This note will be deleted forever. This cannot be undone."
+                                .into(),
+                            danger: true,
+                            action: ConfirmAction::DeleteForever { file_name: name },
+                            input: None,
+                        }));
+                    } else {
+                        self.confirm_trash(folder, name);
+                    }
+                }
+                self.ask_frame();
+                true
+            }
+            0x71 => {
+                // F2 rename folder
+                if let Scope::Folder(name) = self.state.scope.clone() {
+                    self.open_dialog(Dialog::Confirm(Confirm {
+                        title: "Rename Folder".into(),
+                        message: "The notes inside stay where they are.".into(),
+                        danger: false,
+                        action: ConfirmAction::RenameFolder { name: name.clone() },
+                        input: Some(name),
+                    }));
+                    self.state.focus = Focus::Dialog;
+                    self.ask_frame();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => match self.state.focus {
+                Focus::Editor => self.editor_key(vk, ctrl, shift, alt),
+                Focus::Search => self.search_key(vk, ctrl),
+                Focus::Find => self.find_key(vk, ctrl, shift),
+                Focus::Replace => self.replace_key(vk, ctrl),
+                Focus::List => self.list_key(vk, shift),
+                _ => false,
+            },
+        }
+        .also(|_| self.ask_frame())
+    }
+
+    fn menu_key(&mut self, vk: u32, shift: bool) -> bool {
+        let Some(menu) = &mut self.state.menu else {
+            return false;
+        };
+        let count = menu.items.iter().filter(|i| i.label != "-").count();
+        let _ = count;
+        match vk {
+            0x1B => {
+                // Esc closes one layer
+                if menu.submenu.is_some() {
+                    menu.submenu = None;
+                } else {
+                    self.state.menu = None;
+                }
+            }
+            0x28 => {
+                // Down
+                let next = next_menu_index(menu, 1);
+                menu.active = Some(next);
+            }
+            0x26 => {
+                // Up
+                let next = next_menu_index(menu, -1);
+                menu.active = Some(next);
+            }
+            0x24 => menu.active = Some(first_menu_index(menu)),
+            0x23 => menu.active = Some(last_menu_index(menu)),
+            0x22 => {
+                // PageDown: ten rows on.
+                for _ in 0..10 {
+                    let next = next_menu_index(menu, 1);
+                    menu.active = Some(next);
+                }
+            }
+            0x21 => {
+                for _ in 0..10 {
+                    let next = next_menu_index(menu, -1);
+                    menu.active = Some(next);
+                }
+            }
+            0x27 => {
+                // Right opens submenu
+                if let Some(active) = menu.active {
+                    if menu
+                        .items
+                        .get(active)
+                        .is_some_and(|i| i.action == MenuAction::Submenu)
+                    {
+                        let snapshot = menu.clone();
+                        self.open_move_submenu(&snapshot);
+                    }
+                }
+            }
+            0x25 => {
+                // Left closes submenu
+                menu.submenu = None;
+            }
+            0x0D | 0x20 => {
+                // Enter / Space
+                if let Some(active) = menu.active {
+                    self.menu_pick(active, false);
+                    return true;
+                }
+            }
+            0x09 => {
+                // Tab closes
+                self.state.menu = None;
+            }
+            _ => return false,
+        }
+        let _ = shift;
+        self.reveal_menu_active();
+        self.ask_frame();
+        true
+    }
+
+    /// Keep the keyboard-active menu row inside the menu viewport.
+    fn reveal_menu_active(&mut self) {
+        let Some(menu) = &self.state.menu else {
+            return;
+        };
+        let Some(active) = menu.active else {
+            return;
+        };
+        let zoom = self.zoom();
+        let row_h = 34.0 * zoom;
+        let content_h = menu.items.len() as f32 * row_h;
+        let view_h = self
+            .menu_scroll_views
+            .iter()
+            .find(|v| !v.submenu)
+            .map(|v| v.viewport.height)
+            .unwrap_or_else(|| content_h.min((self.frame.window.height - 16.0).max(row_h)));
+        let max = self
+            .menu_scroll_views
+            .iter()
+            .find(|v| !v.submenu)
+            .map(|v| v.max.max(0.0))
+            .unwrap_or_else(|| (content_h - view_h).max(0.0));
+        let scroll = Scroll::new(Rect::new(0.0, 0.0, 0.0, view_h), content_h, menu.scroll);
+        let offset = scroll.reveal(active as f32 * row_h, row_h).clamp(0.0, max);
+        if let Some(menu) = &mut self.state.menu {
+            menu.scroll = offset;
+        }
+    }
+
+    /// Move dialog keyboard focus by `step` acts, wrapping. Field acts
+    /// are focusable like any other control.
+    fn cycle_dlg_focus(&mut self, step: i32) {
+        let count = self.dlg_acts.len();
+        if count == 0 {
+            self.dlg_focus = None;
+            return;
+        }
+        let next = match self.dlg_focus {
+            Some(current) if current < count => {
+                (current as i32 + step).rem_euclid(count as i32) as usize
+            }
+            _ if step < 0 => count - 1,
+            _ => 0,
+        };
+        self.dlg_focus = Some(next);
+        self.reveal_focused_act();
+    }
+
+    /// Scroll the dialog page so the focused act is fully visible.
+    fn reveal_focused_act(&mut self) {
+        let Some(index) = self.dlg_focus else {
+            return;
+        };
+        let Some((rect, _)) = self.dlg_acts.get(index).copied() else {
+            return;
+        };
+        let Some(view) = &self.dialog_scroll_view else {
+            return;
+        };
+        let (viewport, max) = (view.viewport, view.max.max(0.0));
+        if max <= 0.0 {
+            return;
+        }
+        // Act rects are screen coords at the current offset; convert to
+        // content coords and reveal with the least movement.
+        let content_y = rect.top() - viewport.top() + self.state.dialog_scroll;
+        let scroll = scroll_from(viewport, max, self.state.dialog_scroll);
+        self.state.dialog_scroll = scroll.reveal(content_y, rect.height).clamp(0.0, max);
+    }
+
+    /// The choice-group an act belongs to, for Left/Right movement:
+    /// pages, palettes, mode, fonts and the discrete step choices.
+    fn dlg_group(act: &DlgAct) -> Option<u8> {
+        match act {
+            DlgAct::Page(_) => Some(0),
+            DlgAct::Palette(_) => Some(1),
+            DlgAct::Mode(_) => Some(2),
+            DlgAct::EditorFont(_) => Some(3),
+            DlgAct::Zoom(_) => Some(4),
+            DlgAct::Glassiness(_) => Some(5),
+            DlgAct::EditorSize(_) => Some(6),
+            _ => None,
+        }
+    }
+
+    /// Left/Right inside a choice group: focus and activate the
+    /// neighbouring choice, wrapping within the group.
+    fn dlg_group_step(&mut self, step: i32) -> bool {
+        let Some(current) = self.dlg_focus else {
+            return false;
+        };
+        let Some((_, act)) = self.dlg_acts.get(current).cloned() else {
+            return false;
+        };
+        let Some(group) = Self::dlg_group(&act) else {
+            return false;
+        };
+        let members: Vec<usize> = self
+            .dlg_acts
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, a))| Self::dlg_group(a) == Some(group))
+            .map(|(i, _)| i)
+            .collect();
+        if members.len() < 2 {
+            return false;
+        }
+        let position = members.iter().position(|&i| i == current).unwrap_or(0);
+        let next = members[(position as i32 + step).rem_euclid(members.len() as i32) as usize];
+        self.dlg_focus = Some(next);
+        let act = self.dlg_acts[next].1;
+        self.dialog_action(act);
+        // A page change resets focus; otherwise keep the new choice shown.
+        if self.dlg_focus == Some(next) {
+            self.reveal_focused_act();
+        }
+        true
+    }
+
+    /// Keyboard for a plain dialog (Preferences, About, Shortcuts,
+    /// Versions, Notice): Tab focus, Space/Enter activation, slider
+    /// arrows, group Left/Right, page scrolling, Esc.
+    fn generic_dialog_key(&mut self, vk: u32, shift: bool) -> bool {
+        let focused = self.dlg_focus.and_then(|i| self.dlg_acts.get(i).cloned());
+        let on_slider = focused
+            .as_ref()
+            .is_some_and(|(_, act)| slider_range(act).is_some());
+        match vk {
+            0x1B => {
+                self.close_dialog();
+                self.state.focus = Focus::List;
+            }
+            0x09 => self.cycle_dlg_focus(if shift { -1 } else { 1 }),
+            0x0D | 0x20 => {
+                // Enter / Space activates the focused control; with no
+                // focus, Enter takes the dialog's confirm/close act.
+                if let Some((_, act)) = focused {
+                    if slider_range(&act).is_none() {
+                        self.dialog_action(act);
+                    }
+                } else if vk == 0x0D {
+                    let act = self
+                        .dlg_acts
+                        .iter()
+                        .map(|(_, a)| *a)
+                        .find(|a| *a == DlgAct::Confirm)
+                        .or_else(|| {
+                            self.dlg_acts
+                                .iter()
+                                .map(|(_, a)| *a)
+                                .find(|a| *a == DlgAct::Close)
+                        });
+                    if let Some(act) = act {
+                        self.dialog_action(act);
+                    }
+                }
+            }
+            0x21..=0x28 => {
+                let key = match vk {
+                    0x25 => SliderKey::Left,
+                    0x27 => SliderKey::Right,
+                    0x26 => SliderKey::Up,
+                    0x28 => SliderKey::Down,
+                    0x24 => SliderKey::Home,
+                    0x23 => SliderKey::End,
+                    0x21 => SliderKey::PageUp,
+                    _ => SliderKey::PageDown,
+                };
+                if on_slider {
+                    let (rect, act) = focused.unwrap();
+                    if let Some(slider) = slider_for(&act, rect, self.zoom()) {
+                        let value = slider.key_value(self.slider_value(&act), key);
+                        self.apply_slider_value(&act, value);
+                    }
+                } else if matches!(key, SliderKey::Left | SliderKey::Right)
+                    && self.dlg_group_step(if key == SliderKey::Left { -1 } else { 1 })
+                {
+                    // Moved within the choice group.
+                } else {
+                    match key {
+                        SliderKey::Up | SliderKey::Left => self.cycle_dlg_focus(-1),
+                        SliderKey::Down | SliderKey::Right => self.cycle_dlg_focus(1),
+                        SliderKey::Home => {
+                            if !self.dlg_acts.is_empty() {
+                                self.dlg_focus = Some(0);
+                                self.reveal_focused_act();
+                            }
+                        }
+                        SliderKey::End => {
+                            if !self.dlg_acts.is_empty() {
+                                self.dlg_focus = Some(self.dlg_acts.len() - 1);
+                                self.reveal_focused_act();
+                            }
+                        }
+                        SliderKey::PageUp | SliderKey::PageDown => {
+                            if let Some(view) = &self.dialog_scroll_view {
+                                let (viewport, max) = (view.viewport, view.max.max(0.0));
+                                let page = viewport.height * 0.9;
+                                let delta = if key == SliderKey::PageUp {
+                                    -page
+                                } else {
+                                    page
+                                };
+                                self.state.dialog_scroll =
+                                    (self.state.dialog_scroll + delta).clamp(0.0, max);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.ask_frame();
+        true
+    }
+
+    fn dialog_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
+        let _ = ctrl;
+        match self.state.dialog.clone() {
+            Some(Dialog::QuickSwitcher { query, active }) => match vk {
+                0x1B => self.close_dialog(),
+                0x28 | 0x22 => {
+                    // Down / PageDown through the picks.
+                    let picks = actions::quick_picks(&self.state, &query);
+                    let step = if vk == 0x22 { 10 } else { 1 };
+                    let next = (active + step).min(picks.len().saturating_sub(1));
+                    self.state.dialog = Some(Dialog::QuickSwitcher {
+                        query,
+                        active: next,
+                    });
+                }
+                0x26 | 0x21 => {
+                    let step = if vk == 0x21 { 10 } else { 1 };
+                    let next = active.saturating_sub(step);
+                    self.state.dialog = Some(Dialog::QuickSwitcher {
+                        query,
+                        active: next,
+                    });
+                }
+                0x0D => {
+                    self.dialog_action(DlgAct::QuickPick(active));
+                    return true;
+                }
+                0x08 => {
+                    let mut query = query;
+                    query.pop();
+                    self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
+                }
+                _ => return false,
+            },
+            Some(Dialog::Confirm(confirm)) => match vk {
+                0x1B => {
+                    self.close_dialog();
+                    self.state.focus = Focus::List;
+                }
+                0x09 => self.cycle_dlg_focus(if shift { -1 } else { 1 }),
+                0x0D => {
+                    // Enter takes the focused button when there is one
+                    // (Tab to Cancel, Enter cancels), else confirms.
+                    match self
+                        .dlg_focus
+                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                    {
+                        Some(act) if act != DlgAct::Field => self.dialog_action(act),
+                        _ => self.confirm_dialog(),
+                    }
+                    return true;
+                }
+                0x20 if confirm.input.is_none() => {
+                    // Space presses the focused button; with a text
+                    // field it types a space instead (char_input).
+                    if let Some(act) = self
+                        .dlg_focus
+                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                    {
+                        if act != DlgAct::Field {
+                            self.dialog_action(act);
+                        }
+                    }
+                }
+                0x08 => {
+                    if let Some(Dialog::Confirm(current)) = &mut self.state.dialog {
+                        if let Some(input) = &mut current.input {
+                            input.pop();
+                        }
+                    }
+                }
+                _ => return false,
+            },
+            Some(Dialog::FolderForm { .. }) => match vk {
+                0x1B => {
+                    self.close_dialog();
+                    self.state.focus = Focus::List;
+                }
+                0x09 => self.cycle_dlg_focus(if shift { -1 } else { 1 }),
+                0x0D => {
+                    match self
+                        .dlg_focus
+                        .and_then(|i| self.dlg_acts.get(i).map(|(_, a)| *a))
+                    {
+                        Some(act) if act != DlgAct::Field => self.dialog_action(act),
+                        _ => self.confirm_dialog(),
+                    }
+                    return true;
+                }
+                0x08 => {
+                    self.state.folder_name.pop();
+                }
+                _ => return false,
+            },
+            Some(_) => return self.generic_dialog_key(vk, shift),
+            None => return false,
+        }
+        self.ask_frame();
+        true
+    }
+
+    fn list_key(&mut self, vk: u32, shift: bool) -> bool {
+        let visible = actions::visible_indices(&self.state);
+        if visible.is_empty() {
+            return false;
+        }
+        let pool = if self.state.scope == Scope::Trash {
+            &self.state.trash
+        } else {
+            &self.state.notes
+        };
+        let current = self.state.selected.as_ref().and_then(|(f, n)| {
+            visible
+                .iter()
+                .position(|&i| &pool[i].folder == f && &pool[i].file_name == n)
+        });
+        let pick = |app: &mut App, index: usize| {
+            let pool = if app.state.scope == Scope::Trash {
+                &app.state.trash
+            } else {
+                &app.state.notes
+            };
+            let note = &pool[visible[index]];
+            let (folder, name) = (note.folder.clone(), note.file_name.clone());
+            app.actions().select(folder, name, false);
+        };
+        match vk {
+            0x28 => {
+                let next = current.map_or(0, |c| (c + 1).min(visible.len() - 1));
+                pick(self, next);
+                true
+            }
+            0x26 => {
+                let next = current.map_or(0, |c| c.saturating_sub(1));
+                pick(self, next);
+                true
+            }
+            0x24 => {
+                pick(self, 0);
+                true
+            }
+            0x23 => {
+                pick(self, visible.len() - 1);
+                true
+            }
+            0x0D => {
+                self.actions().open_selected(true);
+                self.state.focus = Focus::Editor;
+                true
+            }
+            0x79 if shift => {
+                // Shift+F10 menu
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    let trash = self.state.scope == Scope::Trash;
+                    self.mouse = Point::new(160.0, 200.0);
+                    self.open_note_menu(folder, name, trash);
+                    if let Some(menu) = &mut self.state.menu {
+                        menu.keyboard = true;
+                        menu.active = Some(first_menu_index(menu));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn search_key(&mut self, vk: u32, ctrl: bool) -> bool {
+        match vk {
+            0x08 => {
+                self.state.search.pop();
+                self.search_changed();
+                true
+            }
+            0x0D => {
+                let visible = actions::visible_indices(&self.state);
+                if let Some(&first) = visible.first() {
+                    let note = &self.state.notes[first];
+                    let (folder, name) = (note.folder.clone(), note.file_name.clone());
+                    self.actions().select(folder, name, true);
+                    self.state.focus = Focus::Editor;
+                }
+                true
+            }
+            0x28 => {
+                self.state.focus = Focus::List;
+                self.list_key(vk, false)
+            }
+            0x41 if ctrl => {
+                self.state.search.clear();
+                self.search_changed();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn search_changed(&mut self) {
+        self.state.search_changed = Some(Instant::now());
+        self.search_dirty_since = Some(Instant::now());
+        self.state.list_scroll = 0.0;
+        self.ask_frame();
+    }
+
+    fn find_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
+        match vk {
+            0x08 => {
+                self.state.find_query.pop();
+                self.state.find_current = 0;
+                true
+            }
+            0x0D => {
+                self.find_step(!shift);
+                true
+            }
+            0x09 => {
+                self.state.focus = Focus::Replace;
+                true
+            }
+            0x72 => {
+                // F3
+                self.find_step(!shift);
+                true
+            }
+            0x41 if ctrl => {
+                self.state.find_query.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn replace_key(&mut self, vk: u32, ctrl: bool) -> bool {
+        match vk {
+            0x08 => {
+                self.state.replace_text.pop();
+                true
+            }
+            0x0D => {
+                self.replace_one();
+                true
+            }
+            0x09 => {
+                self.state.focus = Focus::Find;
+                true
+            }
+            0x41 if ctrl => {
+                self.state.replace_text.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn char_input(&mut self, wparam: WPARAM) {
+        let Some(ch) = char::from_u32(wparam.0 as u32) else {
+            return;
+        };
+        if ch.is_control() {
+            return;
+        }
+        if self.state.menu.is_some() {
+            // Type-ahead in menus.
+            if let Some(menu) = &mut self.state.menu {
+                let needle = ch.to_lowercase().to_string();
+                if let Some(index) = menu
+                    .items
+                    .iter()
+                    .position(|i| i.label.to_lowercase().starts_with(&needle))
+                {
+                    menu.active = Some(index);
+                }
+            }
+            self.reveal_menu_active();
+            self.ask_frame();
+            return;
+        }
+        match &self.state.dialog {
+            Some(Dialog::QuickSwitcher { query, .. }) => {
+                let mut query = query.clone();
+                query.push(ch);
+                self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
+            }
+            Some(Dialog::Confirm(confirm)) => {
+                if confirm.input.is_some() {
+                    if let Some(Dialog::Confirm(current)) = &mut self.state.dialog {
+                        if let Some(input) = &mut current.input {
+                            input.push(ch);
+                        }
+                    }
+                }
+            }
+            Some(Dialog::FolderForm { .. }) => {
+                self.state.folder_name.push(ch);
+            }
+            Some(_) => {}
+            None => match self.state.focus {
+                Focus::Editor => self.insert_text(&ch.to_string()),
+                Focus::Search => {
+                    self.state.search.push(ch);
+                    self.search_changed();
+                }
+                Focus::Find => {
+                    self.state.find_query.push(ch);
+                    self.state.find_current = 0;
+                }
+                Focus::Replace => self.state.replace_text.push(ch),
+                _ => {}
+            },
+        }
+        self.ask_frame();
+    }
+}
+
+trait Also: Sized {
+    fn also(self, f: impl FnOnce(&Self)) -> Self {
+        f(&self);
+        self
+    }
+}
+
+impl Also for bool {}
+
+fn first_menu_index(menu: &Menu) -> usize {
+    menu.items
+        .iter()
+        .position(|i| i.label != "-" && !i.disabled)
+        .unwrap_or(0)
+}
+
+fn last_menu_index(menu: &Menu) -> usize {
+    menu.items
+        .iter()
+        .rposition(|i| i.label != "-" && !i.disabled)
+        .unwrap_or(0)
+}
+
+fn next_menu_index(menu: &Menu, step: i32) -> usize {
+    let count = menu.items.len() as i32;
+    if count == 0 {
+        return 0;
+    }
+    let mut index = menu
+        .active
+        .map_or(if step > 0 { -1 } else { 0 }, |a| a as i32);
+    for _ in 0..count {
+        index = (index + step).rem_euclid(count);
+        let item = &menu.items[index as usize];
+        if item.label != "-" && !item.disabled {
+            return index as usize;
+        }
+    }
+    0
+}
+
+impl App {
+    fn editor_key(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let read_only =
+            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope == Scope::Trash;
+        if ctrl && !alt {
+            match vk {
+                0x5A if shift => {
+                    self.redo();
+                    return true;
+                } // Shift+Z
+                0x5A => {
+                    self.undo();
+                    return true;
+                } // Z
+                0x59 => {
+                    self.redo();
+                    return true;
+                } // Y
+                0x58 => {
+                    self.cut();
+                    return true;
+                } // X
+                0x43 => {
+                    self.copy();
+                    return true;
+                } // C
+                0x56 => {
+                    self.paste();
+                    return true;
+                } // V
+                0x41 => {
+                    if let Some(session) = self.state.session() {
+                        session.buffer.select_all();
+                    }
+                    return true;
+                }
+                0x42 => {
+                    self.wrap_selection("**", "**", "bold text");
+                    return true;
+                } // B
+                0x49 => {
+                    self.wrap_selection("*", "*", "italic text");
+                    return true;
+                } // I
+                0x4B => {
+                    self.insert_link();
+                    return true;
+                } // K
+                0x53 => {
+                    // S save now
+                    self.actions().flush_current();
+                    self.toast("Saved");
+                    return true;
+                }
+                0x44 => {
+                    self.duplicate_line();
+                    return true;
+                } // D
+                0x25 => {
+                    self.move_caret(|b| b.move_word_left(shift));
+                    return true;
+                }
+                0x27 => {
+                    self.move_caret(|b| b.move_word_right(shift));
+                    return true;
+                }
+                0x24 => {
+                    self.move_caret(|b| b.move_document_start(shift));
+                    return true;
+                }
+                0x23 => {
+                    self.move_caret(|b| b.move_document_end(shift));
+                    return true;
+                }
+                0x08 => {
+                    self.edit_kind(crate::model::history::Kind::Delete, false, |s| {
+                        s.buffer.delete_word_back();
+                    });
+                    return true;
+                }
+                0x2E => {
+                    self.edit_kind(crate::model::history::Kind::Delete, false, |s| {
+                        s.buffer.delete_word_forward();
+                    });
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if alt && (vk == 0x26 || vk == 0x28) {
+            self.move_line(vk == 0x26);
+            return true;
+        }
+        match vk {
+            0x25 => self.move_caret(|b| b.move_left(shift)),
+            0x27 => self.move_caret(|b| b.move_right(shift)),
+            0x26 => self.move_caret(|b| b.move_up(shift)),
+            0x28 => self.move_caret(|b| b.move_down(shift)),
+            0x24 => self.move_caret(|b| b.move_line_start(shift)),
+            0x23 => self.move_caret(|b| b.move_line_end(shift)),
+            0x21 => self.page_move(true, shift),
+            0x22 => self.page_move(false, shift),
+            0x72 => self.find_step(!shift), // F3
+            0x0D if !read_only => self.enter_key(),
+            0x08 if !read_only => {
+                let handled = self.state.session().is_some_and(|s| {
+                    let (start, end) = s.buffer.selection();
+                    start == end
+                        && crate::model::continue_markup::backspace(s.buffer.text(), start)
+                            .is_some()
+                });
+                if handled {
+                    self.edit_kind(crate::model::history::Kind::Delete, true, |s| {
+                        let caret = s.buffer.caret();
+                        if let Some(edit) =
+                            crate::model::continue_markup::backspace(s.buffer.text(), caret)
+                        {
+                            let text = edit.apply(s.buffer.text());
+                            s.buffer.set_text(&text);
+                            s.buffer.set_selection(edit.caret, edit.caret);
+                        }
+                    });
+                } else {
+                    self.edit_kind(crate::model::history::Kind::Delete, false, |s| {
+                        s.buffer.backspace();
+                    });
+                }
+            }
+            0x2E if !read_only => {
+                self.edit_kind(crate::model::history::Kind::Delete, false, |s| {
+                    s.buffer.delete_forward();
+                });
+            }
+            0x09 if !read_only => self.tab_key(shift),
+            _ => return false,
+        }
+        self.scroll_caret_into_view();
+        true
+    }
+
+    fn move_caret(&mut self, movement: impl FnOnce(&mut crate::textedit::buffer::Buffer)) {
+        if let Some(session) = self.state.session() {
+            movement(&mut session.buffer);
+        }
+        self.caret_since = Instant::now();
+    }
+
+    fn page_move(&mut self, up: bool, shift: bool) {
+        let rows = (self.cache.text_rect.height
+            / (self.state.settings.editor_font_size as f32 * 1.7))
+            .max(1.0) as usize;
+        if let Some(session) = self.state.session() {
+            for _ in 0..rows {
+                if up {
+                    session.buffer.move_up(shift);
+                } else {
+                    session.buffer.move_down(shift);
+                }
+            }
+        }
+        self.caret_since = Instant::now();
+    }
+
+    fn enter_key(&mut self) {
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            match crate::model::continue_markup::enter(session.buffer.text(), start, end) {
+                Some(edit) => {
+                    let text = edit.apply(session.buffer.text());
+                    session.buffer.set_text(&text);
+                    session.buffer.set_selection(edit.caret, edit.caret);
+                }
+                None => session.buffer.insert("\n"),
+            }
+        });
+    }
+
+    fn tab_key(&mut self, shift: bool) {
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            let text = session.buffer.text().to_string();
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if start == end && !shift {
+                session.buffer.insert("  ");
+                return;
+            }
+            // Indent or outdent every touched line.
+            let mut out = String::with_capacity(text.len() + 16);
+            out.push_str(&text[..line_start]);
+            let mut caret_shift = 0i64;
+            for (i, line) in text[line_start..end.max(start)]
+                .split_inclusive('\n')
+                .enumerate()
+            {
+                if shift {
+                    let stripped = line
+                        .strip_prefix("  ")
+                        .or_else(|| line.strip_prefix('\t'))
+                        .unwrap_or(line);
+                    if i == 0 {
+                        caret_shift -= (line.len() - stripped.len()) as i64;
+                    }
+                    out.push_str(stripped);
+                } else {
+                    if i == 0 {
+                        caret_shift += 2;
+                    }
+                    out.push_str("  ");
+                    out.push_str(line);
+                }
+            }
+            out.push_str(&text[end.max(start)..]);
+            session.buffer.set_text(&out);
+            let new_start = (start as i64 + caret_shift).max(line_start as i64) as usize;
+            let delta = out.len() as i64 - text.len() as i64;
+            let new_end = (end as i64 + delta).max(new_start as i64) as usize;
+            session.buffer.set_selection(new_start, new_end);
+        });
+    }
+
+    fn duplicate_line(&mut self) {
+        self.edit(|session| {
+            let (start, end) = session.buffer.selection();
+            let text = session.buffer.text().to_string();
+            if start != end {
+                let selected = text[start..end].to_string();
+                session.buffer.replace_range(end, end, &selected);
+                session
+                    .buffer
+                    .set_selection(start + selected.len(), end + selected.len());
+            } else {
+                let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+                let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+                let line = text[line_start..line_end].to_string();
+                let insert = format!("\n{line}");
+                session.buffer.replace_range(line_end, line_end, &insert);
+                let caret = start + insert.len();
+                session.buffer.set_selection(caret, caret);
+            }
+        });
+    }
+
+    fn move_line(&mut self, up: bool) {
+        self.edit(|session| {
+            let caret = session.buffer.caret();
+            let text = session.buffer.text().to_string();
+            let starts = crate::textedit::buffer::line_starts(&text);
+            let line = starts.iter().rposition(|&s| s <= caret).unwrap_or(0);
+            if up && line == 0 {
+                return;
+            }
+            if !up && line + 1 >= starts.len() {
+                return;
+            }
+            let other = if up { line - 1 } else { line + 1 };
+            let (a, b) = (line.min(other), line.max(other));
+            let a_start = starts[a];
+            let b_start = starts[b];
+            let b_end = starts.get(b + 1).map_or(text.len(), |s| s - 1);
+            let first = &text[a_start..b_start - 1];
+            let second = &text[b_start..b_end];
+            let swapped = format!("{second}\n{first}");
+            session.buffer.replace_range(a_start, b_end, &swapped);
+            let column = caret - starts[line];
+            let new_start = if up {
+                a_start
+            } else {
+                a_start + second.len() + 1
+            };
+            let new_caret = (new_start + column).min(new_start + (b_end - b_start));
+            session.buffer.set_selection(new_caret, new_caret);
+        });
+    }
+}
+
+/// Which note a file path names, when it lives in the data folder.
+fn note_identity(folder: &Path, path: &Path) -> Option<(String, String)> {
+    let canonical = path.canonicalize().ok()?;
+    let notes = folder.join("Notes").canonicalize().ok()?;
+    let relative = canonical.strip_prefix(&notes).ok()?;
+    let name = relative.file_name()?.to_string_lossy().into_owned();
+    let parent = relative
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((parent, name))
+}
+
+/// Base64 for `data:` pictures. Whitespace is skipped; anything else
+/// unexpected fails the whole picture.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut values = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch == '=' {
+            continue;
+        }
+        let value = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            'a'..='z' => ch as u32 - 'a' as u32 + 26,
+            '0'..='9' => ch as u32 - '0' as u32 + 52,
+            '+' => 62,
+            '/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            values.push((acc >> bits) as u8);
+        }
+    }
+    Some(values)
+}
+
+impl App {
+    fn sync_preview(&mut self) {
+        if self.cache.preview_blocks.is_empty() || self.cache.rows.is_empty() {
+            return;
+        }
+        let Some(session) = self.state.session() else {
+            return;
+        };
+        let scroll = session.editor_scroll;
+        // Top visible editor row -> its source line (1-based).
+        let content = session.buffer.text().to_string();
+        let top_row = self
+            .cache
+            .rows
+            .iter()
+            .find(|(_, _, top, height)| top + height > scroll);
+        let Some((start, _, _, _)) = top_row else {
+            return;
+        };
+        let line = content[..*start].matches('\n').count() + 1;
+        let target = self
+            .cache
+            .preview_blocks
+            .iter()
+            .rev()
+            .find(|(source_line, _, _)| *source_line <= line)
+            .map(|(_, top, _)| *top);
+        if let Some(target) = target {
+            if let Some(session) = self.state.session() {
+                if (session.preview_scroll - target).abs() > 1.0 {
+                    session.preview_scroll = target.max(0.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    //! Input simulation for the pure drag logic: press, move (including
+    //! outside the track), release. This module is Windows-only, so these
+    //! run in CI on Windows; the maths itself is host-independent.
+    use super::*;
+
+    #[test]
+    fn slider_press_move_release_outside_clamps_to_the_ends() {
+        // Zoom slider track as the dialog reports it: act rect = track.
+        let track = Rect::new(100.0, 50.0, 300.0, 32.0);
+        let slider = slider_for(&DlgAct::SliderZoom, track, 1.0).unwrap();
+        // Press at the left end, drag far past both ends, release outside.
+        assert_eq!(slider.value_at(109.0), 90.0);
+        assert_eq!(slider.value_at(-400.0), 90.0);
+        assert_eq!(slider.value_at(4000.0), 150.0);
+        // Centre of thumb travel is the middle value, snapped to step 1.
+        assert_eq!(slider.value_at(250.0), 120.0);
+        // Editor size and glassiness ranges.
+        let size = slider_for(&DlgAct::SliderSize, track, 1.25).unwrap();
+        assert_eq!(size.value_at(-10.0), 12.0);
+        assert_eq!(size.value_at(9999.0), 26.0);
+        let glass = slider_for(&DlgAct::SliderGlass, track, 0.9).unwrap();
+        assert_eq!(glass.value_at(-10.0), 0.0);
+        assert_eq!(glass.value_at(9999.0), 100.0);
+        assert!(slider_for(&DlgAct::Close, track, 1.0).is_none());
+    }
+
+    #[test]
+    fn slider_keyboard_steps_stay_in_range() {
+        let track = Rect::new(0.0, 0.0, 200.0, 32.0);
+        let slider = slider_for(&DlgAct::SliderSize, track, 1.0).unwrap();
+        assert_eq!(slider.key_value(12.0, SliderKey::Left), 12.0);
+        assert_eq!(slider.key_value(25.0, SliderKey::Right), 26.0);
+        assert_eq!(slider.key_value(20.0, SliderKey::PageUp), 26.0);
+        assert_eq!(slider.key_value(20.0, SliderKey::PageDown), 12.0);
+        assert_eq!(slider.key_value(20.0, SliderKey::Home), 12.0);
+        assert_eq!(slider.key_value(20.0, SliderKey::End), 26.0);
+    }
+
+    #[test]
+    fn scroll_thumb_drag_and_track_press_page() {
+        let viewport = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let scroll = scroll_from(viewport, 800.0, 0.0);
+        assert_eq!(scroll.max_offset(), 800.0);
+        // Press on the thumb: no jump. Below it: page down. Above: page up.
+        let thumb = scroll.thumb(12.0, 30.0);
+        assert_eq!(track_press_offset(&scroll, thumb.top() + 1.0, 1.0), 0.0);
+        assert_eq!(track_press_offset(&scroll, 199.0, 1.0), 180.0);
+        let deep = scroll_from(viewport, 800.0, 800.0);
+        assert_eq!(track_press_offset(&deep, 1.0, 1.0), 620.0);
+        // Dragging the thumb its full travel reaches the end; dragging
+        // back past the start clamps to zero.
+        let travel = 200.0 - thumb.height;
+        assert!((scroll.drag_offset(0.0, travel, 30.0) - 800.0).abs() < 0.01);
+        assert_eq!(scroll.drag_offset(400.0, -9999.0, 30.0), 0.0);
+        assert_eq!(scroll.drag_offset(400.0, 9999.0, 30.0), 800.0);
+    }
+
+    #[test]
+    fn scroll_lane_is_the_right_edge_only() {
+        let viewport = Rect::new(10.0, 20.0, 300.0, 200.0);
+        assert!(in_scroll_lane(viewport, Point::new(305.0, 100.0), 1.0));
+        assert!(!in_scroll_lane(viewport, Point::new(200.0, 100.0), 1.0));
+        assert!(!in_scroll_lane(viewport, Point::new(305.0, 10.0), 1.0));
+        assert!(!in_scroll_lane(viewport, Point::new(305.0, 230.0), 1.0));
+    }
+}

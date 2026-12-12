@@ -1,0 +1,690 @@
+//! All Notes.txt: writing, reading and checking it, and the guard
+//! that refuses a rewrite from a scan that cannot be trusted. The
+//! format is 1.1.0's byte for byte: a four-line header, then per
+//! note two 80-`=` dividers around a `FILE:` line and a `LINES:`
+//! count, the body framed by blank lines, and an integrity trailer
+//! hashing the entries section.
+
+use std::time::Instant;
+
+use crate::model::fnv::fnv1a_hex;
+use crate::model::names::MAX_CONTENT_BYTES;
+use crate::model::notes::Note;
+
+/// One entry read back from a backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupEntry {
+    /// The `FILE:` header line, as written.
+    pub header: String,
+    pub file_name: String,
+    /// The folder label, with `Root` (any case) read as no folder.
+    pub folder: String,
+    pub created_at: String,
+    pub modified_at: String,
+    /// The note body, with exactly the writer's framing removed.
+    pub content: String,
+}
+
+/// Whether a backup's integrity trailer verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integrity {
+    /// No trailer: an older backup, nothing to verify.
+    NoTrailer,
+    /// The trailer hash and the entry count both check out.
+    Valid,
+    /// A trailer is present but does not verify.
+    Invalid,
+}
+
+/// The notes a backup write includes: readable notes within the
+/// size cap. A note that could not be read is never written as an
+/// empty body.
+pub fn writable(notes: &[Note]) -> Vec<&Note> {
+    notes
+        .iter()
+        .filter(|note| note.load_error.is_none() && note.content.len() <= MAX_CONTENT_BYTES)
+        .collect()
+}
+
+/// Render the whole backup file for these notes, exported at the
+/// given stamp. Notes are written in the order given; load-error
+/// and oversize notes are left out of the file and the count.
+pub fn render(notes: &[Note], exported_at: &str) -> String {
+    let writable = writable(notes);
+    let divider = "=".repeat(80);
+    let mut entries = String::new();
+    for note in &writable {
+        let folder_label = if note.folder.is_empty() {
+            "Root"
+        } else {
+            &note.folder
+        };
+        // The body section is framed with a LINES: count: the
+        // parser reads exactly that many lines and never scans
+        // inside, so a divider triplet in a note's own text cannot
+        // split it into phantom entries.
+        let section = format!("\n{}\n\n", note.content);
+        let body_lines = section.matches('\n').count();
+        entries.push_str(&divider);
+        entries.push('\n');
+        entries.push_str(&format!(
+            "FILE: {} | FOLDER: {} | CREATED: {} | MODIFIED: {}\n",
+            note.file_name, folder_label, note.created_at, note.modified_at
+        ));
+        entries.push_str(&format!("LINES: {body_lines}\n"));
+        entries.push_str(&divider);
+        entries.push('\n');
+        entries.push_str(&section);
+    }
+    let mut out = String::new();
+    out.push_str("# FOLIO BACKUP - ATOMIC ALL NOTES\n");
+    out.push_str(&format!("# Total Notes: {}\n", writable.len()));
+    out.push_str(&format!("# Exported At: {exported_at}\n"));
+    out.push_str("# Format: Plain Markdown with dividers\n\n");
+    out.push_str(&entries);
+    out.push_str(&format!(
+        "# Entries-FNV1a: {}\n",
+        fnv1a_hex(entries.as_bytes())
+    ));
+    out
+}
+
+/// The `# Total Notes:` count a backup header declares, if present.
+pub fn total_notes(text: &str) -> Option<usize> {
+    for line in text.lines().take(6) {
+        if let Some(rest) = line.strip_prefix("# Total Notes:") {
+            return rest.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+/// Byte offset where the entries section starts: right after the
+/// `# Format:` header line and its blank line. The blank line may
+/// be CRLF when an outside editor re-saved the file; it is skipped
+/// as one blank line.
+pub fn section_start(text: &str) -> Option<usize> {
+    let format_at = text.find("# Format:")?;
+    let line_end = text[format_at..].find('\n').map(|i| format_at + i + 1)?;
+    let rest = &text[line_end..];
+    if rest.starts_with("\r\n") {
+        Some(line_end + 2)
+    } else if rest.starts_with('\n') {
+        Some(line_end + 1)
+    } else {
+        Some(line_end)
+    }
+}
+
+fn trailer(text: &str) -> Option<(usize, String)> {
+    let trimmed = text.trim_end_matches(['\n', '\r']);
+    let line_start = trimmed.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line = &trimmed[line_start..];
+    let hex = line.strip_prefix("# Entries-FNV1a:")?.trim();
+    if hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some((line_start, hex.to_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Verify a backup's integrity trailer: the hash over the entries
+/// section, plus the parsed entry count against the header count.
+pub fn integrity(text: &str) -> Integrity {
+    let Some((trailer_start, expected)) = trailer(text) else {
+        return Integrity::NoTrailer;
+    };
+    let Some(start) = section_start(text) else {
+        return Integrity::Invalid;
+    };
+    if start > trailer_start {
+        return Integrity::Invalid;
+    }
+    let section = &text[start..trailer_start];
+    if fnv1a_hex(section.as_bytes()) != expected {
+        return Integrity::Invalid;
+    }
+    if let Some(total) = total_notes(text)
+        && parse(section).len() != total
+    {
+        return Integrity::Invalid;
+    }
+    Integrity::Valid
+}
+
+/// Remove exactly the framing the writer puts around a body: one
+/// leading newline and two trailing newlines, counted, not
+/// trimmed, so blank lines belonging to the note survive.
+pub fn strip_framing(section: &str) -> &str {
+    let mut out = section;
+    if let Some(rest) = out.strip_prefix("\r\n") {
+        out = rest;
+    } else if let Some(rest) = out.strip_prefix('\n') {
+        out = rest;
+    }
+    for _ in 0..2 {
+        if let Some(rest) = out.strip_suffix("\r\n") {
+            out = rest;
+        } else if let Some(rest) = out.strip_suffix('\n') {
+            out = rest;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// The value of a `KEY: value` part of a `FILE:` header line,
+/// matched without regard to case.
+fn header_value(parts: &[&str], key: &str) -> String {
+    parts
+        .iter()
+        .find(|part| {
+            part.trim_start()
+                .get(..key.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key))
+        })
+        .map(|part| {
+            part.split_once(':')
+                .map(|(_, value)| value.trim().to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// Read a backup into entries. A framed entry is divider, `FILE:`,
+/// `LINES: n`, divider, then exactly n body lines read by count. A
+/// legacy entry has no count line and its body runs to the next
+/// entry. A divider is a line of at least 40 `=` characters.
+pub fn parse(text: &str) -> Vec<BackupEntry> {
+    // (line text without terminator, byte start, byte end with \n)
+    let mut lines: Vec<(&str, usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for line in text.split_inclusive('\n') {
+        let start = cursor;
+        let end = cursor + line.len();
+        lines.push((line.trim_end_matches(['\r', '\n']), start, end));
+        cursor = end;
+    }
+    let is_divider = |line: &str| line.len() >= 40 && line.bytes().all(|b| b == b'=');
+    let is_header = |line: &str| {
+        line.trim_start()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    };
+    let lines_count = |line: &str| -> Option<usize> {
+        let rest = line.trim_start().strip_prefix("LINES:")?.trim();
+        // Digits only: a leading '+' is outside the grammar.
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse::<usize>().ok()
+    };
+
+    // (header, body start, body end); a legacy entry's end is
+    // patched when the next entry starts.
+    let mut raw: Vec<(&str, usize, usize)> = Vec::new();
+    let mut pending_legacy: Option<usize> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (line, start, _) = lines[i];
+        let header = lines.get(i + 1).map(|&(t, _, _)| t);
+        if is_divider(line) && header.is_some_and(is_header) {
+            if let (Some(n), Some(true)) = (
+                lines.get(i + 2).and_then(|&(t, _, _)| lines_count(t)),
+                lines.get(i + 3).map(|&(t, _, _)| is_divider(t)),
+            ) {
+                if let Some(at) = pending_legacy.take() {
+                    raw[at].2 = start;
+                }
+                let body_start = lines[i + 3].2;
+                let body_end = if n == 0 {
+                    body_start
+                } else if i + 4 + n <= lines.len() {
+                    lines[i + 4 + n - 1].2
+                } else {
+                    text.len()
+                };
+                raw.push((header.unwrap_or(""), body_start, body_end));
+                i = (i + 4).saturating_add(n);
+                continue;
+            }
+            if lines.get(i + 2).is_some_and(|&(t, _, _)| is_divider(t)) {
+                if let Some(at) = pending_legacy.take() {
+                    raw[at].2 = start;
+                }
+                let body_start = lines[i + 2].2;
+                raw.push((header.unwrap_or(""), body_start, text.len()));
+                pending_legacy = Some(raw.len() - 1);
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    raw.into_iter()
+        .map(|(header, body_start, body_end)| {
+            let parts: Vec<&str> = header.split('|').collect();
+            let folder = header_value(&parts, "folder:");
+            BackupEntry {
+                header: header.to_string(),
+                file_name: header_value(&parts, "file:"),
+                folder: if folder.eq_ignore_ascii_case("root") {
+                    String::new()
+                } else {
+                    folder
+                },
+                created_at: header_value(&parts, "created:"),
+                modified_at: header_value(&parts, "modified:"),
+                content: strip_framing(&text[body_start..body_end]).to_string(),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// The guard. A rewrite is refused when the scan cannot be trusted:
+// a note failed to read, or the scan holds fewer notes than the
+// last backup minus the deletions the user made since. A stable
+// smaller count across three refusals is accepted as the new
+// baseline, so a lost tally cannot freeze the backup forever.
+// ---------------------------------------------------------------------
+
+/// A refused rewrite: the message to report and, when this refusal
+/// starts a streak, the line to log. Repeats stay silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub message: String,
+    pub log: Option<String>,
+}
+
+/// The backup state the store drives: what changed, what was
+/// deleted, and the guard's memory of the last good count.
+#[derive(Debug, Default)]
+pub struct Guard {
+    generation: u64,
+    flushed_generation: u64,
+    last_change: Option<Instant>,
+    last_written_count: Option<usize>,
+    deletions_since_write: usize,
+    refusal_streak_count: Option<usize>,
+    refusal_streak: u32,
+    load_error_refusal_logged: bool,
+}
+
+impl Guard {
+    pub fn new() -> Guard {
+        Guard::default()
+    }
+
+    /// Something changed; the backup is owed a rewrite.
+    pub fn mark_changed(&mut self) {
+        self.generation += 1;
+        self.last_change = Some(Instant::now());
+    }
+
+    /// Notes legitimately left the library; the next scan may
+    /// shrink by that many without being refused.
+    pub fn mark_changed_with_deletions(&mut self, deleted: usize) {
+        self.mark_changed();
+        self.deletions_since_write = self.deletions_since_write.saturating_add(deleted);
+    }
+
+    /// Is a rewrite owed, and has it settled for two seconds?
+    pub fn due(&self) -> bool {
+        self.generation != self.flushed_generation
+            && self
+                .last_change
+                .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.generation != self.flushed_generation
+    }
+
+    /// The generation a flush is about to rewrite.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Mark that generation flushed; a newer change stays owed.
+    pub fn mark_flushed(&mut self, generation: u64) {
+        if self.flushed_generation < generation {
+            self.flushed_generation = generation;
+        }
+    }
+
+    /// The deletion tally as a flush's scan starts. The write
+    /// subtracts only this snapshot, so a deletion landing
+    /// mid-flush stays tallied for the next floor.
+    pub fn tally_snapshot(&self) -> usize {
+        self.deletions_since_write
+    }
+
+    pub fn deletions_since_write(&self) -> usize {
+        self.deletions_since_write
+    }
+
+    /// The fewest notes the next scan may hold, when a baseline
+    /// exists.
+    pub fn count_floor(&self) -> Option<usize> {
+        self.last_written_count
+            .map(|count| count.saturating_sub(self.deletions_since_write))
+    }
+
+    /// Re-seed the baseline from the backup on disk: its header
+    /// count, or `None` when there is no backup file to protect.
+    pub fn set_baseline(&mut self, count: Option<usize>) {
+        self.last_written_count = count;
+    }
+
+    pub fn baseline(&self) -> Option<usize> {
+        self.last_written_count
+    }
+
+    /// Judge a scan before a rewrite. On success, the writable
+    /// count and an optional log line (the guard healed). On
+    /// refusal, the backup must be left exactly as it is.
+    pub fn check(&mut self, notes: &[Note]) -> Result<(usize, Option<String>), Refusal> {
+        if notes.iter().any(|note| note.load_error.is_some()) {
+            // A load-error refusal breaks any count streak: healing
+            // must never carry across a scan that could not be read.
+            self.refusal_streak_count = None;
+            self.refusal_streak = 0;
+            let log = if self.load_error_refusal_logged {
+                None
+            } else {
+                self.load_error_refusal_logged = true;
+                Some(
+                    "backup rewrite refused: the note scan is degraded (a note could not be read)"
+                        .to_string(),
+                )
+            };
+            return Err(Refusal {
+                message:
+                    "Backup rewrite refused: a note could not be read, so the scan is incomplete."
+                        .to_string(),
+                log,
+            });
+        }
+        let count = writable(notes).len();
+        if let Some(floor) = self.count_floor()
+            && count < floor
+        {
+            if self.refusal_streak_count == Some(count) {
+                self.refusal_streak = self.refusal_streak.saturating_add(1);
+            } else {
+                self.refusal_streak_count = Some(count);
+                self.refusal_streak = 1;
+            }
+            if self.refusal_streak >= 3 {
+                return Ok((
+                    count,
+                    Some(format!(
+                        "backup rewrite: the scan has held at {count} notes across repeated attempts ({floor} expected after known deletions); accepting it as the new baseline"
+                    )),
+                ));
+            }
+            let log = (self.refusal_streak == 1).then(|| {
+                    format!(
+                        "backup rewrite refused: scan found {count} notes, but {floor} were expected after known deletions"
+                    )
+                });
+            return Err(Refusal {
+                message: format!(
+                    "Backup rewrite refused: the scan found {count} notes but {floor} were expected."
+                ),
+                log,
+            });
+        }
+        Ok((count, None))
+    }
+
+    /// Record a landed rewrite of `count` notes: the new baseline,
+    /// the tally dropped by the scan-start snapshot only, and any
+    /// refusal streak ended.
+    pub fn note_written(&mut self, count: usize, tally_at_scan: usize) {
+        self.last_written_count = Some(count);
+        self.deletions_since_write = self.deletions_since_write.saturating_sub(tally_at_scan);
+        self.refusal_streak_count = None;
+        self.refusal_streak = 0;
+        self.load_error_refusal_logged = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::time::Moment;
+
+    pub(crate) fn make_note(file_name: &str, folder: &str, content: &str) -> Note {
+        Note {
+            folder: folder.to_string(),
+            file_name: file_name.to_string(),
+            content: content.to_string(),
+            created_at: "2026-11-16T09:30:00.000Z".to_string(),
+            modified_at: "2026-11-16T10:12:00.000Z".to_string(),
+            created: Moment(0),
+            modified: Moment(0),
+            pinned: false,
+            size_bytes: content.len() as u64,
+            content_hash: fnv1a_hex(content.as_bytes()),
+            load_error: None,
+            name_valid: true,
+            needs_transcode: false,
+            trashed_at: None,
+        }
+    }
+
+    #[test]
+    fn backup_framing_round_trips_exactly() {
+        // The writer emits "\n{content}\n\n", so the reader must strip
+        // exactly one leading and two trailing newlines — otherwise every
+        // restore appends a stray "\n" to the note and the text grows on
+        // every cycle.
+        for content in [
+            "hello",
+            "hello\n",
+            "hello\n\n",
+            "\nleading",
+            "trailing\n",
+            "",
+        ] {
+            let section = format!("\n{content}\n\n");
+            assert_eq!(
+                strip_framing(&section),
+                content,
+                "content {content:?} must survive the round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_entries_ignore_divider_line_inside_body() {
+        // A note body containing a FULL divider line (a Markdown setext
+        // H1 underline is exactly that) must not split the backup — only a
+        // divider followed by a FILE: header and another divider starts a
+        // new entry.
+        let divider = "=".repeat(80);
+        let backup = format!(
+            "# header\n{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nMy heading\n{divider}\nmore body\n\n{divider}\nFILE: b.md | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nsecond body\n\n"
+        );
+        let entries = parse(&backup);
+        assert_eq!(entries.len(), 2, "only the two real entries: {entries:?}");
+        assert!(entries[0].header.contains("FILE: a.md"));
+        assert!(
+            entries[0].content.contains("My heading"),
+            "{:?}",
+            entries[0].content
+        );
+        assert!(
+            entries[0].content.contains(&divider),
+            "{:?}",
+            entries[0].content
+        );
+        assert!(
+            entries[0].content.contains("more body"),
+            "{:?}",
+            entries[0].content
+        );
+        assert!(entries[1].header.contains("FILE: b.md"));
+        assert_eq!(entries[1].content, "second body");
+    }
+
+    #[test]
+    fn backup_section_start_skips_crlf_blank_line() {
+        let lf =
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Format: Plain Markdown with dividers\n\nSECTION";
+        assert_eq!(&lf[section_start(lf).unwrap()..], "SECTION");
+        let crlf = "# FOLIO BACKUP - ATOMIC ALL NOTES\r\n# Format: Plain Markdown with dividers\r\n\r\nSECTION";
+        assert_eq!(&crlf[section_start(crlf).unwrap()..], "SECTION");
+        let bare = "# Format: x\nSECTION";
+        assert_eq!(&bare[section_start(bare).unwrap()..], "SECTION");
+    }
+
+    #[test]
+    fn backup_lines_count_rejects_a_leading_plus() {
+        let divider = "=".repeat(80);
+        let framed = format!(
+            "{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 3\n{divider}\n\nbody\n\n"
+        );
+        let entries = parse(&framed);
+        assert_eq!(entries.len(), 1, "a plain LINES: count frames the entry");
+        assert_eq!(entries[0].content, "body");
+        // "LINES: +3" is outside the digits-only grammar: the entry
+        // must not frame (and the LINES line is not a divider, so it
+        // cannot parse as a legacy entry either).
+        let plus = framed.replace("LINES: 3", "LINES: +3");
+        assert!(
+            parse(&plus).is_empty(),
+            "a leading '+' must not frame the entry"
+        );
+    }
+
+    // The eight frontend backup tests (lib/backup.test.ts), ported
+    // by name, sanitised the way tools/testmap.py does.
+    // Mapping: "backup framing (LINES:) <name>" -> backup_framing_lines_<name>.
+
+    #[test]
+    fn backup_framing_lines_round_trips_plain_notes_byte_for_byte() {
+        let notes = [
+            make_note("a.md", "", "# A\n\nhello"),
+            make_note("b.md", "Work", "plain"),
+        ];
+        let parsed = parse(&render(&notes, "2026-11-16T10:12:00.000Z"));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].file_name, "a.md");
+        assert_eq!(parsed[0].folder, "");
+        assert_eq!(parsed[0].content, "# A\n\nhello");
+        assert_eq!(parsed[1].file_name, "b.md");
+        assert_eq!(parsed[1].folder, "Work");
+        assert_eq!(parsed[1].content, "plain");
+    }
+
+    #[test]
+    fn backup_framing_lines_a_fake_divider_triplet_inside_a_body_stays_body_text() {
+        let divider = "=".repeat(80);
+        let body = format!(
+            "before\n\n{divider}\nFILE: phantom.md | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nafter"
+        );
+        let parsed = parse(&render(
+            &[make_note("real.md", "", &body)],
+            "2026-11-16T10:12:00.000Z",
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, "real.md");
+        assert_eq!(parsed[0].content, body);
+    }
+
+    #[test]
+    fn backup_framing_lines_preserves_leading_and_trailing_blank_lines_of_a_note() {
+        let parsed = parse(&render(
+            &[make_note("blank.md", "", "\n\ntext\n\n")],
+            "2026-11-16T10:12:00.000Z",
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].content, "\n\ntext\n\n");
+    }
+
+    #[test]
+    fn backup_framing_lines_appends_the_fnv_1a_integrity_trailer_over_the_entries_section() {
+        let notes = [
+            make_note("a.md", "", "# A\n\nhello"),
+            make_note("b.md", "Work", "plain"),
+        ];
+        let text = render(&notes, "2026-11-16T10:12:00.000Z");
+        let trailer_line = text.lines().last().unwrap();
+        let hex = trailer_line
+            .strip_prefix("# Entries-FNV1a: ")
+            .expect("the trailer ends the file");
+        assert_eq!(hex.len(), 16);
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        // Independently recompute FNV-1a 64 over the entries section:
+        // the bytes after the header's blank line, up to the trailer.
+        let section_start = text.find("\n\n").unwrap() + 2;
+        let section = &text[section_start..text.len() - trailer_line.len() - 1];
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in section.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(hex, format!("{hash:016x}"));
+        assert_eq!(integrity(&text), Integrity::Valid);
+    }
+
+    #[test]
+    fn backup_framing_lines_excludes_load_error_notes_from_the_file_and_the_count() {
+        let mut broken = make_note("broken.md", "", "");
+        broken.load_error = Some("unreadable".to_string());
+        let text = render(
+            &[make_note("a.md", "", "hello"), broken],
+            "2026-11-16T10:12:00.000Z",
+        );
+        assert!(text.contains("# Total Notes: 1"), "{text}");
+        assert!(!text.contains("broken.md"));
+        assert_eq!(parse(&text).len(), 1);
+    }
+
+    #[test]
+    fn backup_framing_lines_treats_a_lowercase_root_folder_label_as_the_root_like_the_backend() {
+        let divider = "=".repeat(80);
+        let backup = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n\n{divider}\nFILE: old.md | FOLDER: root | CREATED: 2026-01-01T00:00:00.000Z | MODIFIED: 2026-01-01T00:00:00.000Z\nLINES: 3\n{divider}\n\nbody\n\n"
+        );
+        let parsed = parse(&backup);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, "old.md");
+        assert_eq!(parsed[0].folder, "");
+        assert_eq!(parsed[0].content, "body");
+    }
+
+    #[test]
+    fn backup_framing_lines_still_parses_legacy_backups_without_lines() {
+        let divider = "=".repeat(80);
+        let legacy = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n\n{divider}\nFILE: old.md | FOLDER: Root | CREATED: 2026-01-01T00:00:00.000Z | MODIFIED: 2026-01-01T00:00:00.000Z\n{divider}\n\nlegacy body\n\n"
+        );
+        let parsed = parse(&legacy);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, "old.md");
+        assert_eq!(parsed[0].content, "legacy body");
+    }
+
+    #[test]
+    fn backup_framing_lines_strips_a_lone_trailing_newline_like_the_desktop_parser_does() {
+        // The strip removes trailing newlines one at a time, up to
+        // two; a legacy body ending in one lone newline loses it.
+        let divider = "=".repeat(80);
+        let legacy = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n\n{divider}\nFILE: old.md | FOLDER: Root | CREATED: 2026-01-01T00:00:00.000Z | MODIFIED: 2026-01-01T00:00:00.000Z\n{divider}\n\nlegacy body\n"
+        );
+        let parsed = parse(&legacy);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, "old.md");
+        assert_eq!(parsed[0].content, "legacy body");
+    }
+}

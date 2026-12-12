@@ -1,0 +1,2182 @@
+//! The editor column: banners, header bar, tags, formatting toolbar, find
+//! bar, the edit and preview panes, and the footer. Text is laid out a
+//! paragraph at a time with DirectWrite; only rows on screen are laid out
+//! exactly, the rest are estimated so a 1 MB note opens at once.
+
+use std::collections::HashMap;
+
+use crate::app::draw::{ButtonKind, Draw, blend, color, dim};
+use crate::app::render::Hit;
+use crate::app::state::*;
+use crate::model::markdown::{Block, BlockKind, Document, Span};
+use crate::model::search;
+use crate::model::stats;
+use crate::model::theme::Rgb;
+use crate::sys::text::{Direction, Family, Font, Layout, RunStyle, Weight, Wrap};
+use crate::textedit::buffer;
+use crate::ui::geom::Rect;
+use crate::ui::icons::Icon;
+use crate::ui::layout::{self, Group, Scroll, StatusItem};
+use crate::ui::paint::Style;
+
+/// Caches that live across frames: paragraph layouts and the parsed preview.
+#[derive(Default)]
+pub struct EditorCache {
+    pub lines: HashMap<u64, Layout>,
+    pub preview: Option<(String, Document)>,
+    pub images: HashMap<String, Option<crate::app::Picture>>,
+    pub spell: HashMap<String, Vec<(usize, usize)>>,
+    /// Where the editor text stood in the last frame, for clicking.
+    pub text_rect: Rect,
+    pub rows: Vec<(usize, usize, f32, f32)>,
+    pub scroll: f32,
+    pub content_len: usize,
+    /// Preview blocks from the last frame: (source line, top, height).
+    pub preview_blocks: Vec<(usize, f32, f32)>,
+    /// Preview content height from the last frame, for scroll clamping.
+    pub preview_total: f32,
+    /// Counts and tags for the text they were taken from, so the footer
+    /// and the tags row do not walk the whole note every frame.
+    pub stats: Option<NoteStats>,
+}
+
+/// What the footer and the tags row show about a note's text.
+pub struct NoteStats {
+    source: String,
+    pub words: usize,
+    pub characters: usize,
+    pub read_minutes: usize,
+    pub tags: Vec<String>,
+}
+
+impl EditorCache {
+    /// The counts for `content`, worked out again only when it changed.
+    pub fn stats(&mut self, content: &str) -> &NoteStats {
+        let fresh = self.stats.as_ref().is_some_and(|s| s.source == content);
+        if !fresh {
+            self.stats = Some(NoteStats {
+                source: content.to_string(),
+                words: stats::words(content),
+                characters: stats::characters(content),
+                read_minutes: stats::read_minutes(content),
+                tags: stats::tags(content),
+            });
+        }
+        self.stats.as_ref().expect("filled just above")
+    }
+}
+
+fn hash_text(text: &str, extra: u64) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64 ^ extra;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn editor_font(state: &State, zoom: f32) -> Font {
+    let family = match state.settings.editor_font_family.as_str() {
+        "serif" => Family::Serif,
+        "mono" => Family::Mono,
+        _ => Family::Sans,
+    };
+    Font::new(family, state.settings.editor_font_size as f32 * zoom)
+}
+
+/// Draw the whole editor column. Returns the pane rectangles for clicking.
+///
+/// The column is a solved stack: banners (height from measured text),
+/// the clustered command bar, tags, the formatting toolbar, the find
+/// bar, then the panes taking what remains. When height runs short the
+/// optional tags row collapses first, then toolbar wrap rows; the pane
+/// keeps a minimum and never goes negative.
+pub fn draw_editor(
+    draw: &mut Draw,
+    state: &State,
+    column: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    cache: &mut EditorCache,
+    caret_on: bool,
+    spell_ranges: &[(usize, usize)],
+) {
+    draw.painter.clip(column);
+    let pad = draw.z(12.0);
+    let width = (column.width - pad * 2.0).max(0.0);
+    let left = column.left() + pad;
+    let mut y = column.top() + draw.z(10.0);
+    // Banners.
+    for (index, banner) in state.banners.iter().enumerate() {
+        y = draw_banner(draw, banner, index, left, y, width, column, hits);
+    }
+    let Some(note) = state.selected_note() else {
+        draw_no_note(draw, column, hits);
+        draw.painter.unclip();
+        return;
+    };
+    let in_trash = state.scope == Scope::Trash;
+    let session = state.sessions.get(&note.key());
+    let content: &str = session.map_or(note.content.as_str(), |s| s.buffer.text());
+    let tags = cache.stats(content).tags.clone();
+
+    // Solve the stack before drawing any of it.
+    let header_h = draw.z(48.0);
+    let gap = draw.z(10.0);
+    let tags_h = if tags.is_empty() { 0.0 } else { draw.z(30.0) };
+    let tool_rows = toolbar_rows(draw, width);
+    let find_h = if state.find_open {
+        find_bar_height(draw, width)
+    } else {
+        0.0
+    };
+    let pane_min = draw.z(120.0);
+    let fixed = |tags_h: f32, rows: usize| {
+        header_h
+            + gap
+            + tags_h
+            + toolbar_height(draw, rows)
+            + gap
+            + if find_h > 0.0 { find_h + gap } else { 0.0 }
+            + draw.z(12.0)
+    };
+    let available = (column.bottom() - y).max(0.0);
+    // Optional rows collapse first when height is short.
+    let mut show_tags = tags_h > 0.0;
+    if fixed(tags_h, tool_rows) + pane_min > available {
+        show_tags = false;
+    }
+    let mut rows = tool_rows;
+    while rows > 1 && fixed(if show_tags { tags_h } else { 0.0 }, rows) + pane_min > available {
+        rows -= 1;
+    }
+
+    // Command bar.
+    let header = Rect::new(left, y, width, header_h);
+    draw.panel(header);
+    draw_command_bar(draw, state, header, hits, in_trash, session);
+    y = header.bottom() + gap;
+    if show_tags {
+        draw_tags(draw, &tags, Rect::new(left, y, width, draw.z(22.0)));
+        y += tags_h;
+    }
+    // Formatting toolbar: always present so the panes never jump between
+    // Edit/Split/Preview; disabled and faded when not editing.
+    let editing = state.settings.view_mode != "preview" && !in_trash;
+    let bar = Rect::new(left, y, width, toolbar_height(draw, rows));
+    draw_toolbar(draw, bar, rows, editing, hits);
+    y = bar.bottom() + gap;
+    if state.find_open {
+        let bar = Rect::new(left, y, width, find_h);
+        draw.panel(bar);
+        draw_find_bar(draw, state, bar, hits, content);
+        y = bar.bottom() + gap;
+    }
+    // Panes take the rest, solved with a floor of zero.
+    let panes = Rect::new(
+        left,
+        y.min(column.bottom()),
+        width,
+        (column.bottom() - y - draw.z(12.0)).max(0.0),
+    );
+    // Opening another note or switching the view fades the panes in, so
+    // the change reads as one movement rather than a jump.
+    let appear = draw.motion.enter(
+        crate::app::motion::key_of("panes", 0u8),
+        crate::app::motion::key_of(
+            "panes-token",
+            (note.key(), state.settings.view_mode.as_str()),
+        ),
+        crate::app::motion::dur::PANE,
+        0.0,
+        crate::ui::anim::Ease::OutCubic,
+    );
+    let fading = appear < 0.999;
+    if fading {
+        draw.painter.push_opacity(0.25 + 0.75 * appear);
+    }
+    match state.settings.view_mode.as_str() {
+        "preview" => draw_preview_pane(draw, state, panes, hits, cache, content),
+        "split" => {
+            let split_gap = draw.z(12.0);
+            let half = ((panes.width - split_gap) / 2.0).max(0.0);
+            let edit = Rect::new(panes.left(), panes.top(), half, panes.height);
+            let preview = Rect::new(
+                panes.left() + half + split_gap,
+                panes.top(),
+                (panes.width - half - split_gap).max(0.0),
+                panes.height,
+            );
+            draw_edit_pane(
+                draw,
+                state,
+                edit,
+                hits,
+                cache,
+                caret_on,
+                spell_ranges,
+                content,
+            );
+            draw_preview_pane(draw, state, preview, hits, cache, content);
+        }
+        _ => draw_edit_pane(
+            draw,
+            state,
+            panes,
+            hits,
+            cache,
+            caret_on,
+            spell_ranges,
+            content,
+        ),
+    }
+    if fading {
+        draw.painter.pop_layer();
+    }
+    draw.painter.unclip();
+}
+
+/// One banner: buttons sized by their labels, text taking the remaining
+/// width, height from the measured wrapped text. When the buttons would
+/// starve the text they stack under it instead of overlapping.
+fn draw_banner(
+    draw: &mut Draw,
+    banner: &Banner,
+    index: usize,
+    left: f32,
+    y: f32,
+    width: f32,
+    column: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> f32 {
+    let t = draw.theme;
+    let (text, buttons) = banner_text(banner);
+    let font = draw.font(12.0);
+    let btn_h = draw.z(28.0);
+    let btn_gap = draw.z(8.0);
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|label| draw.measure(label, draw.font_weight(12.0, Weight::Semibold)) + draw.z(28.0))
+        .collect();
+    let buttons_w: f32 =
+        widths.iter().sum::<f32>() + btn_gap * widths.len().saturating_sub(1) as f32;
+    let pad = draw.z(14.0);
+    let side_text_w = width - pad * 2.0 - buttons_w - draw.z(16.0);
+    let stacked = side_text_w < draw.z(160.0);
+    let text_w = if stacked {
+        (width - pad * 2.0).max(0.0)
+    } else {
+        side_text_w.max(0.0)
+    };
+    let text_h = draw.measure_paragraph(&text, font, text_w);
+    let content_h = if stacked {
+        text_h + draw.z(10.0) + btn_h
+    } else {
+        text_h.max(btn_h)
+    };
+    let cap = (column.height * 0.4).max(draw.z(48.0));
+    let height = (content_h + draw.z(16.0)).clamp(draw.z(44.0), cap);
+    let rect = Rect::new(left, y, width, height);
+    draw.surface(
+        rect,
+        &Style::dialog(
+            color(t.glass_strong),
+            color(t.danger.fade(0.3)),
+            color(t.glass_highlight),
+            color(t.shadow),
+        ),
+    );
+    draw.painter.clip(rect);
+    let text_rect = Rect::new(
+        rect.left() + pad,
+        rect.top() + draw.z(8.0),
+        text_w,
+        (rect.height - draw.z(16.0)).max(0.0),
+    );
+    draw.paragraph(text_rect, &text, font, t.text);
+    // Buttons: right-aligned on the text row, or a row under the text.
+    let avail_btn = (rect.width - pad * 2.0).max(0.0);
+    let scale = if buttons_w > avail_btn && buttons_w > 0.0 {
+        avail_btn / buttons_w
+    } else {
+        1.0
+    };
+    let mut bx = rect.right() - pad;
+    let by = if stacked {
+        rect.bottom() - draw.z(8.0) - btn_h
+    } else {
+        rect.top() + (rect.height - btn_h) / 2.0
+    };
+    for (bi, label) in buttons.iter().enumerate().rev() {
+        let bw = widths[bi] * scale;
+        bx -= bw;
+        let btn = Rect::new(bx.max(rect.left() + pad), by, bw, btn_h);
+        let _ = draw.button(
+            btn,
+            label,
+            if bi == 0 {
+                ButtonKind::Accent
+            } else {
+                ButtonKind::Ghost
+            },
+            true,
+        );
+        hits.push((btn.intersect(rect), Hit::BannerButton(index, bi)));
+        bx -= btn_gap;
+    }
+    draw.painter.unclip();
+    rect.bottom() + draw.z(10.0)
+}
+
+/// The command bar: one clustered bar, groups by job left to right with
+/// separators — context (folder + pin), view (Edit/Split/Preview pill +
+/// focus), edit (undo, redo, find), note actions (previous versions,
+/// export, trash apart), and the overflow button pinned last because it
+/// is where collapsed actions land. Nothing is spread across dead space
+/// and no lone control sits at the far right.
+///
+/// Collapse order (`layout::command_bar`, shrink first, then collapse):
+/// actions shrink/drop into the overflow first, then edit, then the
+/// folder label shrinks inside context, and the view switch — highest
+/// priority — never collapses. The overflow button itself never
+/// collapses; it is the collapse target.
+fn draw_command_bar(
+    draw: &mut Draw,
+    state: &State,
+    header: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    in_trash: bool,
+    session: Option<&NoteSession>,
+) {
+    let t = draw.theme;
+    let Some(note) = state.selected_note() else {
+        return;
+    };
+    let btn = draw.z(32.0);
+    let in_gap = draw.z(6.0);
+    let bar = Rect::new(
+        header.left() + draw.z(12.0),
+        header.top() + (header.height - btn) / 2.0,
+        (header.width - draw.z(24.0)).max(0.0),
+        btn,
+    );
+    // Full and minimum widths per group, in bar order.
+    let groups = [
+        // Context: folder picker (label shrinks) + pin.
+        Group {
+            full_w: draw.z(150.0) + in_gap + btn,
+            min_w: draw.z(64.0) + in_gap + btn,
+            priority: 3,
+        },
+        // View: pill (segments go icon-only) + focus toggle. The minimum
+        // is small enough that the view switch and the overflow button
+        // both survive at 640 wide, zoom 150.
+        Group {
+            full_w: draw.z(228.0) + in_gap + btn,
+            min_w: draw.z(84.0),
+            priority: 4,
+        },
+        // Edit: undo, redo, find.
+        Group {
+            full_w: 3.0 * btn + 2.0 * in_gap,
+            min_w: 2.0 * btn + in_gap,
+            priority: 2,
+        },
+        // Note actions: versions, export, trash (apart). Buttons that no
+        // longer fit live in the overflow menu.
+        Group {
+            full_w: 3.0 * btn + in_gap + draw.z(12.0),
+            min_w: btn,
+            priority: 1,
+        },
+        // Overflow: pinned, never collapses.
+        Group {
+            full_w: btn,
+            min_w: btn,
+            priority: 5,
+        },
+    ];
+    let rects = layout::command_bar(bar, &groups, draw.z(12.0));
+    // Separators centred in the gap between neighbouring live groups.
+    let live: Vec<Rect> = rects.iter().copied().filter(|r| r.width > 0.0).collect();
+    for pair in live.windows(2) {
+        let x = (pair[0].right() + pair[1].left()) / 2.0;
+        draw.divider_v(x, bar.top() + draw.z(8.0), draw.z(16.0));
+    }
+    let icon_at = |draw: &mut Draw,
+                   hits: &mut Vec<(Rect, Hit)>,
+                   group: Rect,
+                   offset: f32,
+                   icon: Icon,
+                   hit: Hit,
+                   active: bool,
+                   enabled: bool| {
+        let rect = Rect::new(group.left() + offset, group.top(), btn, btn);
+        if rect.right() <= group.right() + 0.5 {
+            draw.icon_button(rect, icon, active, enabled);
+            hits.push((rect, hit));
+        }
+    };
+
+    // Context group.
+    let group = rects[0];
+    if group.width > 0.0 {
+        let folder_w = (group.width - in_gap - btn).max(0.0);
+        let folder_btn = Rect::new(group.left(), group.top(), folder_w, btn);
+        let folder_label = if note.folder.is_empty() {
+            "No folder".to_string()
+        } else {
+            note.folder.clone()
+        };
+        let h = draw.hover("folder-pick", folder_btn, !in_trash);
+        if h > 0.01 {
+            let _ = draw.painter.fill_rounded(
+                folder_btn,
+                draw.z(9.0),
+                color(dim(t.raised.mix(t.text, 0.06), h)),
+            );
+            let _ = draw.painter.stroke_rounded(
+                folder_btn.inset(0.5),
+                draw.z(9.0),
+                1.0,
+                color(dim(t.glass_border, h)),
+            );
+        }
+        let fg = if in_trash { t.muted } else { t.accent_text };
+        draw.icon(
+            Icon::FolderInput,
+            Rect::new(
+                folder_btn.left() + draw.z(8.0),
+                folder_btn.top() + draw.z(8.0),
+                draw.z(16.0),
+                draw.z(16.0),
+            ),
+            fg,
+        );
+        let chevron = folder_w >= draw.z(96.0);
+        let label_w = (folder_w - draw.z(30.0) - if chevron { draw.z(20.0) } else { 0.0 }).max(0.0);
+        draw.label(
+            Rect::new(
+                folder_btn.left() + draw.z(30.0),
+                folder_btn.top(),
+                label_w,
+                folder_btn.height,
+            ),
+            &folder_label,
+            draw.font(12.0),
+            if in_trash { t.muted } else { t.text },
+        );
+        if chevron {
+            draw.icon(
+                Icon::ChevronDown,
+                Rect::new(
+                    folder_btn.right() - draw.z(20.0),
+                    folder_btn.top() + draw.z(9.0),
+                    draw.z(14.0),
+                    draw.z(14.0),
+                ),
+                t.muted,
+            );
+        }
+
+        hits.push((folder_btn, Hit::FolderPick));
+        icon_at(
+            draw,
+            hits,
+            group,
+            folder_w + in_gap,
+            if note.pinned { Icon::Pin } else { Icon::PinOff },
+            Hit::PinToggle,
+            note.pinned,
+            !in_trash,
+        );
+    }
+
+    // View group: pill, then the focus toggle when it still fits (it
+    // drops into the overflow menu before the pill starves).
+    let group = rects[1];
+    if group.width > 0.0 {
+        let focus_w = if group.width >= draw.z(228.0) + in_gap + btn - draw.z(6.0) {
+            in_gap + btn
+        } else {
+            0.0
+        };
+        let pill_w = (group.width - focus_w).max(0.0);
+        let pill = Rect::new(group.left(), group.top(), pill_w, btn);
+        draw.surface(
+            pill,
+            &Style::pill(
+                color(t.glass),
+                color(t.glass_border),
+                color(t.glass_highlight),
+                color(t.shadow),
+            ),
+        );
+        let seg_w = ((pill_w - draw.z(6.0)) / 3.0).max(0.0);
+        let modes = [
+            ("Edit", "edit", Icon::Edit3),
+            ("Split", "split", Icon::Columns),
+            ("Preview", "preview", Icon::Eye),
+        ];
+        let current = modes
+            .iter()
+            .position(|(_, mode, _)| state.settings.view_mode == *mode)
+            .unwrap_or(0);
+        // One highlight that slides between the segments.
+        let slide = draw.spring(
+            crate::app::motion::key_of("view-pill", 0u8),
+            current as f32,
+            crate::app::motion::half::SLIDE,
+        );
+        let (z3, z6) = (draw.z(3.0), draw.z(6.0));
+        let seg_at = |i: f32| {
+            Rect::new(
+                pill.left() + z3 + i * seg_w,
+                pill.top() + z3,
+                seg_w,
+                pill.height - z6,
+            )
+        };
+        let highlight = seg_at(slide);
+        let mut style = Style::accent(
+            color(t.accent),
+            color(t.accent2),
+            color(t.accent.fade(0.7)),
+            color(dim(t.accent, 0.25)),
+            highlight.height / 2.0,
+        );
+        if let Some(shadow) = style.shadows.first_mut() {
+            shadow.dy = draw.z(2.0);
+            shadow.blur = draw.z(8.0);
+        }
+        draw.surface(highlight, &style);
+        for (i, (label, mode, icon)) in modes.into_iter().enumerate() {
+            let seg = seg_at(i as f32);
+            // How much of the highlight sits under this segment, 0..=1.
+            let under = (1.0 - (slide - i as f32).abs()).clamp(0.0, 1.0);
+            let h = draw.hover("view-seg", seg, true);
+            let fg = blend(blend(t.muted, t.text, h), t.on_accent, under);
+            if seg_w >= draw.z(64.0) {
+                let font = draw.font_weight(11.0, Weight::Semibold);
+                let text_w = draw.measure(label, font);
+                let group = draw.z(14.0) + draw.z(6.0) + text_w;
+                let x = seg.left() + ((seg.width - group) / 2.0).max(draw.z(6.0));
+                draw.icon(
+                    icon,
+                    Rect::new(
+                        x,
+                        seg.top() + (seg.height - draw.z(14.0)) / 2.0,
+                        draw.z(14.0),
+                        draw.z(14.0),
+                    ),
+                    fg,
+                );
+                draw.label(
+                    Rect::new(
+                        x + draw.z(20.0),
+                        seg.top(),
+                        text_w.min((seg.right() - x - draw.z(20.0)).max(0.0)),
+                        seg.height,
+                    ),
+                    label,
+                    font,
+                    fg,
+                );
+            } else {
+                // Icon-only segments when the pill has shrunk.
+                draw.icon(
+                    icon,
+                    Rect::new(
+                        seg.left() + (seg.width - draw.z(14.0)) / 2.0,
+                        seg.top() + (seg.height - draw.z(14.0)) / 2.0,
+                        draw.z(14.0),
+                        draw.z(14.0),
+                    ),
+                    fg,
+                );
+            }
+            hits.push((seg, Hit::ViewMode(mode)));
+        }
+        if focus_w > 0.0 {
+            icon_at(
+                draw,
+                hits,
+                group,
+                pill_w + in_gap,
+                if state.focus_mode {
+                    Icon::Minimize
+                } else {
+                    Icon::Maximize
+                },
+                Hit::FocusMode,
+                state.focus_mode,
+                true,
+            );
+        }
+    }
+
+    // Edit group: undo, redo, find at fixed offsets; a button that no
+    // longer fits is dropped (its shortcut still works) rather than
+    // squeezing its neighbours.
+    let group = rects[2];
+    if group.width > 0.0 {
+        let can_undo = session.is_some_and(|s| s.history.can_undo());
+        let can_redo = session.is_some_and(|s| s.history.can_redo());
+        icon_at(
+            draw,
+            hits,
+            group,
+            0.0,
+            Icon::Undo2,
+            Hit::Undo,
+            false,
+            can_undo && !in_trash,
+        );
+        icon_at(
+            draw,
+            hits,
+            group,
+            btn + in_gap,
+            Icon::Redo2,
+            Hit::Redo,
+            false,
+            can_redo && !in_trash,
+        );
+        icon_at(
+            draw,
+            hits,
+            group,
+            2.0 * (btn + in_gap),
+            Icon::Search,
+            Hit::FindOpen,
+            state.find_open,
+            true,
+        );
+    }
+
+    // Note actions: versions, export, then trash apart from the frequent
+    // actions, danger-ghost. Dropped buttons stay in the overflow menu.
+    let group = rects[3];
+    if group.width > 0.0 {
+        icon_at(
+            draw,
+            hits,
+            group,
+            0.0,
+            Icon::History,
+            Hit::Versions,
+            false,
+            true,
+        );
+        // Export stays in place but faded in Trash, where it does not
+        // apply, so the group's buttons never jump.
+        let export_rect = Rect::new(group.left() + btn + in_gap, group.top(), btn, btn);
+        if export_rect.right() <= group.right() + 0.5 {
+            draw.icon_button(export_rect, Icon::Download, false, !in_trash);
+            if !in_trash {
+                hits.push((export_rect, Hit::ExportNote));
+            }
+        }
+        let trash_rect = Rect::new(
+            group.left() + 2.0 * btn + in_gap + draw.z(12.0),
+            group.top(),
+            btn,
+            btn,
+        );
+        if trash_rect.right() <= group.right() + 0.5 {
+            draw.icon_button_tinted(trash_rect, Icon::Trash2, false, true, Some(t.danger));
+            hits.push((trash_rect, Hit::TrashNote));
+        }
+    }
+
+    // Overflow, pinned at the end of the cluster.
+    let group = rects[4];
+    if group.width > 0.0 {
+        icon_at(
+            draw,
+            hits,
+            group,
+            0.0,
+            Icon::MoreHorizontal,
+            Hit::MoreMenu,
+            false,
+            true,
+        );
+    }
+}
+
+/// Tags row: chips measured and clipped to the row, with a `+N` chip for
+/// the tags that do not fit instead of painting past the edge.
+fn draw_tags(draw: &mut Draw, tags: &[String], row: Rect) {
+    let t = draw.theme;
+    draw.label(
+        Rect::new(row.left(), row.top(), draw.z(36.0), row.height),
+        "Tags",
+        draw.font(11.0),
+        t.muted,
+    );
+    let avail_left = row.left() + draw.z(40.0);
+    let avail = (row.right() - avail_left).max(0.0);
+    let gap = draw.z(6.0);
+    let chip_w = |draw: &mut Draw, label: &str| draw.measure(label, draw.mono(11.0)) + draw.z(20.0);
+    let mut placed: Vec<(String, f32)> = Vec::new();
+    let mut used = 0.0;
+    for tag in tags {
+        let label = format!("#{tag}");
+        let w = chip_w(draw, &label);
+        let need = if placed.is_empty() { w } else { gap + w };
+        if used + need > avail {
+            break;
+        }
+        used += need;
+        placed.push((label, w));
+    }
+    let hidden = tags.len() - placed.len();
+    let mut plus: Option<(String, f32)> = None;
+    if hidden > 0 {
+        let mut n = hidden;
+        loop {
+            let label = format!("+{n}");
+            let w = chip_w(draw, &label);
+            let need = if placed.is_empty() { w } else { gap + w };
+            if used + need <= avail {
+                plus = Some((label, w));
+                break;
+            }
+            // Make room by unplacing the last chip; it joins the count.
+            match placed.pop() {
+                Some((_, w)) => {
+                    used -= if placed.is_empty() { w } else { gap + w };
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    if placed.is_empty() && plus.is_none() && avail > draw.z(40.0) {
+        if let Some(tag) = tags.first() {
+            placed.push((format!("#{tag}"), avail));
+        }
+    }
+    draw.painter.clip(row);
+    let mut tx = avail_left;
+    let chips = placed.iter().chain(plus.iter());
+    for (label, w) in chips {
+        let chip = Rect::new(tx, row.top(), *w, row.height);
+        draw.surface(chip, &Style::chip(color(t.glass), color(t.glass_border)));
+        draw.label(
+            Rect::new(
+                chip.left() + draw.z(10.0),
+                chip.top(),
+                (w - draw.z(20.0)).max(0.0),
+                chip.height,
+            ),
+            label,
+            draw.mono(11.0),
+            t.accent_text,
+        );
+        tx += w + gap;
+    }
+    draw.painter.unclip();
+}
+
+const TOOLS: &[Option<Icon>] = &[
+    Some(Icon::Bold),
+    Some(Icon::Italic),
+    Some(Icon::Strikethrough),
+    Some(Icon::Code),
+    None,
+    Some(Icon::Heading1),
+    Some(Icon::Heading2),
+    Some(Icon::Heading3),
+    None,
+    Some(Icon::List),
+    Some(Icon::ListOrdered),
+    Some(Icon::ListChecks),
+    Some(Icon::Quote),
+    Some(Icon::SquareCode),
+    None,
+    Some(Icon::Link2),
+    Some(Icon::Image),
+    Some(Icon::Minus),
+];
+
+/// Rows the formatting toolbar needs at this width: left-clustered,
+/// wrapping by solved rows instead of running off the panel.
+fn toolbar_rows(draw: &Draw, width: f32) -> usize {
+    let inner = (width - draw.z(20.0)).max(0.0);
+    let mut rows = 1usize;
+    let mut x = 0.0;
+    for tool in TOOLS {
+        let w = match tool {
+            None => draw.z(14.0),
+            Some(_) => draw.z(32.0),
+        };
+        if x > 0.0 && x + w > inner {
+            rows += 1;
+            x = 0.0;
+            if tool.is_none() {
+                continue; // no separator at a row start
+            }
+        }
+        x += w;
+    }
+    rows
+}
+
+fn toolbar_height(draw: &Draw, rows: usize) -> f32 {
+    draw.z(12.0) + rows as f32 * draw.z(28.0) + rows.saturating_sub(1) as f32 * draw.z(4.0)
+}
+
+fn draw_toolbar(
+    draw: &mut Draw,
+    bar: Rect,
+    max_rows: usize,
+    editing: bool,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
+    draw.panel(bar);
+    draw.painter.clip(bar);
+    let inner_right = bar.right() - draw.z(10.0);
+    let mut tx = bar.left() + draw.z(10.0);
+    let mut ty = bar.top() + draw.z(6.0);
+    let mut row = 0usize;
+    for (i, tool) in TOOLS.iter().enumerate() {
+        let w = match tool {
+            None => draw.z(14.0),
+            Some(_) => draw.z(32.0),
+        };
+        if tx > bar.left() + draw.z(10.0) && tx + w > inner_right {
+            row += 1;
+            if row >= max_rows {
+                break;
+            }
+            tx = bar.left() + draw.z(10.0);
+            ty += draw.z(32.0);
+            if tool.is_none() {
+                continue;
+            }
+        }
+        match tool {
+            None => {
+                draw.divider_v(tx + draw.z(4.0), ty + draw.z(6.0), draw.z(16.0));
+                tx += draw.z(14.0);
+            }
+            Some(icon) => {
+                let btn = Rect::new(tx, ty, draw.z(28.0), draw.z(28.0));
+                draw.icon_button(btn, *icon, false, editing);
+                if editing {
+                    hits.push((btn, Hit::Toolbar(i)));
+                }
+                tx += draw.z(32.0);
+            }
+        }
+    }
+    draw.painter.unclip();
+}
+
+fn banner_text(banner: &Banner) -> (String, Vec<&'static str>) {
+    match banner {
+        Banner::Health(problems) => (
+            format!("Data folder problem: {}", problems.join(" ")),
+            vec!["Retry"],
+        ),
+        Banner::Draft {
+            title,
+            changed_on_disk,
+            ..
+        } => {
+            let mut text =
+                format!("Unsaved text from a previous session for “{title}” was recovered.");
+            if *changed_on_disk {
+                text.push_str(" The file also changed on disk since then.");
+            }
+            (text, vec!["Restore", "Dismiss"])
+        }
+        Banner::LoadFailed(error) => (format!("Couldn't load notes — {error}"), vec!["Retry"]),
+        Banner::SaveFailed { title, error, .. } => (
+            format!("Couldn't save “{title}” — {error} Your text is kept in the app."),
+            vec!["Retry", "Dismiss"],
+        ),
+    }
+}
+
+fn draw_no_note(draw: &mut Draw, column: Rect, hits: &mut Vec<(Rect, Hit)>) {
+    let t = draw.theme;
+    let text = "Select a note from the left sidebar or click below to start writing. Your first line becomes the note. Everything is autosaved.";
+    // One centred block solved from the column: tile, title, measured
+    // text, button. Clipped to the column so a short window can never
+    // paint it outside.
+    let block_w = (column.width - draw.z(48.0)).clamp(0.0, draw.z(420.0));
+    let text_h = draw.measure_paragraph(text, draw.font(12.0), block_w);
+    let tile_side = draw.z(64.0);
+    let block_h = tile_side
+        + draw.z(18.0)
+        + draw.z(24.0)
+        + draw.z(8.0)
+        + text_h
+        + draw.z(16.0)
+        + draw.z(38.0);
+    let block = Rect::new(
+        column.left() + (column.width - block_w) / 2.0,
+        (column.top() + (column.height - block_h) / 2.0).max(column.top() + draw.z(12.0)),
+        block_w,
+        block_h,
+    );
+    draw.painter.clip(column);
+    let cx = block.left() + block.width / 2.0;
+    let tile = Rect::new(cx - tile_side / 2.0, block.top(), tile_side, tile_side);
+    draw.surface(tile, &Style::chip(color(t.glass), color(t.glass_border)));
+    draw.icon(
+        Icon::Sparkles,
+        Rect::new(
+            tile.left() + draw.z(16.0),
+            tile.top() + draw.z(16.0),
+            draw.z(32.0),
+            draw.z(32.0),
+        ),
+        t.accent_text,
+    );
+    let title = "No Note Selected";
+    let title_font = draw.font_weight(16.0, Weight::Bold);
+    let title_w = draw.measure(title, title_font).min(block.width);
+    draw.label(
+        Rect::new(
+            cx - title_w / 2.0,
+            tile.bottom() + draw.z(18.0),
+            title_w,
+            draw.z(24.0),
+        ),
+        title,
+        title_font,
+        t.text,
+    );
+    let text_rect = Rect::new(
+        block.left(),
+        tile.bottom() + draw.z(50.0),
+        block.width,
+        text_h,
+    );
+    draw.paragraph_centred(text_rect, text, draw.font(12.0), t.muted);
+    let btn_w = (draw.measure("Write a note", draw.font_weight(12.0, Weight::Semibold))
+        + draw.z(48.0))
+    .min(block.width.max(draw.z(120.0)));
+    let btn = Rect::new(
+        cx - btn_w / 2.0,
+        text_rect.bottom() + draw.z(16.0),
+        btn_w,
+        draw.z(38.0),
+    );
+    let _ = draw.button(btn, "Write a note", ButtonKind::Accent, true);
+    let hit_rect = btn.intersect(column);
+    if !hit_rect.is_empty() {
+        hits.push((hit_rect, Hit::NewNote));
+    }
+    draw.painter.unclip();
+}
+
+/// Height the find bar needs at this width. The replace buttons stack
+/// under their field when the field would be starved, so the bar grows
+/// instead of overlapping.
+fn find_bar_height(draw: &Draw, width: f32) -> f32 {
+    if width < draw.z(340.0) {
+        draw.z(122.0)
+    } else {
+        draw.z(84.0)
+    }
+}
+
+fn find_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, focused: bool) {
+    let t = draw.theme;
+    let _ = draw
+        .painter
+        .fill_rounded(rect, draw.z(10.0), color(t.bg.fade(0.4)));
+    let border = if focused { t.ring } else { t.glass_border };
+    let _ = draw
+        .painter
+        .stroke_rounded(rect, draw.z(10.0), 1.0, color(border));
+    let inner = Rect::new(
+        rect.left() + draw.z(10.0),
+        rect.top(),
+        (rect.width - draw.z(20.0)).max(0.0),
+        rect.height,
+    );
+    if text.is_empty() {
+        draw.label(inner, placeholder, draw.font(12.0), t.faint);
+    } else {
+        draw.label(inner, text, draw.font(12.0), t.text);
+    }
+}
+
+fn draw_find_bar(
+    draw: &mut Draw,
+    state: &State,
+    bar: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    content: &str,
+) {
+    let t = draw.theme;
+    let matches = if state.find_query.is_empty() {
+        Vec::new()
+    } else {
+        search::find_ranges(content, &state.find_query)
+    };
+    let total = matches.len();
+    let current = if total == 0 {
+        0
+    } else {
+        state.find_current.min(total - 1) + 1
+    };
+    let counter = format!(
+        "{current} / {total}{}",
+        if total >= 5000 { "+" } else { "" }
+    );
+    draw.painter.clip(bar);
+    let pad = draw.z(12.0);
+    let row_h = draw.z(30.0);
+    let btn = draw.z(30.0);
+    let btn_gap = draw.z(4.0);
+    let inner_w = (bar.width - pad * 2.0).max(0.0);
+    // Row 1: icon, field (remainder), counter, prev/next/close fixed.
+    // When narrow the counter hides first, then the icon; the field
+    // keeps a minimum and buttons drop lowest-priority first.
+    let row1_y = bar.top() + draw.z(8.0);
+    let counter_w = draw.measure(&counter, draw.mono(11.0));
+    let buttons_w = 3.0 * btn + 2.0 * btn_gap;
+    let field_min = draw.z(64.0);
+    let show_counter =
+        inner_w >= draw.z(22.0) + field_min + draw.z(10.0) + counter_w + draw.z(10.0) + buttons_w;
+    let show_icon = inner_w >= draw.z(22.0) + field_min + buttons_w;
+    let icon_w = if show_icon { draw.z(22.0) } else { 0.0 };
+    let counter_slot = if show_counter {
+        counter_w + draw.z(20.0)
+    } else {
+        0.0
+    };
+    let field_w = (inner_w - icon_w - counter_slot - buttons_w).max(field_min.min(inner_w));
+    if show_icon {
+        draw.icon(
+            Icon::Search,
+            Rect::new(
+                bar.left() + pad,
+                row1_y + (row_h - draw.z(14.0)) / 2.0,
+                draw.z(14.0),
+                draw.z(14.0),
+            ),
+            t.muted,
+        );
+    }
+    let field = Rect::new(bar.left() + pad + icon_w, row1_y, field_w, row_h);
+    find_field(
+        draw,
+        field,
+        &state.find_query.clone(),
+        "Find in note…",
+        state.focus == Focus::Find,
+    );
+    if show_counter {
+        draw.label(
+            Rect::new(field.right() + draw.z(10.0), row1_y, counter_w, row_h),
+            &counter,
+            draw.mono(11.0),
+            t.muted,
+        );
+    }
+    // Buttons right-aligned in priority order: close, next, prev. Each
+    // is drawn only while it fits right of the field.
+    let mut bx = bar.right() - pad;
+    for (icon, hit) in [
+        (Icon::X, Hit::FindClose),
+        (Icon::ChevronDown, Hit::FindNext),
+        (Icon::ChevronUp, Hit::FindPrev),
+    ] {
+        let rect = Rect::new(bx - btn, row1_y, btn, btn);
+        if rect.left() < field.right() + draw.z(4.0) {
+            break;
+        }
+        draw.icon_button(rect, icon, false, true);
+        hits.push((rect, hit));
+        bx -= btn + btn_gap;
+    }
+    // Row 2: replace field (remainder) and its two buttons sized by
+    // label; stacked under the field when narrow.
+    let stacked = bar.width < draw.z(340.0);
+    let row2_y = bar.top() + draw.z(46.0);
+    let replace_w =
+        draw.measure("Replace", draw.font_weight(12.0, Weight::Semibold)) + draw.z(28.0);
+    let replace_all_w =
+        draw.measure("Replace All", draw.font_weight(12.0, Weight::Semibold)) + draw.z(28.0);
+    if stacked {
+        let field2 = Rect::new(
+            bar.left() + pad + icon_w,
+            row2_y,
+            (inner_w - icon_w).max(0.0),
+            row_h,
+        );
+        if show_icon {
+            draw.icon(
+                Icon::Replace,
+                Rect::new(
+                    bar.left() + pad,
+                    row2_y + (row_h - draw.z(14.0)) / 2.0,
+                    draw.z(14.0),
+                    draw.z(14.0),
+                ),
+                t.muted,
+            );
+        }
+        find_field(
+            draw,
+            field2,
+            &state.replace_text.clone(),
+            "Replace with…",
+            state.focus == Focus::Replace,
+        );
+        let by = row2_y + row_h + draw.z(8.0);
+        let mut bx = bar.right() - pad;
+        for (label, hit, w) in [
+            ("Replace All", Hit::ReplaceAll, replace_all_w),
+            ("Replace", Hit::ReplaceOne, replace_w),
+        ] {
+            let w = w.min(inner_w);
+            bx -= w;
+            let rect = Rect::new(bx.max(bar.left() + pad), by, w, row_h);
+            let _ = draw.button(rect, label, ButtonKind::Ghost, true);
+            hits.push((rect.intersect(bar), hit));
+            bx -= draw.z(8.0);
+        }
+    } else {
+        if show_icon {
+            draw.icon(
+                Icon::Replace,
+                Rect::new(
+                    bar.left() + pad,
+                    row2_y + (row_h - draw.z(14.0)) / 2.0,
+                    draw.z(14.0),
+                    draw.z(14.0),
+                ),
+                t.muted,
+            );
+        }
+        let buttons_w = replace_w + draw.z(8.0) + replace_all_w;
+        let field2 = Rect::new(
+            bar.left() + pad + icon_w,
+            row2_y,
+            (inner_w - icon_w - draw.z(10.0) - buttons_w).max(0.0),
+            row_h,
+        );
+        find_field(
+            draw,
+            field2,
+            &state.replace_text.clone(),
+            "Replace with…",
+            state.focus == Focus::Replace,
+        );
+        let mut bx = bar.right() - pad;
+        for (label, hit, w) in [
+            ("Replace All", Hit::ReplaceAll, replace_all_w),
+            ("Replace", Hit::ReplaceOne, replace_w),
+        ] {
+            bx -= w;
+            let rect = Rect::new(bx, row2_y, w, row_h);
+            let _ = draw.button(rect, label, ButtonKind::Ghost, true);
+            hits.push((rect, hit));
+            bx -= draw.z(8.0);
+        }
+    }
+    draw.painter.unclip();
+}
+
+/// One laid-out editor line, ready to paint and hit-test.
+pub struct Row {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub top: f32,
+    pub height: f32,
+    pub layout: Option<Layout>,
+}
+
+/// Lay out the visible editor rows for `content` in a pane of `width`.
+/// Returns rows and the total estimated height.
+pub fn editor_rows(
+    draw: &Draw,
+    cache: &mut EditorCache,
+    content: &str,
+    width: f32,
+    font: Font,
+    scroll: f32,
+    viewport: f32,
+) -> (Vec<Row>, f32) {
+    let line_height = font.size * 1.7;
+    let starts = buffer::line_starts(content);
+    let mut rows = Vec::new();
+    let mut y = 0.0f32;
+    for (line, &start) in starts.iter().enumerate() {
+        let end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
+        let text = &content[start..end];
+        // Estimate wrapped rows; exact layout only near the viewport.
+        let est_rows = estimate_rows(text, width, font.size);
+        let est_h = est_rows as f32 * line_height;
+        let visible = y + est_h >= scroll - viewport && y <= scroll + viewport * 2.0;
+        if visible {
+            let key = hash_text(
+                text,
+                (width.to_bits() as u64) << 8 | font.size.to_bits() as u64,
+            );
+            if !cache.lines.contains_key(&key) {
+                if cache.lines.len() > 6000 {
+                    cache.lines.clear();
+                }
+                if let Ok(layout) = draw.text.layout_styled(
+                    text,
+                    font,
+                    width,
+                    Wrap::AtWords,
+                    Direction::of(text),
+                    Some(line_height),
+                    &[],
+                ) {
+                    cache.lines.insert(key, layout);
+                }
+            }
+            let exact_h = cache
+                .lines
+                .get(&key)
+                .map_or(est_h, |l| l.size().1.max(line_height));
+            rows.push(Row {
+                line,
+                start,
+                end,
+                top: y,
+                height: exact_h,
+                layout: None,
+            });
+            // The layout itself is fetched again at paint time from cache.
+            rows.last_mut().unwrap().layout = None;
+            y += exact_h;
+        } else {
+            y += est_h;
+        }
+    }
+    (rows, y)
+}
+
+fn estimate_rows(text: &str, width: f32, font_size: f32) -> usize {
+    if text.is_empty() || width <= 0.0 {
+        return 1;
+    }
+    let mut units = 0.0f32;
+    for ch in text.chars() {
+        units += if (ch as u32) >= 0x1100 { 1.0 } else { 0.52 };
+    }
+    let per_row = (width / (font_size * 0.52)).max(8.0);
+    ((units * 0.52 / per_row).ceil() as usize).max(1)
+}
+
+fn draw_edit_pane(
+    draw: &mut Draw,
+    state: &State,
+    pane: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    cache: &mut EditorCache,
+    caret_on: bool,
+    spell_ranges: &[(usize, usize)],
+    content: &str,
+) {
+    let t = draw.theme;
+    draw.panel(pane);
+    hits.push((pane, Hit::EditorArea));
+    let Some(note) = state.selected_note() else {
+        return;
+    };
+    let session = state.sessions.get(&note.key());
+    let in_trash = state.scope == Scope::Trash;
+    // Banners inside the pane top for trash / load error / transcode.
+    let mut top = pane.top();
+    if in_trash {
+        top = pane_banner(
+            draw,
+            pane,
+            top,
+            "This note is in Trash — it is read-only here.",
+            t.danger,
+        );
+    } else if let Some(error) = session.and_then(|s| s.load_error.clone()) {
+        let text = match error.as_str() {
+            "too_large" => {
+                "This note is too large to open here — it is read-only so the file on disk stays untouched."
+            }
+            "duplicate_name" => {
+                "Another note has this name — this copy is read-only so the file on disk stays untouched."
+            }
+            _ => {
+                "This note could not be read — it is read-only here so the file on disk stays untouched."
+            }
+        };
+        top = pane_banner(draw, pane, top, text, t.danger);
+    } else if session.is_some_and(|s| s.needs_transcode) {
+        let text = "This file uses an older text format. It becomes a standard text file the next time it saves.";
+        let inset = draw.z(32.0).min(pane.width / 4.0);
+        let w = (pane.width - inset * 2.0).max(0.0);
+        let h = draw.measure_paragraph(text, draw.font(11.0), w);
+        draw.paragraph(
+            Rect::new(pane.left() + inset, top + draw.z(6.0), w, h),
+            text,
+            draw.font(11.0),
+            t.muted,
+        );
+        top += h + draw.z(12.0);
+    }
+    if let Some(session) = session {
+        match &session.save {
+            SaveState::Conflict => {
+                top = pane_banner(
+                    draw,
+                    pane,
+                    top,
+                    "This note changed outside Folio. Your edits here are not saved yet. Use the menu to reload, overwrite, or save a copy.",
+                    t.warn,
+                );
+            }
+            SaveState::Orphan => {
+                top = pane_banner(
+                    draw,
+                    pane,
+                    top,
+                    "This note was deleted outside Folio while you were editing it. Your text is still here.",
+                    t.warn,
+                );
+            }
+            _ => {}
+        }
+    }
+    let footer_h = draw.z(28.0).min(pane.height.max(0.0));
+    let body_top = top.min((pane.bottom() - footer_h).max(pane.top()));
+    let body = Rect::new(
+        pane.left(),
+        body_top,
+        pane.width,
+        (pane.bottom() - footer_h - body_top).max(0.0),
+    );
+    let gutter_w = if state.settings.line_numbers {
+        draw.z(52.0).min(body.width * 0.3)
+    } else {
+        0.0
+    };
+    // Side padding shrinks with the pane so split halves stay usable.
+    let side_pad = (body.width / 8.0).clamp(draw.z(12.0), draw.z(32.0));
+    let text_rect = Rect::new(
+        body.left() + gutter_w + side_pad,
+        body.top() + draw.z(24.0).min(body.height / 4.0),
+        (body.width - gutter_w - side_pad * 2.0).max(0.0),
+        (body.height - draw.z(40.0)).max(0.0),
+    );
+    let font = editor_font(state, draw.zoom);
+    let scroll = session.map_or(0.0, |s| s.editor_scroll);
+    let (rows, total_h) = editor_rows(
+        draw,
+        cache,
+        content,
+        text_rect.width,
+        font,
+        scroll,
+        text_rect.height,
+    );
+    cache.text_rect = text_rect;
+    cache.scroll = scroll;
+    cache.content_len = content.len();
+    cache.rows = rows
+        .iter()
+        .map(|r| (r.start, r.end, r.top, r.height))
+        .collect();
+    draw.painter.clip(body);
+    if gutter_w > 0.0 {
+        let gutter = Rect::new(body.left(), body.top(), gutter_w, body.height);
+        let _ = draw.painter.fill(gutter, color(t.bg.fade(0.3)));
+        let _ = draw.painter.fill(
+            Rect::new(gutter.right() - 1.0, gutter.top(), 1.0, gutter.height),
+            color(t.glass_border),
+        );
+    }
+    let selection = session.map(|s| s.buffer.selection()).unwrap_or((0, 0));
+    let caret = session.map_or(0, |s| s.buffer.caret());
+    let find_matches = if state.find_open && !state.find_query.is_empty() {
+        search::find_ranges(content, &state.find_query)
+    } else {
+        Vec::new()
+    };
+    for row in &rows {
+        let row_top = text_rect.top() + row.top - scroll;
+        if row_top + row.height < body.top() || row_top > body.bottom() {
+            continue;
+        }
+        let text = &content[row.start..row.end];
+        let key = hash_text(
+            text,
+            (text_rect.width.to_bits() as u64) << 8 | font.size.to_bits() as u64,
+        );
+        let Some(layout) = cache.lines.get(&key) else {
+            continue;
+        };
+        // Selection and find highlights behind the text.
+        for (range, fill) in highlight_ranges(row, selection, &find_matches, state.find_current) {
+            let start16 = buffer::byte_to_utf16(text, range.0 - row.start) as u32;
+            let len16 = buffer::byte_to_utf16(text, range.1 - row.start) as u32 - start16;
+            if let Ok(rects) = layout.rectangles(start16, len16) {
+                for r in rects {
+                    let rect = Rect::new(
+                        text_rect.left() + r.left,
+                        row_top + r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                    );
+                    let fill = match fill.a {
+                        1 => t.accent.fade(0.45),
+                        _ => t.warn.fade(0.35),
+                    };
+                    let _ = draw.painter.fill_rounded(rect, 2.0, color(fill));
+                }
+            }
+        }
+        if let Ok(brush) = draw.painter.brush(color(t.text)) {
+            let context = draw.painter.context();
+            layout.draw(context, text_rect.left(), row_top, &brush);
+        }
+        // Spell underlines.
+        if state.settings.spell_check && !in_trash {
+            for &(s, e) in spell_ranges {
+                if e <= row.start || s >= row.end {
+                    continue;
+                }
+                let s = s.max(row.start);
+                let e = e.min(row.end);
+                let start16 = buffer::byte_to_utf16(text, s - row.start) as u32;
+                let len16 = buffer::byte_to_utf16(text, e - row.start) as u32 - start16;
+                if let Ok(rects) = layout.rectangles(start16, len16) {
+                    for r in rects {
+                        draw_squiggle(
+                            draw,
+                            text_rect.left() + r.left,
+                            row_top + r.bottom - 2.0,
+                            r.right - r.left,
+                            t.danger,
+                        );
+                    }
+                }
+            }
+        }
+        if gutter_w > 0.0 {
+            let number = (row.line + 1).to_string();
+            let w = draw.measure(&number, draw.mono(11.0));
+            draw.label(
+                Rect::new(
+                    body.left() + gutter_w - w - draw.z(12.0),
+                    row_top,
+                    w,
+                    font.size * 1.7,
+                ),
+                &number,
+                draw.mono(11.0),
+                t.faint,
+            );
+        }
+        // Caret.
+        if caret_on
+            && state.focus == Focus::Editor
+            && !in_trash
+            && caret >= row.start
+            && caret <= row.end
+            && session.is_some_and(|s| !s.read_only())
+        {
+            let pos16 = buffer::byte_to_utf16(text, caret - row.start) as u32;
+            if let Ok(c) = layout.caret(pos16) {
+                let rect = Rect::new(text_rect.left() + c.x - 1.0, row_top + c.top, 2.0, c.height);
+                let _ = draw.painter.fill(rect, color(t.accent_text));
+            }
+        }
+    }
+    if content.is_empty() && !in_trash {
+        draw.label(
+            Rect::new(
+                text_rect.left(),
+                text_rect.top(),
+                text_rect.width,
+                draw.z(24.0),
+            ),
+            "First line is your note… Just start typing.",
+            draw.font(state.settings.editor_font_size as f32),
+            t.faint,
+        );
+    }
+    draw.painter.unclip();
+    scroll_bar(draw, body, scroll, total_h + draw.z(64.0));
+    hits.push((body, Hit::ScrollEditor));
+    let counts = {
+        let stats = cache.stats(content);
+        (stats.words, stats.characters, stats.read_minutes)
+    };
+    draw_footer(draw, state, pane, content, counts, in_trash);
+}
+
+fn highlight_ranges(
+    row: &Row,
+    selection: (usize, usize),
+    find: &[(usize, usize)],
+    current: usize,
+) -> Vec<((usize, usize), Rgb)> {
+    let mut out = Vec::new();
+    let _ = current;
+    if selection.0 < selection.1 && selection.1 > row.start && selection.0 < row.end {
+        out.push((
+            (selection.0.max(row.start), selection.1.min(row.end)),
+            Rgb {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 1,
+            },
+        ));
+    }
+    for &(s, e) in find {
+        if e > row.start && s < row.end {
+            out.push((
+                (s.max(row.start), e.min(row.end)),
+                Rgb {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 2,
+                },
+            ));
+        }
+    }
+    out
+}
+
+fn pane_banner(draw: &mut Draw, pane: Rect, top: f32, text: &str, accent: Rgb) -> f32 {
+    let t = draw.theme;
+    let inset = draw.z(12.0).min(pane.width / 4.0);
+    let width = (pane.width - inset * 2.0).max(0.0);
+    let text_w = (width - draw.z(28.0)).max(0.0);
+    let text_h = draw.measure_paragraph(text, draw.font(12.0), text_w);
+    let height = (text_h + draw.z(16.0)).max(draw.z(38.0));
+    let rect = Rect::new(pane.left() + inset, top + draw.z(10.0), width, height);
+    draw.surface(
+        rect,
+        &Style::dialog(
+            color(t.glass_strong),
+            color(accent.fade(0.35)),
+            color(t.glass_highlight),
+            color(t.shadow),
+        ),
+    );
+    draw.paragraph(
+        Rect::new(
+            rect.left() + draw.z(14.0),
+            rect.top() + draw.z(8.0),
+            text_w,
+            (rect.height - draw.z(16.0)).max(0.0),
+        ),
+        text,
+        draw.font(12.0),
+        t.text,
+    );
+    rect.bottom() + draw.z(6.0)
+}
+
+fn draw_squiggle(draw: &mut Draw, x: f32, y: f32, width: f32, rgb: Rgb) {
+    let step = 4.0;
+    let mut cx = x;
+    let mut up = true;
+    while cx < x + width {
+        let nx = (cx + step).min(x + width);
+        let _ = draw.painter.line(
+            crate::ui::geom::Point::new(cx, if up { y } else { y - 2.0 }),
+            crate::ui::geom::Point::new(nx, if up { y - 2.0 } else { y }),
+            1.2,
+            color(rgb),
+        );
+        cx = nx;
+        up = !up;
+    }
+}
+
+pub fn scroll_bar(draw: &mut Draw, area: Rect, scroll: f32, total: f32) {
+    let region = Scroll::new(area, total, scroll);
+    if !region.scrolls() {
+        return;
+    }
+    let t = draw.theme;
+    let lane = layout::space::SCROLL_LANE * draw.zoom;
+    let thumb = region.thumb(lane, draw.z(30.0));
+    let fill = if draw.hovered(thumb.inflate(draw.z(4.0))) {
+        t.accent.fade(0.6)
+    } else {
+        t.faint.fade(0.45)
+    };
+    let _ = crate::ui::paint::thumb(&mut draw.painter, thumb, color(fill));
+}
+
+fn draw_footer(
+    draw: &mut Draw,
+    state: &State,
+    pane: Rect,
+    content: &str,
+    counts: (usize, usize, usize),
+    in_trash: bool,
+) {
+    let (words, characters, read_minutes) = counts;
+    let t = draw.theme;
+    let footer_h = draw.z(28.0).min(pane.height.max(0.0));
+    let footer = Rect::new(pane.left(), pane.bottom() - footer_h, pane.width, footer_h);
+    draw.painter.clip(pane);
+    let _ = draw.painter.fill(
+        Rect::new(footer.left(), footer.top(), footer.width, 1.0),
+        color(t.border),
+    );
+    let Some(note) = state.selected_note() else {
+        draw.painter.unclip();
+        return;
+    };
+    let session = state.sessions.get(&note.key());
+    let (save_text, save_color) = match session.map(|s| &s.save) {
+        Some(SaveState::Saving) => ("Saving…", t.accent_text),
+        Some(SaveState::Failed(_)) => ("Couldn't save", t.danger),
+        Some(SaveState::Conflict) => ("Not saved — file changed", t.warn),
+        Some(SaveState::Orphan) => ("Not saved — file deleted", t.warn),
+        _ => ("Autosaved", t.ok),
+    };
+    let caret = session.map_or(0, |s| s.buffer.caret());
+    let (line, col) = crate::model::caret::line_col(content, caret);
+    let font_label = match state.settings.editor_font_family.as_str() {
+        "serif" => "Serif",
+        "mono" => "Mono",
+        _ => "System",
+    };
+    // Left group: save state, caret, words, chars, reading time.
+    // Right group: font, format. Hide order when narrow: format first,
+    // then reading time, chars, words, font; save state and caret last.
+    // An item is shown whole or not at all — never cut mid-number.
+    let items: [(String, crate::model::theme::Rgb, u8, bool); 7] = [
+        (save_text.to_string(), save_color, 7, false),
+        (format!("Ln {line}, Col {col}"), t.muted, 6, false),
+        (
+            format!("{words} {}", if words == 1 { "word" } else { "words" }),
+            t.faint,
+            4,
+            false,
+        ),
+        (
+            format!(
+                "{characters} {}",
+                if characters == 1 { "char" } else { "chars" }
+            ),
+            t.faint,
+            3,
+            false,
+        ),
+        (format!("{read_minutes} min read"), t.faint, 2, false),
+        (font_label.to_string(), t.faint, 5, true),
+        (
+            if in_trash { "Read-only" } else { "Markdown" }.to_string(),
+            t.faint,
+            1,
+            true,
+        ),
+    ];
+    let font = draw.mono(10.0);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(text, ..)| draw.measure(text, font))
+        .collect();
+    let gap = draw.z(16.0);
+    let edge = draw.z(16.0);
+    let available = (footer.width - edge * 2.0).max(0.0);
+    let status: Vec<StatusItem> = items
+        .iter()
+        .zip(&widths)
+        .map(|((.., priority, _), width)| StatusItem {
+            width: *width,
+            priority: *priority,
+        })
+        .collect();
+    let visible = layout::status_visible(&status, available, gap);
+    let mut x = footer.left() + edge;
+    for (i, (text, rgb, _, right)) in items.iter().enumerate() {
+        if *right || !visible[i] {
+            continue;
+        }
+        draw.label(
+            Rect::new(x, footer.top(), widths[i], footer.height),
+            text,
+            font,
+            *rgb,
+        );
+        x += widths[i] + gap;
+    }
+    let mut x = footer.right() - edge;
+    for (i, (text, rgb, _, right)) in items.iter().enumerate().rev() {
+        if !*right || !visible[i] {
+            continue;
+        }
+        x -= widths[i];
+        draw.label(
+            Rect::new(x, footer.top(), widths[i], footer.height),
+            text,
+            font,
+            *rgb,
+        );
+        x -= gap;
+    }
+    draw.painter.unclip();
+}
+
+fn draw_preview_pane(
+    draw: &mut Draw,
+    state: &State,
+    pane: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    cache: &mut EditorCache,
+    content: &str,
+) {
+    let t = draw.theme;
+    draw.panel(pane);
+    hits.push((pane, Hit::PreviewArea));
+    let side_pad = (pane.width / 8.0).clamp(draw.z(12.0), draw.z(32.0));
+    let top_pad = draw.z(24.0).min(pane.height / 4.0);
+    let body = Rect::new(
+        pane.left() + side_pad,
+        pane.top() + top_pad,
+        (pane.width - side_pad * 2.0).max(0.0),
+        (pane.height - top_pad * 2.0).max(0.0),
+    );
+    if content.trim().is_empty() {
+        draw.painter.clip(pane);
+        draw.label(
+            Rect::new(body.left(), body.top(), body.width, draw.z(24.0)),
+            "No content yet",
+            draw.font(13.0),
+            t.muted,
+        );
+        draw.painter.unclip();
+        return;
+    }
+    // The parsed preview is reused until the text changes. Comparing the
+    // text is a single memory compare, cheaper than hashing it, and the
+    // document is borrowed out of the cache rather than copied each frame.
+    let (source, document) = match cache.preview.take() {
+        Some((source, document)) if source == content => (source, document),
+        _ => (content.to_string(), crate::model::markdown::parse(content)),
+    };
+    let session = state
+        .selected_note()
+        .and_then(|n| state.sessions.get(&n.key()));
+    let scroll = session.map_or(0.0, |s| s.preview_scroll);
+    let base = state.settings.editor_font_size as f32 * draw.zoom;
+    draw.painter.clip(pane);
+    let mut y = body.top() - scroll;
+    for block in &document.blocks {
+        let height = block_height(draw, block, body.width, base);
+        if y + height >= pane.top() && y <= pane.bottom() {
+            draw_block(
+                draw,
+                state,
+                block,
+                Rect::new(body.left(), y, body.width, height),
+                base,
+                hits,
+                cache,
+            );
+        }
+        y += height;
+    }
+    cache.preview = Some((source, document));
+    draw.painter.unclip();
+    let total = y + scroll - body.top() + top_pad * 2.0;
+    cache.preview_total = total;
+    scroll_bar(draw, pane, scroll, total);
+    hits.push((pane, Hit::ScrollPreview));
+}
+
+fn block_font(block: &Block, base: f32) -> Font {
+    match block.kind {
+        BlockKind::Heading => {
+            let size = match block.level {
+                1 => 28.0,
+                2 => 22.0,
+                3 => 18.0,
+                4 => 16.0,
+                _ => 14.0,
+            };
+            Font::new(Family::Sans, size * base / 14.0).heavy(Weight::Bold)
+        }
+        BlockKind::CodeBlock => Font::new(Family::Mono, base * 0.92),
+        _ => Font::new(Family::Sans, base),
+    }
+}
+
+fn block_text(block: &Block) -> String {
+    block.spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
+    match block.kind {
+        BlockKind::Rule => draw.z(49.0),
+        BlockKind::Paragraph if is_image_block(block) => draw.z(220.0),
+        BlockKind::Table => {
+            let rows = block.children.len().max(1) as f32;
+            rows * base * 2.2 + draw.z(24.0)
+        }
+        BlockKind::List => {
+            block
+                .children
+                .iter()
+                .map(|child| block_height(draw, child, width - draw.z(24.0), base))
+                .sum::<f32>()
+                + draw.z(16.0)
+        }
+        _ => {
+            let font = block_font(block, base);
+            let text = block_text(block);
+            let layout = draw.text.layout_styled(
+                &text,
+                font,
+                width,
+                Wrap::AtWords,
+                Direction::of(&text),
+                Some(font.size * 1.7),
+                &run_styles(block, draw.theme, base),
+            );
+            let h = layout.map_or(font.size * 1.7, |l| l.size().1);
+            h + draw.z(12.0)
+        }
+    }
+}
+
+fn run_styles(block: &Block, theme: &crate::model::theme::Theme, base: f32) -> Vec<RunStyle> {
+    let mut styles = Vec::new();
+    let mut pos = 0u32;
+    for span in &block.spans {
+        let len = span.text.encode_utf16().count() as u32;
+        if len > 0 && (span.bold || span.italic || span.strike || span.code || span.link.is_some())
+        {
+            styles.push(RunStyle {
+                start: pos,
+                len,
+                weight: if span.bold { Some(Weight::Bold) } else { None },
+                italic: span.italic,
+                size: if span.code { Some(base * 0.81) } else { None },
+                family: if span.code { Some(Family::Mono) } else { None },
+                color: Some(color(if span.link.is_some() {
+                    theme.accent_text
+                } else {
+                    theme.text
+                })),
+                underline: span.link.is_some(),
+                strike: span.strike,
+            });
+        }
+        pos += len;
+    }
+    styles
+}
+
+fn draw_block(
+    draw: &mut Draw,
+    state: &State,
+    block: &Block,
+    rect: Rect,
+    base: f32,
+    hits: &mut Vec<(Rect, Hit)>,
+    cache: &mut EditorCache,
+) {
+    let t = draw.theme;
+    match block.kind {
+        BlockKind::Rule => {
+            let _ = draw.painter.fill(
+                Rect::new(rect.left(), rect.top() + draw.z(24.0), rect.width, 1.0),
+                color(t.glass_border),
+            );
+        }
+        BlockKind::Heading => {
+            let font = block_font(block, base);
+            let text = block_text(block);
+            if let Ok(layout) = draw.text.layout_styled(
+                &text,
+                font,
+                rect.width,
+                Wrap::AtWords,
+                Direction::of(&text),
+                Some(font.size * 1.3),
+                &run_styles(block, t, base),
+            ) {
+                if let Ok(brush) = draw.painter.brush(color(t.text)) {
+                    layout.draw(draw.painter.context(), rect.left(), rect.top(), &brush);
+                }
+            }
+            if block.level == 1 {
+                let _ = draw.painter.fill(
+                    Rect::new(rect.left(), rect.bottom() - draw.z(8.0), rect.width, 1.0),
+                    color(t.border),
+                );
+            }
+        }
+        BlockKind::CodeBlock => {
+            let bg = Rect::new(
+                rect.left(),
+                rect.top(),
+                rect.width,
+                rect.height - draw.z(12.0),
+            );
+            draw.surface(bg, &Style::card(color(t.code_bg), color(t.glass_highlight)));
+            let text = block_text(block);
+            let font = block_font(block, base);
+            let mut styles = Vec::new();
+            for (s, e, role) in crate::model::highlight::highlight(&text, &block.code_lang) {
+                let rgb = match role {
+                    crate::model::highlight::Role::Keyword => t.code_keyword,
+                    crate::model::highlight::Role::String => t.code_string,
+                    crate::model::highlight::Role::Number => t.code_number,
+                    crate::model::highlight::Role::Comment => t.code_comment,
+                    crate::model::highlight::Role::Function => t.code_function,
+                };
+                styles.push(RunStyle {
+                    start: buffer::byte_to_utf16(&text, s) as u32,
+                    len: (buffer::byte_to_utf16(&text, e) - buffer::byte_to_utf16(&text, s)) as u32,
+                    weight: None,
+                    italic: false,
+                    size: None,
+                    family: None,
+                    color: Some(color(rgb)),
+                    underline: false,
+                    strike: false,
+                });
+            }
+            if let Ok(layout) = draw.text.layout_styled(
+                &text,
+                font,
+                rect.width - draw.z(36.0),
+                Wrap::Off,
+                Direction::LeftToRight,
+                Some(font.size * 1.6),
+                &styles,
+            ) {
+                if let Ok(brush) = draw.painter.brush(color(t.text)) {
+                    draw.painter.clip(bg);
+                    layout.draw(
+                        draw.painter.context(),
+                        rect.left() + draw.z(18.0),
+                        rect.top() + draw.z(14.0),
+                        &brush,
+                    );
+                    draw.painter.unclip();
+                }
+            }
+        }
+        BlockKind::BlockQuote => {
+            let _ = draw.painter.fill(
+                Rect::new(
+                    rect.left(),
+                    rect.top(),
+                    draw.z(3.0),
+                    rect.height - draw.z(12.0),
+                ),
+                color(t.accent),
+            );
+            let inner = Rect::new(
+                rect.left() + draw.z(19.0),
+                rect.top(),
+                rect.width - draw.z(19.0),
+                rect.height,
+            );
+            draw_spans(draw, block, inner, base, t.muted, true);
+        }
+        BlockKind::List => {
+            let mut y = rect.top() + draw.z(6.0);
+            for (i, child) in block.children.iter().enumerate() {
+                let h = block_height(draw, child, rect.width - draw.z(24.0), base);
+                let marker = if let Some(task) = child.task {
+                    let box_rect = Rect::new(
+                        rect.left() + draw.z(2.0),
+                        y + draw.z(3.0),
+                        draw.z(16.0),
+                        draw.z(16.0),
+                    );
+                    if task.checked {
+                        let _ = draw
+                            .painter
+                            .fill_rounded(box_rect, draw.z(4.0), color(t.accent));
+                        draw.icon(
+                            Icon::Check,
+                            Rect::new(
+                                box_rect.left() + draw.z(2.0),
+                                box_rect.top() + draw.z(2.0),
+                                draw.z(12.0),
+                                draw.z(12.0),
+                            ),
+                            t.on_accent,
+                        );
+                    } else {
+                        let _ =
+                            draw.painter
+                                .stroke_rounded(box_rect, draw.z(4.0), 1.5, color(t.muted));
+                    }
+                    hits.push((box_rect, Hit::Toolbar(1000 + task.index)));
+                    String::new()
+                } else if let Some(start) = block.ordered_start {
+                    format!("{}.", start + i as u64)
+                } else {
+                    "•".to_string()
+                };
+                if !marker.is_empty() {
+                    draw.label(
+                        Rect::new(rect.left(), y, draw.z(22.0), base * 1.7),
+                        &marker,
+                        draw.font_weight(state.settings.editor_font_size as f32, Weight::Semibold),
+                        t.accent_text,
+                    );
+                }
+                draw_block(
+                    draw,
+                    state,
+                    child,
+                    Rect::new(rect.left() + draw.z(24.0), y, rect.width - draw.z(24.0), h),
+                    base,
+                    hits,
+                    cache,
+                );
+                y += h;
+            }
+        }
+        BlockKind::Table => {
+            draw_table(draw, block, rect, base);
+        }
+        BlockKind::Paragraph if is_image_block(block) => {
+            draw_image(draw, state, block, rect, cache);
+        }
+        _ => {
+            draw_spans(draw, block, rect, base, t.muted, false);
+        }
+    }
+}
+
+fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, italic: bool) {
+    let font = Font::new(Family::Sans, base);
+    let text = block_text(block);
+    let mut styles = run_styles(block, draw.theme, base);
+    if italic {
+        styles.push(RunStyle {
+            start: 0,
+            len: text.encode_utf16().count() as u32,
+            weight: None,
+            italic: true,
+            size: None,
+            family: None,
+            color: None,
+            underline: false,
+            strike: false,
+        });
+    }
+    if let Ok(layout) = draw.text.layout_styled(
+        &text,
+        font,
+        rect.width,
+        Wrap::AtWords,
+        Direction::of(&text),
+        Some(base * 1.7),
+        &styles,
+    ) {
+        if let Ok(brush) = draw.painter.brush(color(rgb)) {
+            layout.draw(draw.painter.context(), rect.left(), rect.top(), &brush);
+        }
+    }
+}
+
+fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32) {
+    let t = draw.theme;
+    let rows = &block.children;
+    if rows.is_empty() {
+        return;
+    }
+    let cols = rows
+        .iter()
+        .map(|r| r.children.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let col_w = rect.width / cols as f32;
+    let row_h = base * 2.2;
+    let mut y = rect.top();
+    for (ri, row) in rows.iter().enumerate() {
+        if ri == 0 {
+            let _ = draw
+                .painter
+                .fill(Rect::new(rect.left(), y, rect.width, row_h), color(t.glass));
+        }
+        for (ci, cell) in row.children.iter().enumerate() {
+            let cell_rect = Rect::new(rect.left() + ci as f32 * col_w, y, col_w, row_h);
+            let _ = draw
+                .painter
+                .stroke_rounded(cell_rect, 0.0, 1.0, color(t.glass_border));
+            let text = block_text(cell);
+            draw.label(
+                Rect::new(
+                    cell_rect.left() + draw.z(12.0),
+                    cell_rect.top(),
+                    col_w - draw.z(24.0),
+                    row_h,
+                ),
+                &text,
+                draw.font(state_font_size(base, draw.zoom)),
+                if ri == 0 { t.text } else { t.muted },
+            );
+        }
+        y += row_h;
+    }
+}
+
+fn state_font_size(base: f32, zoom: f32) -> f32 {
+    base / zoom
+}
+
+fn draw_image(draw: &mut Draw, state: &State, block: &Block, rect: Rect, cache: &mut EditorCache) {
+    let t = draw.theme;
+    let span: Option<&Span> = block.spans.first();
+    let image = span.and_then(|s| s.image.clone());
+    let alt = image.as_ref().map_or("", |i| i.alt.as_str()).to_string();
+    let src = image.map(|i| i.src).unwrap_or_default();
+    let picture = cache
+        .images
+        .entry(src.clone())
+        .or_insert_with(|| crate::app::load_preview_image(state, &src));
+    match picture {
+        Some(picture) => {
+            let (w, h) = picture.size();
+            let scale = (rect.width / w as f32).min(1.0);
+            let dest = Rect::new(
+                rect.left(),
+                rect.top(),
+                w as f32 * scale,
+                (h as f32 * scale).min(rect.height - draw.z(12.0)),
+            );
+            picture.draw(draw.painter.context(), dest);
+            let _ = draw
+                .painter
+                .stroke_rounded(dest, draw.z(14.0), 1.0, color(t.glass_border));
+        }
+        None => {
+            if !alt.is_empty() {
+                draw.label(
+                    Rect::new(rect.left(), rect.top(), rect.width, draw.z(22.0)),
+                    &alt,
+                    draw.font(12.0),
+                    t.muted,
+                );
+            }
+        }
+    }
+}
+
+fn is_image_block(block: &Block) -> bool {
+    block.spans.len() == 1 && block.spans[0].image.is_some()
+}

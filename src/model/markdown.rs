@@ -1,0 +1,1977 @@
+//! Markdown into a document tree that cannot hold script.
+//!
+//! 1.1.0 rendered Markdown to HTML (marked, GFM, `breaks: false`)
+//! and sanitised it with DOMPurify. 2.0.0 parses straight into this
+//! tree with pulldown-cmark (tables, task lists, strikethrough) and
+//! applies the same policy to raw HTML in a note: kept tags enter
+//! the tree, unknown tags unwrap to their text, dangerous tags go
+//! with their contents, links keep a strict scheme allowlist, and
+//! images stay offline (raster `data:` and local files only; every
+//! remote image is removed whole). The tree has no node that can
+//! hold script, so script cannot run by construction.
+//!
+//! Every block knows the 1-based source line it starts on (for
+//! split-view scroll sync), headings carry GitHub-style ids with
+//! `-1`/`-2` on repeats, task items are numbered in document order,
+//! and [`task_positions`] gives the exact byte offset of each
+//! task's state character for flipping it in the source.
+
+use std::collections::HashMap;
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    Paragraph,
+    Heading,
+    BlockQuote,
+    CodeBlock,
+    List,
+    Item,
+    Table,
+    TableHead,
+    TableRow,
+    TableCell,
+    Rule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// A live task checkbox on a list item, numbered in document order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TaskState {
+    pub checked: bool,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub src: String,
+    pub alt: String,
+    pub title: String,
+}
+
+/// One run of inline text with its styles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub underline: bool,
+    pub sub: bool,
+    pub sup: bool,
+    pub kbd: bool,
+    pub mark: bool,
+    /// A hard line break (`<br>` or a two-space/`\` ending); `text`
+    /// is empty.
+    pub hard_break: bool,
+    /// The link destination, when the policy kept it.
+    pub link: Option<String>,
+    pub link_title: String,
+    pub image: Option<Image>,
+    /// A kept `hljs-*` class from raw HTML, for code colours.
+    pub class_name: String,
+}
+
+impl Span {
+    fn plain(text: String) -> Span {
+        Span {
+            text,
+            ..Span::default()
+        }
+    }
+    fn same_style(&self, other: &Span) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.text.clear();
+        b.text.clear();
+        a == b
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub spans: Vec<Span>,
+    pub children: Vec<Block>,
+    /// 1-based line in the original content where this block starts.
+    pub source_line: usize,
+    pub task: Option<TaskState>,
+    /// Heading level 1–6; 0 for other blocks.
+    pub level: u8,
+    /// First number of an ordered list; `None` for bullets.
+    pub ordered_start: Option<u64>,
+    /// Fenced-code language label (first word), empty when none.
+    pub code_lang: String,
+    /// Code-block text.
+    pub code: String,
+    /// Table column alignments; a cell carries its own in `[0]`.
+    pub align: Vec<Align>,
+    /// Heading id (GitHub slug, de-duplicated); empty otherwise.
+    pub heading_id: String,
+}
+
+impl Block {
+    fn new(kind: BlockKind, source_line: usize) -> Block {
+        Block {
+            kind,
+            spans: Vec::new(),
+            children: Vec::new(),
+            source_line,
+            task: None,
+            level: 0,
+            ordered_start: None,
+            code_lang: String::new(),
+            code: String::new(),
+            align: Vec::new(),
+            heading_id: String::new(),
+        }
+    }
+
+    /// All inline text of this block and its children, in order.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            if let Some(image) = &span.image {
+                out.push_str(&image.alt);
+            } else {
+                out.push_str(&span.text);
+            }
+        }
+        for child in &self.children {
+            out.push_str(&child.text());
+        }
+        if self.kind == BlockKind::CodeBlock {
+            out.push_str(&self.code);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Document {
+    pub blocks: Vec<Block>,
+    /// Lines the stripped front matter occupied (0 when none).
+    pub front_matter_lines: usize,
+}
+
+impl Document {
+    /// Every task in document order.
+    pub fn tasks(&self) -> Vec<TaskState> {
+        fn walk(blocks: &[Block], out: &mut Vec<TaskState>) {
+            for block in blocks {
+                if let Some(task) = block.task {
+                    out.push(task);
+                }
+                walk(&block.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.blocks, &mut out);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Front matter
+// ---------------------------------------------------------------------------
+
+/// Strip a leading YAML front-matter block; returns the body and how
+/// many lines it occupied. The block only counts when every
+/// non-empty line inside is `key: value` shaped (or it is empty): a
+/// `---` pair around ordinary prose stays body text.
+pub fn strip_front_matter(content: &str) -> (&str, usize) {
+    let Some(rest) = content
+        .strip_prefix("---\r\n")
+        .or_else(|| content.strip_prefix("---\n"))
+    else {
+        return (content, 0);
+    };
+    let body_start = content.len() - rest.len();
+    // Find the first closing --- line (the lazy match of 1.1.0's
+    // regex): preceded by a newline, followed by spaces/tabs and a
+    // newline or the end.
+    let mut search = 0;
+    loop {
+        let Some(found) = rest[search..].find("\n---") else {
+            return (content, 0);
+        };
+        let close = search + found + 1; // at the closing ---
+        let after = &rest[close + 3..];
+        let after_ws = after.trim_start_matches([' ', '\t']);
+        let matched_len = if after_ws.is_empty() {
+            Some(rest.len())
+        } else {
+            after_ws
+                .strip_prefix("\r\n")
+                .or_else(|| after_ws.strip_prefix('\n'))
+                .map(|tail| rest.len() - tail.len())
+        };
+        if let Some(end) = matched_len {
+            let inner = &rest[..search + found];
+            let key_shaped = inner
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| !l.chars().next().is_some_and(char::is_whitespace) && l.contains(':'));
+            if !key_shaped {
+                return (content, 0);
+            }
+            let whole = &content[..body_start + end];
+            return (&content[body_start + end..], whole.matches('\n').count());
+        }
+        search = close + 3;
+        if search >= rest.len() {
+            return (content, 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL policy
+// ---------------------------------------------------------------------------
+
+/// Decode numeric entities, strip control and zero-width characters,
+/// lowercase — the form the policy judges (1.1.0's decodeUrl).
+fn decode_url(value: &str) -> String {
+    let decoded = decode_entities(value, true);
+    decoded
+        .trim()
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{0}'..='\u{20}' | '\u{7f}'..='\u{9f}' | '\u{200b}'..='\u{200d}' | '\u{feff}')
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn has_scheme(v: &str) -> bool {
+    let mut chars = v.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for c in chars {
+        if c == ':' {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Links: https, http, mailto, tel, `#…`, or a relative address.
+/// Everything else (javascript:, data:, vbscript:, …) is dropped.
+pub fn is_safe_href(value: &str) -> bool {
+    let v = decode_url(value);
+    if v.is_empty() {
+        return false;
+    }
+    if v.starts_with("https://")
+        || v.starts_with("http://")
+        || v.starts_with("mailto:")
+        || v.starts_with("tel:")
+        || v.starts_with('#')
+    {
+        return true;
+    }
+    !has_scheme(&v) && !v.starts_with("//")
+}
+
+/// Images: raster `data:` and local files only. Every remote image
+/// is removed whole; nothing is ever fetched. The asset-protocol
+/// URLs the app's own resolver produces count as local.
+pub fn is_safe_img_src(value: &str) -> bool {
+    let v = decode_url(value);
+    if v.is_empty() {
+        return false;
+    }
+    if let Some(rest) = v.strip_prefix("data:") {
+        return [
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+        ]
+        .iter()
+        .any(|kind| {
+            rest.strip_prefix(kind)
+                .is_some_and(|tail| tail.starts_with(';') || tail.starts_with(','))
+        });
+    }
+    if v.starts_with("asset:")
+        || v.starts_with("http://asset.localhost")
+        || v.starts_with("https://asset.localhost")
+    {
+        return true;
+    }
+    if v.starts_with("http://") || v.starts_with("https://") || v.starts_with("//") {
+        return false;
+    }
+    !has_scheme(&v)
+}
+
+fn is_relative_src(src: &str) -> bool {
+    let v = src.trim().to_lowercase();
+    if v.is_empty() || v.starts_with("data:") || v.starts_with("//") || v.starts_with('#') {
+        return false;
+    }
+    !has_scheme(&v)
+}
+
+// ---------------------------------------------------------------------------
+// Entities
+// ---------------------------------------------------------------------------
+
+const NAMED_ENTITIES: &[(&str, &str)] = &[
+    ("amp", "&"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("nbsp", "\u{a0}"),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("hellip", "…"),
+    ("mdash", "—"),
+    ("ndash", "–"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("times", "×"),
+    ("divide", "÷"),
+    ("plusmn", "±"),
+    ("deg", "°"),
+    ("micro", "µ"),
+    ("para", "¶"),
+    ("middot", "·"),
+    ("bull", "•"),
+    ("dagger", "†"),
+    ("Dagger", "‡"),
+    ("permil", "‰"),
+    ("prime", "′"),
+    ("Prime", "″"),
+    ("larr", "←"),
+    ("uarr", "↑"),
+    ("rarr", "→"),
+    ("darr", "↓"),
+    ("harr", "↔"),
+    ("minus", "−"),
+    ("lowast", "∗"),
+    ("radic", "√"),
+    ("infin", "∞"),
+    ("cap", "∩"),
+    ("cup", "∪"),
+    ("ne", "≠"),
+    ("equiv", "≡"),
+    ("le", "≤"),
+    ("ge", "≥"),
+    ("alpha", "α"),
+    ("beta", "β"),
+    ("gamma", "γ"),
+    ("delta", "δ"),
+    ("epsilon", "ε"),
+    ("theta", "θ"),
+    ("lambda", "λ"),
+    ("mu", "μ"),
+    ("pi", "π"),
+    ("sigma", "σ"),
+    ("tau", "τ"),
+    ("phi", "φ"),
+    ("omega", "ω"),
+    ("Alpha", "Α"),
+    ("Beta", "Β"),
+    ("Gamma", "Γ"),
+    ("Delta", "Δ"),
+    ("Theta", "Θ"),
+    ("Lambda", "Λ"),
+    ("Pi", "Π"),
+    ("Sigma", "Σ"),
+    ("Phi", "Φ"),
+    ("Omega", "Ω"),
+    ("eacute", "é"),
+    ("Eacute", "É"),
+    ("agrave", "à"),
+    ("ccedil", "ç"),
+    ("uuml", "ü"),
+    ("ouml", "ö"),
+    ("auml", "ä"),
+    ("szlig", "ß"),
+    ("ntilde", "ñ"),
+    ("iexcl", "¡"),
+    ("iquest", "¿"),
+    ("cent", "¢"),
+    ("pound", "£"),
+    ("yen", "¥"),
+    ("euro", "€"),
+    ("sect", "§"),
+    ("uml", "¨"),
+    ("ordf", "ª"),
+    ("ordm", "º"),
+    ("sup1", "¹"),
+    ("sup2", "²"),
+    ("sup3", "³"),
+    ("frac12", "½"),
+    ("frac14", "¼"),
+    ("frac34", "¾"),
+    ("shy", "\u{ad}"),
+    ("macr", "¯"),
+    ("acute", "´"),
+    ("cedil", "¸"),
+    ("brvbar", "¦"),
+    ("curren", "¤"),
+    ("not", "¬"),
+    ("AMP", "&"),
+    ("LT", "<"),
+    ("GT", ">"),
+    ("QUOT", "\""),
+    ("COPY", "©"),
+    ("REG", "®"),
+];
+
+/// Decode HTML entities. Numeric ones (`&#115;`, `&#x73;`) always;
+/// named ones from the table above when `numeric_only` is false.
+fn decode_entities(text: &str, numeric_only: bool) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let mut consumed = None;
+        if let Some(num) = tail.strip_prefix('#') {
+            let (digits, radix) = match num.strip_prefix(['x', 'X']) {
+                Some(hex) => (
+                    hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count(),
+                    16,
+                ),
+                None => (num.bytes().take_while(|b| b.is_ascii_digit()).count(), 10),
+            };
+            if digits > 0 {
+                let digit_str = if radix == 16 {
+                    &num[1..1 + digits]
+                } else {
+                    &num[..digits]
+                };
+                if let Ok(code) = u32::from_str_radix(digit_str, radix) {
+                    let after = &tail[1 + (tail.len() - num.len()) + digits..];
+                    let semi = usize::from(after.starts_with(';'));
+                    // 1.1.0's decodeUrl clamped into range and used
+                    // fromCharCode; a surrogate or out-of-range code
+                    // becomes the replacement character here.
+                    let c = char::from_u32(code.min(0x10ffff)).unwrap_or('\u{fffd}');
+                    out.push(c);
+                    consumed = Some(1 + (tail.len() - after.len()) + semi);
+                }
+            }
+        } else if !numeric_only && let Some(semi) = tail.find(';') {
+            let name = &tail[..semi];
+            if let Some((_, value)) = NAMED_ENTITIES.iter().find(|(n, _)| *n == name) {
+                out.push_str(value);
+                consumed = Some(1 + semi + 1);
+            }
+        }
+        match consumed {
+            Some(n) => rest = &rest[at + n..],
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Raw HTML sanitiser
+// ---------------------------------------------------------------------------
+
+/// Tags kept in the tree.
+const KEPT_TAGS: &[&str] = &[
+    "p",
+    "br",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "li",
+    "blockquote",
+    "pre",
+    "code",
+    "em",
+    "strong",
+    "a",
+    "img",
+    "hr",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+    "span",
+    "del",
+    "s",
+    "u",
+    "sub",
+    "sup",
+    "kbd",
+    "mark",
+    "input",
+];
+
+/// Tags dropped with their contents.
+const DROP_WITH_CONTENTS: &[&str] = &[
+    "script", "style", "iframe", "object", "embed", "form", "applet", "frame", "frameset", "base",
+    "link", "meta", "title", "noscript", "template", "slot", "portal", "svg", "math", "video",
+    "audio", "button", "select", "textarea", "details", "dialog", "canvas", "map", "area", "aside",
+    "fieldset", "legend", "summary", "source", "track", "bgsound",
+];
+
+const VOID_TAGS: &[&str] = &[
+    "br", "hr", "img", "input", "meta", "link", "base", "area", "embed", "frame", "source",
+    "track", "bgsound", "col", "wbr",
+];
+
+struct HtmlTag {
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    attrs: Vec<(String, String)>,
+    /// Byte length of the whole tag in the source.
+    len: usize,
+}
+
+impl HtmlTag {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn has_attr(&self, name: &str) -> bool {
+        self.attrs.iter().any(|(n, _)| n == name)
+    }
+}
+
+/// Parse one tag at the start of `s` (which starts with `<`).
+/// `None` when it is not a tag — the `<` is literal text.
+fn parse_html_tag(s: &str) -> Option<HtmlTag> {
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    let closing = bytes.get(i) == Some(&b'/');
+    if closing {
+        i += 1;
+    }
+    let name_start = i;
+    while i < s.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    if i == name_start || !bytes[name_start].is_ascii_alphabetic() {
+        return None;
+    }
+    let name = s[name_start..i].to_lowercase();
+    let mut attrs = Vec::new();
+    loop {
+        while i < s.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i) {
+            None => return None,
+            Some(b'>') => {
+                return Some(HtmlTag {
+                    name,
+                    closing,
+                    self_closing: false,
+                    attrs,
+                    len: i + 1,
+                });
+            }
+            Some(b'/') if bytes.get(i + 1) == Some(&b'>') => {
+                return Some(HtmlTag {
+                    name,
+                    closing,
+                    self_closing: true,
+                    attrs,
+                    len: i + 2,
+                });
+            }
+            Some(_) => {
+                if closing {
+                    // Junk in a closing tag: skip to '>'.
+                    let end = s[i..].find('>')?;
+                    return Some(HtmlTag {
+                        name,
+                        closing,
+                        self_closing: false,
+                        attrs,
+                        len: i + end + 1,
+                    });
+                }
+                let attr_start = i;
+                while i < s.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'=' | b'>' | b'/')
+                {
+                    i += 1;
+                }
+                if i == attr_start {
+                    i += 1;
+                    continue;
+                }
+                let attr_name = s[attr_start..i].to_lowercase();
+                while i < s.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let value = if bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                    while i < s.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    match bytes.get(i) {
+                        Some(b'"') | Some(b'\'') => {
+                            let quote = bytes[i];
+                            let value_start = i + 1;
+                            let end = s[value_start..]
+                                .find(quote as char)
+                                .map_or(s.len(), |j| value_start + j);
+                            let v = &s[value_start..end];
+                            i = (end + 1).min(s.len());
+                            v.to_string()
+                        }
+                        _ => {
+                            let value_start = i;
+                            while i < s.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>'
+                            {
+                                i += 1;
+                            }
+                            s[value_start..i].to_string()
+                        }
+                    }
+                } else {
+                    String::new()
+                };
+                attrs.push((attr_name, decode_entities(&value, false)));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InlineStyle {
+    Bold,
+    Italic,
+    Strike,
+    Code(String), // kept class
+    Underline,
+    Sub,
+    Sup,
+    Kbd,
+    Mark,
+    Link(Option<String>, String),
+    SpanClass(String),
+}
+
+fn span_from_styles(text: String, styles: &[InlineStyle]) -> Span {
+    let mut span = Span::plain(text);
+    for style in styles {
+        match style {
+            InlineStyle::Bold => span.bold = true,
+            InlineStyle::Italic => span.italic = true,
+            InlineStyle::Strike => span.strike = true,
+            InlineStyle::Code(class) => {
+                span.code = true;
+                if !class.is_empty() {
+                    span.class_name = class.clone();
+                }
+            }
+            InlineStyle::Underline => span.underline = true,
+            InlineStyle::Sub => span.sub = true,
+            InlineStyle::Sup => span.sup = true,
+            InlineStyle::Kbd => span.kbd = true,
+            InlineStyle::Mark => span.mark = true,
+            InlineStyle::Link(href, title) => {
+                span.link = href.clone();
+                span.link_title = title.clone();
+            }
+            InlineStyle::SpanClass(class) => span.class_name = class.clone(),
+        }
+    }
+    span
+}
+
+/// The class attribute policy: only on code/span, only `hljs`,
+/// `hljs-*` and `language-*` tokens.
+fn kept_class(tag: &HtmlTag) -> String {
+    if tag.name != "code" && tag.name != "span" {
+        return String::new();
+    }
+    let Some(class) = tag.attr("class") else {
+        return String::new();
+    };
+    let tokens: Vec<&str> = class.split_whitespace().collect();
+    let ok = !tokens.is_empty()
+        && tokens.iter().all(|t| {
+            *t == "hljs"
+                || (t.starts_with("hljs-") || t.starts_with("language-"))
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    if ok { tokens.join(" ") } else { String::new() }
+}
+
+struct Frame {
+    block: Block,
+    /// The HTML tag that opened this frame, when from raw HTML.
+    tag: Option<String>,
+    raw_html: String,
+}
+
+impl Frame {
+    fn new(block: Block) -> Frame {
+        Frame {
+            block,
+            tag: None,
+            raw_html: String::new(),
+        }
+    }
+}
+
+/// The tree builder shared by the Markdown walk and the raw-HTML
+/// sanitiser.
+struct Builder {
+    roots: Vec<Block>,
+    stack: Vec<Frame>,
+    styles: Vec<(Option<String>, InlineStyle)>,
+    /// Inside a dropped-with-contents tag: (name, depth).
+    skipping: Option<(String, usize)>,
+    /// Raw author `<input>` becomes a task only through
+    /// [`sanitize_html`]; in a Markdown note it is always dropped,
+    /// so it can never shift the real tasks' indices.
+    allow_task_inputs: bool,
+    task_count: usize,
+}
+
+impl Builder {
+    fn new(allow_task_inputs: bool) -> Builder {
+        Builder {
+            roots: Vec::new(),
+            stack: Vec::new(),
+            styles: Vec::new(),
+            skipping: None,
+            allow_task_inputs,
+            task_count: 0,
+        }
+    }
+
+    fn push_block(&mut self, block: Block, tag: Option<String>) {
+        self.stack.push(Frame {
+            block,
+            tag,
+            raw_html: String::new(),
+        });
+    }
+
+    fn append_block(&mut self, block: Block) {
+        match self.stack.last_mut() {
+            Some(frame) => frame.block.children.push(block),
+            None => self.roots.push(block),
+        }
+    }
+
+    fn pop_block(&mut self) {
+        if let Some(frame) = self.stack.pop() {
+            self.append_block(frame.block);
+        }
+    }
+
+    /// Pop frames up to and including the nearest one matching
+    /// `pred`; false when there is none.
+    fn pop_until(&mut self, pred: impl Fn(&Frame) -> bool) -> bool {
+        let Some(at) = self.stack.iter().rposition(pred) else {
+            return false;
+        };
+        while self.stack.len() > at {
+            self.pop_block();
+        }
+        true
+    }
+
+    fn current_styles(&self) -> Vec<InlineStyle> {
+        self.styles.iter().map(|(_, s)| s.clone()).collect()
+    }
+
+    fn add_span(&mut self, span: Span, source_line: usize) {
+        if span.text.is_empty() && span.image.is_none() && !span.hard_break {
+            return;
+        }
+        // Text with no open block gets a paragraph of its own;
+        // whitespace between blocks does not.
+        if self.stack.is_empty() {
+            if span.text.trim().is_empty() && span.image.is_none() {
+                return;
+            }
+            self.push_block(Block::new(BlockKind::Paragraph, source_line), None);
+        }
+        // Inside a code block, text is code, not spans.
+        if let Some(frame) = self.stack.last_mut()
+            && frame.block.kind == BlockKind::CodeBlock
+        {
+            frame.block.code.push_str(&span.text);
+            return;
+        }
+        let frame = self.stack.last_mut().expect("a frame exists");
+        if let Some(last) = frame.block.spans.last_mut()
+            && last.same_style(&span)
+            && !span.hard_break
+            && !last.hard_break
+        {
+            last.text.push_str(&span.text);
+            return;
+        }
+        frame.block.spans.push(span);
+    }
+
+    fn add_text(&mut self, text: &str, source_line: usize) {
+        if self.skipping.is_some() || text.is_empty() {
+            return;
+        }
+        let span = span_from_styles(text.to_string(), &self.current_styles());
+        self.add_span(span, source_line);
+    }
+
+    /// Feed one raw-HTML tag through the sanitiser policy.
+    fn html_tag(&mut self, tag: &HtmlTag, source_line: usize) {
+        let name = tag.name.as_str();
+        if let Some((skip_name, depth)) = &mut self.skipping {
+            if name == skip_name {
+                if tag.closing {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        self.skipping = None;
+                    }
+                } else if !tag.self_closing && !VOID_TAGS.contains(&name) {
+                    *depth += 1;
+                }
+            }
+            return;
+        }
+        if DROP_WITH_CONTENTS.contains(&name) {
+            if !tag.closing && !tag.self_closing && !VOID_TAGS.contains(&name) {
+                self.skipping = Some((name.to_string(), 1));
+            }
+            return;
+        }
+        if !KEPT_TAGS.contains(&name) {
+            return; // unwrapped: the text stays
+        }
+        if tag.closing {
+            match name {
+                "strong" | "em" | "del" | "s" | "code" | "u" | "sub" | "sup" | "kbd" | "mark"
+                | "a" | "span" => {
+                    if let Some(at) = self
+                        .styles
+                        .iter()
+                        .rposition(|(t, _)| t.as_deref() == Some(name))
+                    {
+                        self.styles.truncate(at);
+                    }
+                }
+                "br" | "hr" | "img" | "input" => {}
+                _ => {
+                    self.pop_until(|f| f.tag.as_deref() == Some(name));
+                }
+            }
+            return;
+        }
+        match name {
+            "br" => {
+                let mut span = span_from_styles(String::new(), &self.current_styles());
+                span.hard_break = true;
+                self.add_span(span, source_line);
+            }
+            "hr" => {
+                self.close_paragraph();
+                self.append_block(Block::new(BlockKind::Rule, source_line));
+            }
+            "img" => {
+                if let Some(src) = tag.attr("src")
+                    && is_safe_img_src(src)
+                {
+                    let mut span = span_from_styles(String::new(), &self.current_styles());
+                    span.image = Some(Image {
+                        src: src.to_string(),
+                        alt: tag.attr("alt").unwrap_or("").to_string(),
+                        title: tag.attr("title").unwrap_or("").to_string(),
+                    });
+                    self.add_span(span, source_line);
+                }
+                // A remote image is removed whole.
+            }
+            "input" => {
+                // Only a marked task checkbox survives, and only in
+                // the standalone sanitiser.
+                let is_task = self.allow_task_inputs
+                    && tag
+                        .attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+                    && tag.has_attr("disabled");
+                if is_task {
+                    let checked = tag.has_attr("checked");
+                    let index = self.task_count;
+                    self.task_count += 1;
+                    let state = TaskState { checked, index };
+                    match self
+                        .stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.block.kind == BlockKind::Item)
+                    {
+                        Some(frame) => frame.block.task = Some(state),
+                        None => {
+                            let mut item = Block::new(BlockKind::Item, source_line);
+                            item.task = Some(state);
+                            self.append_block(item);
+                        }
+                    }
+                }
+            }
+            "strong" => self.styles.push((Some(name.into()), InlineStyle::Bold)),
+            "em" => self.styles.push((Some(name.into()), InlineStyle::Italic)),
+            "del" | "s" => self.styles.push((Some(name.into()), InlineStyle::Strike)),
+            "code" => {
+                // Inside <pre>, the code class names the language.
+                let class = kept_class(tag);
+                if let Some(frame) = self
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.block.kind == BlockKind::CodeBlock)
+                    && let Some(lang) = class
+                        .split_whitespace()
+                        .find_map(|t| t.strip_prefix("language-"))
+                {
+                    frame.block.code_lang = lang.to_string();
+                }
+                self.styles
+                    .push((Some(name.into()), InlineStyle::Code(class)));
+            }
+            "u" => self
+                .styles
+                .push((Some(name.into()), InlineStyle::Underline)),
+            "sub" => self.styles.push((Some(name.into()), InlineStyle::Sub)),
+            "sup" => self.styles.push((Some(name.into()), InlineStyle::Sup)),
+            "kbd" => self.styles.push((Some(name.into()), InlineStyle::Kbd)),
+            "mark" => self.styles.push((Some(name.into()), InlineStyle::Mark)),
+            "span" => self
+                .styles
+                .push((Some(name.into()), InlineStyle::SpanClass(kept_class(tag)))),
+            "a" => {
+                let href = tag
+                    .attr("href")
+                    .filter(|h| is_safe_href(h))
+                    .map(str::to_string);
+                self.styles.push((
+                    Some(name.into()),
+                    InlineStyle::Link(href, tag.attr("title").unwrap_or("").to_string()),
+                ));
+            }
+            // Block tags.
+            _ => {
+                self.close_paragraph();
+                // A new item/cell/row closes the previous one.
+                match name {
+                    "li" => {
+                        if self
+                            .stack
+                            .last()
+                            .is_some_and(|f| f.block.kind == BlockKind::Item)
+                        {
+                            self.pop_block();
+                        }
+                    }
+                    "td" | "th" => {
+                        if self
+                            .stack
+                            .last()
+                            .is_some_and(|f| f.block.kind == BlockKind::TableCell)
+                        {
+                            self.pop_block();
+                        }
+                    }
+                    "tr" => {
+                        while self.stack.last().is_some_and(|f| {
+                            matches!(f.block.kind, BlockKind::TableCell | BlockKind::TableRow)
+                        }) {
+                            self.pop_block();
+                        }
+                    }
+                    _ => {}
+                }
+                let kind = match name {
+                    "p" => BlockKind::Paragraph,
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => BlockKind::Heading,
+                    "ul" | "ol" => BlockKind::List,
+                    "li" => BlockKind::Item,
+                    "blockquote" => BlockKind::BlockQuote,
+                    "pre" => BlockKind::CodeBlock,
+                    "table" => BlockKind::Table,
+                    "thead" => BlockKind::TableHead,
+                    "tbody" => BlockKind::TableHead,
+                    "tr" => BlockKind::TableRow,
+                    "th" | "td" => BlockKind::TableCell,
+                    _ => BlockKind::Paragraph,
+                };
+                let mut block = Block::new(kind, source_line);
+                if kind == BlockKind::Heading {
+                    block.level = name[1..].parse().unwrap_or(1);
+                    if let Some(id) = tag.attr("id") {
+                        block.heading_id = id.to_string();
+                    }
+                }
+                if name == "ol" {
+                    block.ordered_start = tag
+                        .attr("start")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .or(Some(1));
+                }
+                if kind == BlockKind::TableCell {
+                    block.align = vec![match tag.attr("align") {
+                        Some("left") => Align::Left,
+                        Some("center") => Align::Center,
+                        Some("right") => Align::Right,
+                        _ => Align::None,
+                    }];
+                }
+                self.push_block(block, Some(name.to_string()));
+                if tag.self_closing {
+                    self.pop_block();
+                }
+            }
+        }
+    }
+
+    fn close_paragraph(&mut self) {
+        if self
+            .stack
+            .last()
+            .is_some_and(|f| f.block.kind == BlockKind::Paragraph)
+        {
+            self.pop_block();
+        }
+    }
+
+    fn finish(mut self) -> Vec<Block> {
+        while !self.stack.is_empty() {
+            self.pop_block();
+        }
+        self.roots
+    }
+}
+
+/// Sanitise a raw HTML fragment into blocks under the 1.1.0 policy
+/// (the DOMPurify pass, as a tree). `base_line` is the source line
+/// the fragment starts on.
+#[allow(clippy::manual_strip)] // rest[4..] after the "<!--" check is the point
+fn sanitize_fragment(html: &str, base_line: usize, allow_task_inputs: bool, builder: &mut Builder) {
+    let saved_allow = builder.allow_task_inputs;
+    builder.allow_task_inputs = allow_task_inputs;
+    let mut i = 0;
+    let mut line = base_line;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            let end = rest[4..].find("-->").map_or(html.len(), |j| i + 4 + j + 3);
+            line += html[i..end].matches('\n').count();
+            i = end;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let end = rest.find('>').map_or(html.len(), |j| i + j + 1);
+            line += html[i..end].matches('\n').count();
+            i = end;
+            continue;
+        }
+        if rest.starts_with('<')
+            && let Some(tag) = parse_html_tag(rest)
+        {
+            builder.html_tag(&tag, line);
+            line += html[i..i + tag.len].matches('\n').count();
+            i += tag.len;
+            continue;
+        }
+        // Text up to the next '<'.
+        let end = rest[1..].find('<').map_or(html.len(), |j| i + 1 + j);
+        let text = decode_entities(&html[i..end], false);
+        builder.add_text(&text, line);
+        line += html[i..end].matches('\n').count();
+        i = end;
+    }
+    builder.allow_task_inputs = saved_allow;
+}
+
+/// Sanitise raw HTML into a block tree — the standalone form of the
+/// policy, with marked task checkboxes kept live and indexed.
+pub fn sanitize_html(html: &str) -> Vec<Block> {
+    if html.is_empty() {
+        return Vec::new();
+    }
+    let mut builder = Builder::new(true);
+    sanitize_fragment(html, 1, true, &mut builder);
+    let mut blocks = builder.finish();
+    assign_task_indices(&mut blocks);
+    blocks
+}
+
+fn assign_task_indices(blocks: &mut [Block]) {
+    fn walk(blocks: &mut [Block], next: &mut usize) {
+        for block in blocks {
+            if let Some(task) = &mut block.task {
+                task.index = *next;
+                *next += 1;
+            }
+            walk(&mut block.children, next);
+        }
+    }
+    walk(blocks, &mut 0);
+}
+
+// ---------------------------------------------------------------------------
+// Heading ids
+// ---------------------------------------------------------------------------
+
+/// GitHub slug: lowercase, punctuation removed, spaces to hyphens.
+fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c == ' ' {
+            out.push('-');
+        } else if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn assign_heading_ids(blocks: &mut [Block]) {
+    fn walk(blocks: &mut [Block], counts: &mut HashMap<String, usize>, used: &mut Vec<String>) {
+        for block in blocks {
+            if block.kind == BlockKind::Heading && block.heading_id.is_empty() {
+                let base = slugify(&block.text());
+                let mut n = *counts.get(&base).unwrap_or(&0);
+                let mut candidate = if n == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                };
+                while used.contains(&candidate) {
+                    n += 1;
+                    candidate = format!("{base}-{n}");
+                }
+                counts.insert(base, n + 1);
+                used.push(candidate.clone());
+                block.heading_id = candidate;
+            }
+            walk(&mut block.children, counts, used);
+        }
+    }
+    walk(blocks, &mut HashMap::new(), &mut Vec::new());
+}
+
+// ---------------------------------------------------------------------------
+// Markdown parse
+// ---------------------------------------------------------------------------
+
+fn options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options
+}
+
+/// Parse note Markdown into a document tree.
+pub fn parse(content: &str) -> Document {
+    parse_with_resolver(content, &|src| src.to_string())
+}
+
+/// [`parse`] with a resolver rewriting relative image sources (the
+/// app resolves them against the note's folder; the sanitiser then
+/// judges the result, as in 1.1.0).
+pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String) -> Document {
+    let (body, fm_lines) = strip_front_matter(content);
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(body.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let line_of =
+        |byte: usize| -> usize { fm_lines + line_starts.partition_point(|&start| start <= byte) };
+
+    let mut builder = Builder::new(false);
+    let mut image_collect: Option<(Image, Vec<InlineStyle>)> = None;
+    let parser = Parser::new_ext(body, options()).into_offset_iter();
+    for (event, range) in parser {
+        let source_line = line_of(range.start);
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {
+                    builder.push_block(Block::new(BlockKind::Paragraph, source_line), None)
+                }
+                Tag::Heading { level, .. } => {
+                    let mut block = Block::new(BlockKind::Heading, source_line);
+                    block.level = match level {
+                        HeadingLevel::H1 => 1,
+                        HeadingLevel::H2 => 2,
+                        HeadingLevel::H3 => 3,
+                        HeadingLevel::H4 => 4,
+                        HeadingLevel::H5 => 5,
+                        HeadingLevel::H6 => 6,
+                    };
+                    builder.push_block(block, None);
+                }
+                Tag::BlockQuote(_) => {
+                    builder.push_block(Block::new(BlockKind::BlockQuote, source_line), None)
+                }
+                Tag::CodeBlock(kind) => {
+                    let mut block = Block::new(BlockKind::CodeBlock, source_line);
+                    if let CodeBlockKind::Fenced(info) = kind {
+                        block.code_lang = info.split_whitespace().next().unwrap_or("").to_string();
+                    }
+                    builder.push_block(block, None);
+                }
+                Tag::HtmlBlock => {
+                    // Raw HTML accumulates, then sanitises into
+                    // blocks spliced in place of this frame.
+                    let mut frame = Frame::new(Block::new(BlockKind::Paragraph, source_line));
+                    frame.tag = Some("\0html-block".to_string());
+                    builder.stack.push(frame);
+                }
+                Tag::List(start) => {
+                    let mut block = Block::new(BlockKind::List, source_line);
+                    block.ordered_start = start;
+                    builder.push_block(block, None);
+                }
+                Tag::Item => builder.push_block(Block::new(BlockKind::Item, source_line), None),
+                Tag::Table(alignments) => {
+                    let mut block = Block::new(BlockKind::Table, source_line);
+                    block.align = alignments
+                        .iter()
+                        .map(|a| match a {
+                            pulldown_cmark::Alignment::None => Align::None,
+                            pulldown_cmark::Alignment::Left => Align::Left,
+                            pulldown_cmark::Alignment::Center => Align::Center,
+                            pulldown_cmark::Alignment::Right => Align::Right,
+                        })
+                        .collect();
+                    builder.push_block(block, None);
+                }
+                Tag::TableHead => {
+                    builder.push_block(Block::new(BlockKind::TableHead, source_line), None)
+                }
+                Tag::TableRow => {
+                    builder.push_block(Block::new(BlockKind::TableRow, source_line), None)
+                }
+                Tag::TableCell => {
+                    builder.push_block(Block::new(BlockKind::TableCell, source_line), None)
+                }
+                Tag::Emphasis => builder.styles.push((None, InlineStyle::Italic)),
+                Tag::Strong => builder.styles.push((None, InlineStyle::Bold)),
+                Tag::Strikethrough => builder.styles.push((None, InlineStyle::Strike)),
+                Tag::Link {
+                    dest_url, title, ..
+                } => {
+                    let href = if is_safe_href(&dest_url) {
+                        Some(dest_url.to_string())
+                    } else {
+                        None
+                    };
+                    builder
+                        .styles
+                        .push((None, InlineStyle::Link(href, title.to_string())));
+                }
+                Tag::Image {
+                    dest_url, title, ..
+                } => {
+                    let src = if is_relative_src(&dest_url) {
+                        resolve_image(&dest_url)
+                    } else {
+                        dest_url.to_string()
+                    };
+                    image_collect = Some((
+                        Image {
+                            src,
+                            alt: String::new(),
+                            title: title.to_string(),
+                        },
+                        builder.current_styles(),
+                    ));
+                }
+                _ => {}
+            },
+            Event::End(end) => match end {
+                TagEnd::Paragraph => {
+                    // The paragraph may already have been split by
+                    // inline block HTML; pop up to it if it is open.
+                    if builder
+                        .stack
+                        .iter()
+                        .any(|f| f.block.kind == BlockKind::Paragraph && f.tag.is_none())
+                    {
+                        builder
+                            .pop_until(|f| f.block.kind == BlockKind::Paragraph && f.tag.is_none());
+                    } else {
+                        builder.close_paragraph();
+                    }
+                }
+                TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::CodeBlock
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell => {
+                    builder.pop_block();
+                }
+                TagEnd::HtmlBlock => {
+                    if let Some(frame) = builder.stack.pop() {
+                        let base_line = frame.block.source_line;
+                        sanitize_fragment(&frame.raw_html, base_line, false, &mut builder);
+                    }
+                }
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
+                    builder.styles.pop();
+                }
+                TagEnd::Image => {
+                    if let Some((image, styles)) = image_collect.take()
+                        && is_safe_img_src(&image.src)
+                    {
+                        let mut span = span_from_styles(String::new(), &styles);
+                        span.image = Some(image);
+                        builder.add_span(span, source_line);
+                    }
+                    // A remote image is removed whole.
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if let Some((image, _)) = &mut image_collect {
+                    image.alt.push_str(&text);
+                } else {
+                    builder.add_text(&text, source_line);
+                }
+            }
+            Event::Code(text) => {
+                if let Some((image, _)) = &mut image_collect {
+                    image.alt.push_str(&text);
+                } else if builder.skipping.is_none() {
+                    let mut styles = builder.current_styles();
+                    styles.push(InlineStyle::Code(String::new()));
+                    let span = span_from_styles(text.to_string(), &styles);
+                    builder.add_span(span, source_line);
+                }
+            }
+            Event::Html(html) => {
+                if let Some(frame) = builder.stack.last_mut()
+                    && frame.tag.as_deref() == Some("\0html-block")
+                {
+                    frame.raw_html.push_str(&html);
+                }
+            }
+            Event::InlineHtml(html) => {
+                let trimmed = html.trim();
+                if trimmed.starts_with("<!--") || trimmed.starts_with("<!") {
+                    // Comments and declarations drop.
+                } else if let Some(tag) = parse_html_tag(trimmed) {
+                    builder.html_tag(&tag, source_line);
+                }
+            }
+            Event::SoftBreak => {
+                // breaks: false — a soft newline is a space.
+                if image_collect.is_none() {
+                    builder.add_text(" ", source_line);
+                }
+            }
+            Event::HardBreak => {
+                if image_collect.is_none() && builder.skipping.is_none() {
+                    let mut span = span_from_styles(String::new(), &builder.current_styles());
+                    span.hard_break = true;
+                    builder.add_span(span, source_line);
+                }
+            }
+            Event::Rule => {
+                builder.append_block(Block::new(BlockKind::Rule, source_line));
+            }
+            Event::TaskListMarker(checked) => {
+                let index = builder.task_count;
+                builder.task_count += 1;
+                if let Some(frame) = builder
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.block.kind == BlockKind::Item)
+                {
+                    frame.block.task = Some(TaskState { checked, index });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut blocks = builder.finish();
+    assign_heading_ids(&mut blocks);
+    assign_task_indices(&mut blocks);
+    Document {
+        blocks,
+        front_matter_lines: fm_lines,
+    }
+}
+
+/// The byte offset of each task's state character (`[ ]` / `[x]`),
+/// in document order — found through the same parse, so tasks
+/// inside blockquotes count and look-alikes inside code fences and
+/// front matter do not.
+pub fn task_positions(content: &str) -> Vec<usize> {
+    let (body, _) = strip_front_matter(content);
+    let offset = content.len() - body.len();
+    let mut out = Vec::new();
+    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
+        if let Event::TaskListMarker(_) = event {
+            // The marker range covers the checkbox; the state
+            // character sits one byte after the '['.
+            let slice = &body[range.clone()];
+            let at = slice
+                .find('[')
+                .map(|j| range.start + j + 1)
+                .or_else(|| body[range.start..].find('[').map(|j| range.start + j + 1));
+            if let Some(at) = at {
+                out.push(offset + at);
+            }
+        }
+    }
+    out
+}
+
+/// The Nth task's (position, checked), 1.1.0's findTaskCheckbox.
+pub fn find_task_checkbox(content: &str, index: usize) -> Option<(usize, bool)> {
+    let positions = task_positions(content);
+    let pos = *positions.get(index)?;
+    let checked = matches!(content.as_bytes().get(pos), Some(b'x') | Some(b'X'));
+    Some((pos, checked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ported from markdown.test.ts (42 tests). Name mapping: the
+    // describe prefix and spaces become underscores, "(fixture corpus)" is dropped, "<br>" becomes
+    // "br", "---" becomes "dashes". 1.1.0 asserted on sanitised
+    // HTML; here the same property is asserted on the tree.
+    // data-line anchors are the blocks' source_line.
+
+    fn all_text(blocks: &[Block]) -> String {
+        blocks.iter().map(Block::text).collect()
+    }
+    fn find_tasks(blocks: &[Block]) -> Vec<TaskState> {
+        fn walk(blocks: &[Block], out: &mut Vec<TaskState>) {
+            for b in blocks {
+                if let Some(t) = b.task {
+                    out.push(t);
+                }
+                walk(&b.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(blocks, &mut out);
+        out
+    }
+    fn spans_of(blocks: &[Block]) -> Vec<&Span> {
+        fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Span>) {
+            for b in blocks {
+                out.extend(b.spans.iter());
+                walk(&b.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(blocks, &mut out);
+        out
+    }
+    fn images_of(blocks: &[Block]) -> Vec<&Image> {
+        spans_of(blocks)
+            .iter()
+            .filter_map(|s| s.image.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_keeps_safe_markdown_html_untouched() {
+        let blocks = sanitize_html("<p>Hello <strong>world</strong></p>");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+        assert_eq!(all_text(&blocks), "Hello world");
+        assert!(
+            spans_of(&blocks)
+                .iter()
+                .any(|s| s.bold && s.text == "world")
+        );
+        let blocks = sanitize_html("<h2>Title</h2><ul><li>one</li></ul>");
+        assert_eq!(blocks[0].kind, BlockKind::Heading);
+        assert_eq!(blocks[0].level, 2);
+        assert_eq!(blocks[1].kind, BlockKind::List);
+        assert_eq!(all_text(&blocks), "Titleone");
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_script_style_and_iframe_with_their_contents() {
+        assert_eq!(
+            all_text(&sanitize_html("<p>a</p><script>alert(1)</script>")),
+            "a"
+        );
+        assert_eq!(
+            all_text(&sanitize_html("<style>body{display:none}</style><p>x</p>")),
+            "x"
+        );
+        assert!(sanitize_html("<iframe src=\"https://evil.example\"></iframe>").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_svg_and_math_with_their_contents() {
+        assert!(sanitize_html("<svg><a href=\"https://x\"><text>hi</text></a></svg>").is_empty());
+        assert!(sanitize_html("<math><mi>x</mi></math>").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_forms_and_form_controls_with_their_contents() {
+        assert!(
+            sanitize_html("<form action=\"https://evil.example\"><p>fake</p></form>").is_empty()
+        );
+        assert!(sanitize_html("<input type=\"text\" value=\"x\">").is_empty());
+        assert!(sanitize_html("<button>Click</button>").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_unwraps_unknown_tags_but_keeps_their_text() {
+        let blocks = sanitize_html("<div>keep <section>this</section></div>");
+        assert_eq!(all_text(&blocks), "keep this");
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_strips_event_handlers_styles_and_other_attributes() {
+        let blocks = sanitize_html("<p onclick=\"evil()\" style=\"color:red\">x</p>");
+        assert_eq!(all_text(&blocks), "x");
+        assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+        let blocks = sanitize_html("<strong onmouseover=\"evil()\">y</strong>");
+        assert!(spans_of(&blocks).iter().any(|s| s.bold && s.text == "y"));
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_removes_javascript_hrefs_plain_and_entity_encoded() {
+        for html in [
+            "<a href=\"javascript:alert(1)\">x</a>",
+            "<a href=\"java&#115;cript:alert(1)\">x</a>",
+            "<a href=\"JaVaScRiPt:alert(1)\">x</a>",
+        ] {
+            let blocks = sanitize_html(html);
+            assert_eq!(all_text(&blocks), "x");
+            assert!(spans_of(&blocks).iter().all(|s| s.link.is_none()), "{html}");
+        }
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_removes_other_dangerous_schemes_from_hrefs() {
+        for html in [
+            "<a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a>",
+            "<a href=\"vbscript:msgbox(1)\">x</a>",
+        ] {
+            let blocks = sanitize_html(html);
+            assert!(spans_of(&blocks).iter().all(|s| s.link.is_none()), "{html}");
+        }
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_keeps_https_http_mailto_tel_and_anchor_hrefs_adding_rel()
+     {
+        // No rel in a tree — links open externally by construction.
+        for (html, href) in [
+            (
+                "<a href=\"https://example.com\">x</a>",
+                "https://example.com",
+            ),
+            ("<a href=\"mailto:a@b.c\">m</a>", "mailto:a@b.c"),
+            ("<a href=\"tel:+123\">t</a>", "tel:+123"),
+            ("<a href=\"#part\">a</a>", "#part"),
+        ] {
+            let blocks = sanitize_html(html);
+            assert!(
+                spans_of(&blocks)
+                    .iter()
+                    .any(|s| s.link.as_deref() == Some(href)),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_remote_images_entirely_offline_no_tracking_pixels()
+     {
+        let blocks = sanitize_html("<p>a</p><img src=\"https://evil.example/x.png\" alt=\"x\">");
+        assert_eq!(all_text(&blocks), "a");
+        assert!(images_of(&blocks).is_empty());
+        assert!(sanitize_html("<img src=\"//evil.example/x.png\">").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_keeps_raster_data_images_drops_svg_and_html_data_uris()
+     {
+        let blocks = sanitize_html("<img src=\"data:image/png;base64,iVBOR\" alt=\"dot\">");
+        assert_eq!(images_of(&blocks).len(), 1);
+        assert_eq!(images_of(&blocks)[0].src, "data:image/png;base64,iVBOR");
+        assert!(sanitize_html("<img src=\"data:image/svg+xml;base64,PHN2Zz4=\">").is_empty());
+        assert!(sanitize_html("<img src=\"data:text/html;base64,PHNjcmlwdD4=\">").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_turns_a_marked_task_checkbox_into_a_live_indexed_checkbox()
+     {
+        let blocks = sanitize_html("<ul><li><input type=\"checkbox\" disabled> todo</li></ul>");
+        let tasks = find_tasks(&blocks);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].index, 0);
+        assert!(!tasks[0].checked);
+        assert!(all_text(&blocks).contains("todo"));
+        let blocks = sanitize_html("<input type=\"checkbox\" disabled checked>");
+        let tasks = find_tasks(&blocks);
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].checked);
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_checkboxes_that_are_not_marked_task_items() {
+        assert!(sanitize_html("<input type=\"checkbox\">").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_escapes_text_nodes() {
+        // In a tree the text is just text; nothing to escape.
+        let blocks = sanitize_html("<p>1 < 2 & 3</p>");
+        assert_eq!(all_text(&blocks), "1 < 2 & 3");
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_drops_comments() {
+        assert_eq!(all_text(&sanitize_html("<p>a</p><!-- secret -->")), "a");
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_returns_an_empty_string_for_empty_input() {
+        assert!(sanitize_html("").is_empty());
+    }
+
+    #[test]
+    fn sanitize_markdown_html_dompurify_policy_allows_only_the_revamp_attribute_allowances() {
+        let blocks = sanitize_html("<code class=\"hljs language-js\">x</code>");
+        assert!(
+            spans_of(&blocks)
+                .iter()
+                .any(|s| s.class_name == "hljs language-js")
+        );
+        let blocks = sanitize_html("<span class=\"hljs-keyword\">k</span>");
+        assert!(
+            spans_of(&blocks)
+                .iter()
+                .any(|s| s.class_name == "hljs-keyword")
+        );
+        let blocks = sanitize_html("<code class=\"evil\">x</code>");
+        assert!(spans_of(&blocks).iter().all(|s| s.class_name.is_empty()));
+        let blocks = sanitize_html("<p class=\"hljs\">x</p>");
+        assert!(spans_of(&blocks).iter().all(|s| s.class_name.is_empty()));
+        let blocks = sanitize_html("<h2 id=\"part\">t</h2>");
+        assert_eq!(blocks[0].heading_id, "part");
+        let blocks = sanitize_html("<p id=\"x\">t</p>");
+        assert!(blocks[0].heading_id.is_empty());
+        let blocks = sanitize_html("<ol start=\"3\"><li>x</li></ol>");
+        assert_eq!(blocks[0].ordered_start, Some(3));
+        let blocks = sanitize_html("<table><tr><td align=\"center\">x</td></tr></table>");
+        assert_eq!(blocks[0].children[0].children[0].align, vec![Align::Center]);
+        let blocks = sanitize_html("<table><tr><td align=\"evil\">x</td></tr></table>");
+        assert_eq!(blocks[0].children[0].children[0].align, vec![Align::None]);
+        let blocks =
+            sanitize_html("<p><u>u</u> <sub>s</sub> <sup>p</sup> <kbd>k</kbd> <mark>m</mark></p>");
+        let spans = spans_of(&blocks);
+        assert!(spans.iter().any(|s| s.underline && s.text == "u"));
+        assert!(spans.iter().any(|s| s.sub && s.text == "s"));
+        assert!(spans.iter().any(|s| s.sup && s.text == "p"));
+        assert!(spans.iter().any(|s| s.kbd && s.text == "k"));
+        assert!(spans.iter().any(|s| s.mark && s.text == "m"));
+    }
+
+    #[test]
+    fn render_markdown_renders_gfm_with_heading_ids_and_no_br_for_soft_newlines() {
+        let doc = parse("# Hello World\n\nline one\nline two");
+        assert_eq!(doc.blocks[0].heading_id, "hello-world");
+        let para = &doc.blocks[1];
+        assert_eq!(para.text(), "line one line two");
+        assert!(para.spans.iter().all(|s| !s.hard_break));
+    }
+
+    #[test]
+    fn render_markdown_highlights_fenced_code_with_hljs_classes() {
+        // The tree carries the language; colours come from highlight.
+        let doc = parse("```js\nconst x = 1;\n```");
+        assert_eq!(doc.blocks[0].kind, BlockKind::CodeBlock);
+        assert_eq!(doc.blocks[0].code_lang, "js");
+        assert!(doc.blocks[0].code.contains("const x = 1;"));
+        assert!(!crate::model::highlight::highlight(&doc.blocks[0].code, "js").is_empty());
+    }
+
+    #[test]
+    fn render_markdown_stamps_data_line_anchors_on_block_elements() {
+        let doc = parse("first para\n\nsecond para");
+        assert_eq!(doc.blocks[0].source_line, 1);
+        assert_eq!(doc.blocks[1].source_line, 3);
+    }
+
+    #[test]
+    fn render_markdown_strips_yaml_front_matter_before_parsing() {
+        let doc = parse("---\ntitle: Test\n---\n\n# Real heading");
+        assert!(all_text(&doc.blocks).contains("Real heading"));
+        assert!(!all_text(&doc.blocks).contains("title: Test"));
+        assert_eq!(doc.front_matter_lines, 3);
+        assert_eq!(doc.blocks[0].source_line, 5);
+    }
+
+    // Original: does not strip a --- pair around ordinary prose.
+    #[test]
+    fn render_markdown_does_not_strip_a_dashes_pair_around_ordinary_prose() {
+        let doc = parse("---\njust some prose\n---\n\nafter");
+        assert!(all_text(&doc.blocks).contains("just some prose"));
+        assert!(all_text(&doc.blocks).contains("after"));
+    }
+
+    // Original: strips an empty --- block.
+    #[test]
+    fn render_markdown_strips_an_empty_dashes_block() {
+        let doc = parse("---\n\n---\n\nbody text");
+        assert!(all_text(&doc.blocks).contains("body text"));
+        assert_eq!(doc.front_matter_lines, 3);
+    }
+
+    #[test]
+    fn render_markdown_keeps_the_paragraph_anchor_when_raw_html_sits_between_blocks() {
+        let doc = parse("# Title\n\n<p>raw para</p>\n\nreal para");
+        assert_eq!(doc.blocks[0].kind, BlockKind::Heading);
+        assert_eq!(doc.blocks[0].source_line, 1);
+        assert!(doc.blocks.iter().any(|b| b.text() == "raw para"));
+        let real = doc
+            .blocks
+            .iter()
+            .find(|b| b.text() == "real para")
+            .expect("real para block");
+        assert_eq!(real.source_line, 5);
+    }
+
+    #[test]
+    fn render_markdown_rewrites_relative_image_srcs_through_the_resolver_and_keeps_them() {
+        let doc = parse_with_resolver("![alt](pic.png)", &|src| {
+            format!("asset://localhost/Notes/{src}")
+        });
+        let images = images_of(&doc.blocks);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].src, "asset://localhost/Notes/pic.png");
+    }
+
+    #[test]
+    fn render_markdown_drops_remote_images_even_after_rendering() {
+        let doc = parse("![x](https://evil.example/x.png)");
+        assert!(images_of(&doc.blocks).is_empty());
+        assert!(!all_text(&doc.blocks).contains("evil.example"));
+    }
+
+    #[test]
+    fn render_markdown_renders_task_lists_with_live_indexed_checkboxes() {
+        let doc = parse("- [ ] one\n- [x] two");
+        let tasks = doc.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].index, 0);
+        assert!(!tasks[0].checked);
+        assert_eq!(tasks[1].index, 1);
+        assert!(tasks[1].checked);
+    }
+
+    #[test]
+    fn render_markdown_never_stamps_a_raw_author_html_checkbox_as_a_task() {
+        let doc = parse("- [ ] real\n\n<input type=\"checkbox\" disabled> fake");
+        let tasks = doc.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].index, 0);
+    }
+
+    #[test]
+    fn render_markdown_keeps_data_line_anchors_aligned_when_block_html_splits_a_paragraph() {
+        let doc = parse("intro text <div><ul><li>one</li></ul></div> tail\n\nafter para");
+        assert_eq!(doc.blocks[0].kind, BlockKind::Paragraph);
+        assert_eq!(doc.blocks[0].source_line, 1);
+        assert!(doc.blocks[0].text().contains("intro text"));
+        let after = doc
+            .blocks
+            .iter()
+            .find(|b| b.text() == "after para")
+            .expect("after para block");
+        assert_eq!(after.source_line, 3);
+        assert!(all_text(&doc.blocks).contains("one"));
+    }
+
+    #[test]
+    fn render_markdown_keeps_data_line_anchors_aligned_after_an_html_comment_block() {
+        let doc = parse("<!-- a comment -->\n\nfirst para");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].source_line, 3);
+    }
+
+    #[test]
+    fn render_markdown_does_not_let_author_supplied_data_line_attributes_survive() {
+        // There is no data-line in the tree; source_line is ours.
+        let blocks = sanitize_html("<p data-line=\"99\">x</p>");
+        assert_eq!(blocks[0].source_line, 1);
+        assert_eq!(all_text(&blocks), "x");
+    }
+
+    // The fixture corpus: 1.1.0 pinned byte-identical HTML against a
+    // reference marked instance. The tree port pins the same
+    // content, structure and anchors per fixture.
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_headings() {
+        let doc = parse("# Title\n\n## Section One\n\nbody text");
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[0].heading_id, "title");
+        assert_eq!(doc.blocks[1].heading_id, "section-one");
+        assert_eq!(doc.blocks[1].level, 2);
+        assert_eq!(doc.blocks[2].text(), "body text");
+    }
+
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_tasks() {
+        let doc = parse("- [ ] one\n- [x] two\n\n1. first\n2. second");
+        assert_eq!(doc.tasks().len(), 2);
+        assert_eq!(doc.blocks[1].kind, BlockKind::List);
+        assert_eq!(doc.blocks[1].ordered_start, Some(1));
+        assert_eq!(doc.blocks[1].children.len(), 2);
+    }
+
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_code() {
+        let doc = parse("```js\nconst x = 1;\n```\n\ninline `code` here");
+        assert_eq!(doc.blocks[0].code_lang, "js");
+        assert!(
+            spans_of(&doc.blocks[1..])
+                .iter()
+                .any(|s| s.code && s.text == "code")
+        );
+    }
+
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_table() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(doc.blocks[0].kind, BlockKind::Table);
+        assert_eq!(all_text(&doc.blocks), "AB12");
+    }
+
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_raw_html() {
+        let doc = parse("before\n\n<p>raw para</p>\n\nafter");
+        let texts: Vec<String> = doc.blocks.iter().map(Block::text).collect();
+        assert_eq!(texts, ["before", "raw para", "after"]);
+        assert_eq!(doc.blocks[2].source_line, 5);
+    }
+
+    #[test]
+    fn render_markdown_replicates_md_parse_fixture_corpus_links() {
+        let doc = parse("a [link](https://example.com) and an [anchor](#section-one)");
+        let links: Vec<&str> = spans_of(&doc.blocks)
+            .iter()
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(links, ["https://example.com", "#section-one"]);
+    }
+
+    #[test]
+    fn find_task_checkbox_locates_tasks_in_document_order_including_inside_code_free_lists() {
+        let content = "- [ ] one\n- [x] two\n\ntext\n\n- [ ] three";
+        let (pos, checked) = find_task_checkbox(content, 0).expect("first");
+        assert_eq!(&content[pos..pos + 1], " ");
+        assert!(!checked);
+        let (pos, checked) = find_task_checkbox(content, 1).expect("second");
+        assert_eq!(&content[pos..pos + 1], "x");
+        assert!(checked);
+        let (pos, _) = find_task_checkbox(content, 2).expect("third");
+        assert_eq!(&content[pos - 1..pos + 2], "[ ]");
+    }
+
+    #[test]
+    fn find_task_checkbox_does_not_count_task_looking_lines_inside_fenced_code() {
+        let content = "```\n- [ ] not a task\n```\n\n- [ ] real";
+        let (pos, _) = find_task_checkbox(content, 0).expect("real task");
+        assert!(pos > content.find("real").unwrap() - 10);
+        assert_eq!(find_task_checkbox(content, 1), None);
+    }
+
+    #[test]
+    fn find_task_checkbox_flips_the_real_task_when_a_fenced_copy_of_it_comes_first() {
+        let content = "```\n- [ ] task\n```\n\n- [ ] task";
+        let (pos, checked) = find_task_checkbox(content, 0).expect("real task");
+        assert!(pos > content.rfind("```").unwrap());
+        assert_eq!(&content[pos - 1..pos + 2], "[ ]");
+        assert!(!checked);
+    }
+
+    #[test]
+    fn find_task_checkbox_counts_tasks_inside_blockquotes() {
+        let content = "> - [ ] quoted task";
+        let (pos, _) = find_task_checkbox(content, 0).expect("quoted task");
+        assert_eq!(&content[pos..pos + 1], " ");
+    }
+
+    #[test]
+    fn find_task_checkbox_ignores_task_looking_lines_inside_front_matter_and_offsets_positions() {
+        let content = "---\ntitle: Test\n---\n\n- [ ] real task";
+        let (pos, _) = find_task_checkbox(content, 0).expect("real task");
+        assert_eq!(&content[pos..pos + 1], " ");
+        assert_eq!(pos, content.find("[ ]").unwrap() + 1);
+        assert_eq!(find_task_checkbox(content, 1), None);
+    }
+
+    /// Extra: heading id repeats and table aligns.
+    #[test]
+    fn extra_heading_ids_dedupe_and_table_alignments() {
+        let doc = parse("# Part\n\n# Part\n\n# Part");
+        let ids: Vec<&str> = doc.blocks.iter().map(|b| b.heading_id.as_str()).collect();
+        assert_eq!(ids, ["part", "part-1", "part-2"]);
+        let doc = parse("| A | B | C |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |");
+        assert_eq!(
+            doc.blocks[0].align,
+            vec![Align::Left, Align::Center, Align::Right]
+        );
+    }
+}

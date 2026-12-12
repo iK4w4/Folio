@@ -26,7 +26,8 @@ Reports that matter most:
 - Any way for note content to be lost, corrupted, or overwritten silently
 - Any way for a crafted note file or folder name to make the app read or
   write outside its own folder
-- Any way for rendered Markdown in the preview to run script
+- Any way for a crafted note to make the preview load remote content
+  or act outside the app
 
 ## Verifying a download
 

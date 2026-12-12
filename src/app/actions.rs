@@ -1,0 +1,561 @@
+//! What the window does when a control is used: opening, saving, deleting,
+//! moving, exporting. Every file change goes through the store; this file
+//! keeps the window's state honest around it.
+
+use std::sync::Arc;
+
+use crate::app::state::*;
+use crate::error::{Error, Kind};
+use crate::model::display;
+use crate::model::history::Kind as EditKind;
+use crate::store::Store;
+use crate::sys::shell;
+
+pub struct Actions<'a> {
+    pub state: &'a mut State,
+    pub store: &'a Arc<Store>,
+}
+
+impl<'a> Actions<'a> {
+    pub fn notice(&mut self, title: &str, error: &Error) {
+        self.state.dialog = Some(Dialog::Notice {
+            title: title.to_string(),
+            message: plain_error(error),
+        });
+    }
+
+    /// Reload notes, trash and folders from disk, keeping the selection
+    /// where it still exists.
+    pub fn refresh(&mut self) {
+        match self.store.scan_notes() {
+            Ok(notes) => {
+                self.state.notes = notes;
+                self.state.list_error = None;
+            }
+            Err(error) => {
+                self.state.list_error = Some(plain_error(&error));
+            }
+        }
+        if let Ok(trash) = self.store.scan_trash() {
+            self.state.trash = trash;
+        }
+        if let Ok(folders) = self.store.folders() {
+            self.state.folders = folders;
+        }
+        self.state.loading = false;
+        self.ensure_selection();
+    }
+
+    pub fn visible_notes(&self) -> Vec<usize> {
+        visible_indices(self.state)
+    }
+
+    pub fn ensure_selection(&mut self) {
+        let visible = self.visible_notes();
+        let pool = if self.state.scope == Scope::Trash {
+            &self.state.trash
+        } else {
+            &self.state.notes
+        };
+        let still = self.state.selected.as_ref().is_some_and(|(f, n)| {
+            visible
+                .iter()
+                .any(|&i| &pool[i].folder == f && &pool[i].file_name == n)
+        });
+        if !still {
+            self.state.selected = visible.first().map(|&i| pool[i].id());
+            self.open_selected(false);
+        }
+    }
+
+    /// Make sure the selected note has a session with its current text.
+    pub fn open_selected(&mut self, focus_editor: bool) {
+        let Some((folder, name)) = self.state.selected.clone() else {
+            return;
+        };
+        let key = format!("{folder}\n{name}");
+        if !self.state.sessions.contains_key(&key) {
+            let pool = if self.state.scope == Scope::Trash {
+                &self.state.trash
+            } else {
+                &self.state.notes
+            };
+            if let Some(note) = pool
+                .iter()
+                .find(|n| n.folder == folder && n.file_name == name)
+            {
+                let session = NoteSession::new(note);
+                self.state.sessions.insert(key, session);
+            }
+        }
+        if focus_editor {
+            self.state.focus = Focus::Editor;
+        }
+    }
+
+    pub fn select(&mut self, folder: String, name: String, focus_editor: bool) {
+        self.flush_current();
+        self.state.selected = Some((folder, name));
+        self.open_selected(focus_editor);
+    }
+
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.flush_current();
+        self.state.scope = scope;
+        self.state.list_scroll = 0.0;
+        self.ensure_selection();
+    }
+
+    /// Save the open note now if it has unsaved text. Draft first, then the
+    /// file, as 1.1.0 does, so a crash mid-save still recovers.
+    pub fn flush_current(&mut self) {
+        let Some((folder, name)) = self.state.selected.clone() else {
+            return;
+        };
+        if self.state.scope == Scope::Trash {
+            return;
+        }
+        self.save_note(&folder, &name, false);
+    }
+
+    pub fn save_note(&mut self, folder: &str, name: &str, force: bool) {
+        let key = format!("{folder}\n{name}");
+        let Some(session) = self.state.sessions.get(&key) else {
+            return;
+        };
+        if session.read_only() || (!force && !session.dirty()) {
+            return;
+        }
+        let text = session.buffer.text().to_string();
+        let base = session.base_hash.clone();
+        let _ = self.store.save_draft(folder, name, &text, &base);
+        match self
+            .store
+            .save_note(folder, name, &text, Some(&base), force)
+        {
+            Ok(outcome) => {
+                if let Some(session) = self.state.sessions.get_mut(&key) {
+                    session.base_hash = outcome.content_hash.clone();
+                    session.saved_text = text.clone();
+                    session.save = SaveState::Saved;
+                    session.dirty_since = None;
+                    session.needs_transcode = false;
+                }
+                if let Some(note) = self
+                    .state
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.folder == folder && n.file_name == name)
+                {
+                    note.content = text;
+                    note.content_hash = outcome.content_hash;
+                    note.modified_at = outcome.modified_at;
+                    note.modified = outcome.modified;
+                    note.size_bytes = outcome.size_bytes;
+                    note.needs_transcode = false;
+                }
+                self.store.mark_changed();
+            }
+            Err(error) => {
+                if let Some(session) = self.state.sessions.get_mut(&key) {
+                    session.save = match error.kind {
+                        Kind::Conflict => SaveState::Conflict,
+                        Kind::NotFound => SaveState::Orphan,
+                        _ => SaveState::Failed(plain_error(&error)),
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn new_note(&mut self) {
+        self.flush_current();
+        let folder = match &self.state.scope {
+            Scope::Folder(name) => name.clone(),
+            _ => String::new(),
+        };
+        match self.store.create_note(&folder, "") {
+            Ok(note) => {
+                if self.state.scope == Scope::Trash {
+                    self.state.scope = Scope::All;
+                }
+                let id = note.id();
+                self.refresh();
+                self.state.selected = Some(id);
+                self.open_selected(true);
+            }
+            Err(error) => self.notice("New Note Failed", &error),
+        }
+    }
+
+    pub fn duplicate(&mut self, folder: &str, name: &str) {
+        self.flush_current();
+        match self.store.duplicate_note(folder, name) {
+            Ok(note) => {
+                let id = note.id();
+                self.refresh();
+                self.state.selected = Some(id);
+                self.open_selected(true);
+            }
+            Err(error) => self.notice("Duplicate Failed", &error),
+        }
+    }
+
+    pub fn toggle_pin(&mut self, folder: &str, name: &str) {
+        let pinned = self
+            .state
+            .notes
+            .iter()
+            .find(|n| n.folder == folder && n.file_name == name)
+            .is_some_and(|n| n.pinned);
+        match self.store.toggle_pin(folder, name, !pinned) {
+            Ok(_) => self.refresh(),
+            Err(error) => self.notice("Pin Failed", &error),
+        }
+    }
+
+    pub fn move_note(&mut self, folder: &str, name: &str, dest: &str) {
+        self.flush_current();
+        match self
+            .store
+            .move_notes(&[(folder.to_string(), name.to_string())], dest)
+        {
+            Ok(_) => {
+                self.refresh();
+                // Follow the note if it was open and still exists somewhere.
+                if self
+                    .state
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(f, n)| f == folder && n == name)
+                {
+                    if let Some(note) = self
+                        .state
+                        .notes
+                        .iter()
+                        .find(|n| n.file_name == name && n.folder == dest)
+                        .or_else(|| self.state.notes.iter().find(|n| n.file_name == name))
+                    {
+                        self.state.selected = Some(note.id());
+                    }
+                    self.open_selected(false);
+                }
+            }
+            Err(error) => self.notice("Move Failed", &error),
+        }
+    }
+
+    pub fn trash_note(&mut self, folder: &str, name: &str) {
+        self.flush_current();
+        // Choose the neighbour before the list changes.
+        let visible = self.visible_notes();
+        let neighbour = neighbour_after(&self.state.notes, &visible, folder, name);
+        match self.store.delete_note(folder, name) {
+            Ok(_) => {
+                self.state.sessions.remove(&format!("{folder}\n{name}"));
+                self.refresh();
+                if let Some(id) = neighbour {
+                    if self.state.notes.iter().any(|n| n.id() == id) {
+                        self.state.selected = Some(id);
+                        self.open_selected(false);
+                    }
+                }
+            }
+            Err(error) => self.notice("Delete Failed", &error),
+        }
+    }
+
+    pub fn restore_note(&mut self, name: &str) {
+        match self.store.restore_note(name) {
+            Ok(_) => {
+                self.refresh();
+                if let Some(note) = self.state.notes.iter().find(|n| n.file_name == name) {
+                    let id = note.id();
+                    self.state.scope = if id.0.is_empty() {
+                        Scope::NoFolder
+                    } else {
+                        Scope::Folder(id.0.clone())
+                    };
+                    self.state.selected = Some(id);
+                    self.open_selected(true);
+                }
+            }
+            Err(error) => self.notice("Restore Failed", &error),
+        }
+    }
+
+    pub fn delete_forever(&mut self, name: &str) {
+        match self.store.delete_permanent(name) {
+            Ok(_) => self.refresh(),
+            Err(error) => self.notice("Delete Failed", &error),
+        }
+    }
+
+    pub fn empty_trash(&mut self) {
+        match self.store.empty_trash() {
+            Ok(_) => self.refresh(),
+            Err(error) => self.notice("Empty Trash Failed", &error),
+        }
+    }
+
+    pub fn export_note(&mut self, folder: &str, name: &str) {
+        match self.store.export_note(folder, name) {
+            Ok(path) => {
+                self.state.dialog = Some(Dialog::Notice {
+                    title: "Note Exported".into(),
+                    message: format!("Saved a copy to:\n{}", path.display()),
+                });
+            }
+            Err(error) => self.notice("Export Failed", &error),
+        }
+    }
+
+    pub fn download_note(&mut self, folder: &str, name: &str) {
+        let Some(downloads) = shell::downloads_dir() else {
+            self.state.toast("Could not find the Downloads folder.");
+            return;
+        };
+        match self.store.download_note(folder, name, &downloads) {
+            Ok(path) => self.state.toast(format!("Saved to {}", path.display())),
+            Err(error) => self.notice("Export Failed", &error),
+        }
+    }
+
+    pub fn copy_markdown(&mut self, folder: &str, name: &str) {
+        let text = self
+            .state
+            .sessions
+            .get(&format!("{folder}\n{name}"))
+            .map(|s| s.buffer.text().to_string())
+            .or_else(|| {
+                self.state
+                    .notes
+                    .iter()
+                    .find(|n| n.folder == folder && n.file_name == name)
+                    .map(|n| n.content.clone())
+            })
+            .unwrap_or_default();
+        if crate::sys::clipboard::set_text(&text) {
+            self.state.toast("Copied!");
+        }
+    }
+
+    pub fn repair_name(&mut self, folder: &str, name: &str) {
+        match self.store.repair_name(folder, name) {
+            Ok(note) => {
+                let id = note.id();
+                self.refresh();
+                self.state.selected = Some(id);
+                self.open_selected(true);
+            }
+            Err(error) => self.notice("Repair Failed", &error),
+        }
+    }
+
+    pub fn create_folder(&mut self, name: &str) -> Result<(), String> {
+        if let Some(message) = crate::model::names::validate_folder_name(name) {
+            return Err(message);
+        }
+        let clean = name.trim().to_string();
+        if self
+            .state
+            .folders
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(&clean))
+        {
+            return Err("A folder with that name already exists.".into());
+        }
+        self.store
+            .create_folder(&clean)
+            .map_err(|e| plain_error(&e))?;
+        self.refresh();
+        self.state.scope = Scope::Folder(clean);
+        self.state.drawer_open = true;
+        self.ensure_selection();
+        Ok(())
+    }
+
+    pub fn rename_folder(&mut self, old: &str, new: &str) {
+        if let Some(message) = crate::model::names::validate_folder_name(new) {
+            self.state.dialog = Some(Dialog::Notice {
+                title: "Rename Failed".into(),
+                message,
+            });
+            return;
+        }
+        match self.store.rename_folder(old, new.trim()) {
+            Ok(_) => {
+                if self.state.scope == Scope::Folder(old.to_string()) {
+                    self.state.scope = Scope::Folder(new.trim().to_string());
+                }
+                self.refresh();
+            }
+            Err(error) => self.notice("Rename Failed", &error),
+        }
+    }
+
+    pub fn delete_folder(&mut self, name: &str) {
+        match self.store.delete_folder(name) {
+            Ok(_) => {
+                if self.state.scope == Scope::Folder(name.to_string()) {
+                    self.state.scope = Scope::All;
+                }
+                self.refresh();
+            }
+            Err(error) => self.notice("Delete Failed", &error),
+        }
+    }
+
+    /// Adopt text that arrived from disk (watcher, reload, restore) into the
+    /// open session as its own undo step, when there is no unsaved text.
+    pub fn adopt_disk_text(&mut self, folder: &str, name: &str) {
+        let key = format!("{folder}\n{name}");
+        let Some(note) = self
+            .state
+            .notes
+            .iter()
+            .find(|n| n.folder == folder && n.file_name == name)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(session) = self.state.sessions.get_mut(&key) {
+            if !session.dirty() && session.buffer.text() != note.content {
+                let caret = session.buffer.caret().min(note.content.len());
+                session.buffer.set_text_at(&note.content, caret);
+                session
+                    .history
+                    .record(&note.content, caret, caret, EditKind::Other, true);
+                session.base_hash = note.content_hash.clone();
+                session.saved_text = note.content.clone();
+                session.save = SaveState::Saved;
+            }
+        }
+    }
+}
+
+/// Indices into the current pool, in list order (scope, search, sort).
+pub fn visible_indices(state: &State) -> Vec<usize> {
+    let pool = if state.scope == Scope::Trash {
+        &state.trash
+    } else {
+        &state.notes
+    };
+    let mut indices: Vec<usize> = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| match &state.scope {
+            Scope::All | Scope::Trash => true,
+            Scope::NoFolder => note.folder.is_empty(),
+            Scope::Folder(name) => &note.folder == name,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let query = state.search_applied.trim();
+    if !query.is_empty() {
+        let docs: Vec<crate::model::search::Doc> = indices
+            .iter()
+            .map(|&i| {
+                let note = &pool[i];
+                crate::model::search::Doc {
+                    title: display::title(&note.content),
+                    folder: note.folder.clone(),
+                    body: note.content.clone(),
+                    modified: note.modified,
+                    file_name: note.file_name.clone(),
+                }
+            })
+            .collect();
+        let ranked = crate::model::search::search(&docs, query);
+        return ranked.into_iter().map(|(pos, _)| indices[pos]).collect();
+    }
+    indices.sort_by(|&a, &b| {
+        let (x, y) = (&pool[a], &pool[b]);
+        if state.scope != Scope::Trash {
+            match (x.pinned, y.pinned) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                _ => {}
+            }
+        }
+        let order = match state.sort {
+            Sort::Created => y.created.cmp(&x.created),
+            Sort::Newest => y.modified.cmp(&x.modified),
+            Sort::Oldest => x.modified.cmp(&y.modified),
+            Sort::Az => display::title(&x.content)
+                .to_lowercase()
+                .cmp(&display::title(&y.content).to_lowercase())
+                .then(y.created.cmp(&x.created)),
+        };
+        order.then(x.file_name.cmp(&y.file_name))
+    });
+    indices
+}
+
+fn neighbour_after(
+    notes: &[crate::model::notes::Note],
+    visible: &[usize],
+    folder: &str,
+    name: &str,
+) -> Option<(String, String)> {
+    let pos = visible
+        .iter()
+        .position(|&i| notes[i].folder == folder && notes[i].file_name == name)?;
+    visible
+        .get(pos + 1)
+        .or_else(|| pos.checked_sub(1).and_then(|p| visible.get(p)))
+        .map(|&i| notes[i].id())
+}
+
+/// An error in plain words for a person, never a raw code or path dump.
+pub fn plain_error(error: &Error) -> String {
+    match error.kind {
+        Kind::TooLarge => "That note is too large to save (4 MB limit).".into(),
+        Kind::Conflict => "The file changed outside Folio, so nothing was overwritten.".into(),
+        Kind::NotFound => "That note is no longer there.".into(),
+        Kind::NameExists => "A note with that name already exists.".into(),
+        Kind::InvalidName => error.message.clone(),
+        _ => error.message.clone(),
+    }
+}
+
+/// The title quoted in a confirm dialog: first line, 32 characters.
+pub fn quoted_title(content: &str) -> String {
+    let title = display::title(content);
+    let mut out: String = title.chars().take(32).collect();
+    if title.chars().count() > 32 {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "Empty note".into()
+    } else {
+        out
+    }
+}
+
+/// Quick switcher picks: title matches first, then body, newest first.
+pub fn quick_picks(state: &State, query: &str) -> Vec<(String, String)> {
+    let query = query.trim().to_lowercase();
+    let mut scored: Vec<(i32, usize, (String, String))> = state
+        .notes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, note)| {
+            let title = display::title(&note.content).to_lowercase();
+            let score = if query.is_empty() {
+                0
+            } else if title.starts_with(&query) {
+                3
+            } else if title.contains(&query) {
+                2
+            } else if note.content.to_lowercase().contains(&query) {
+                1
+            } else {
+                return None;
+            };
+            Some((score, index, (note.folder.clone(), note.file_name.clone())))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().take(12).map(|(_, _, id)| id).collect()
+}

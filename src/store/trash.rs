@@ -1,0 +1,387 @@
+//! Trash: deleting is a move to `Trash/` with the original folder
+//! remembered in trash.json, so restore puts the note back where
+//! it was. Deleting forever and emptying the trash are the only
+//! destroys.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use crate::error::{Error, Kind, Result};
+use crate::model::atomic;
+use crate::model::fnv::fnv1a_hex;
+use crate::model::names::{is_safe_bare_md_name, md_stem, stem_fitting};
+use crate::model::notes::{Note, has_md_extension, is_symlink_path, moment_of, read_note_file};
+use crate::model::registries::{self, TrashEntry};
+use crate::model::time::Moment;
+use crate::store::Store;
+
+impl Store {
+    /// Move one note to Trash. Returns false when it is not there.
+    pub fn delete_note(&self, folder: &str, file_name: &str) -> Result<bool> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        let _guard = self.lock_registry();
+        let located = self
+            .locate_in_folder(folder, file_name)
+            .or_else(|| self.find_note_path(file_name));
+        if let Some((path, folder_label)) = located {
+            let disk_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(file_name)
+                .to_string();
+            self.trash_one(&path, &disk_name, &folder_label)?;
+            self.note_removed(&path);
+            self.mark_deletions(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Move the file at `path` into Trash under a free name and
+    /// record where it came from. The caller holds the registry
+    /// lock. A registry failure rolls the move back.
+    pub(crate) fn trash_one(&self, path: &Path, file_name: &str, folder: &str) -> Result<()> {
+        let trash_dir = self.trash_dir();
+        if !trash_dir.exists() {
+            let _ = fs::create_dir_all(&trash_dir);
+        }
+        let dest = trash_dir.join(file_name);
+        let had_collision = dest.exists();
+        let dest = if had_collision {
+            // Never overwrite a trashed file of the same name: the
+            // new one carries the time and a random suffix.
+            let stem = md_stem(file_name);
+            let civil = Moment::now().local();
+            let stamp = format!("{:02}-{:02}-{:02}", civil.hour, civil.minute, civil.second);
+            let hex = atomic::random_u32();
+            let mut suffix = format!("_{stamp}_{hex:08x}.md");
+            let mut candidate = trash_dir.join(format!("{}{suffix}", stem_fitting(stem, &suffix)));
+            let mut n = 0u32;
+            while candidate.exists() {
+                n += 1;
+                suffix = format!("_{stamp}_{hex:08x}_{n}.md");
+                candidate = trash_dir.join(format!("{}{suffix}", stem_fitting(stem, &suffix)));
+            }
+            candidate
+        } else {
+            dest
+        };
+        atomic::rename_with_retry_locked(path, &dest).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot move the note to Trash", cause).with_path(path)
+        })?;
+        let mut entries = self.read_trash_entries();
+        // Drop only a stale entry for this name: when there was a
+        // collision, the earlier trashed file's entry must survive.
+        entries.retain(|entry| entry.file_name != file_name || had_collision);
+        entries.push(TrashEntry {
+            file_name: dest
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            folder: folder.to_string(),
+            trashed_at: Moment::now().rfc3339(),
+        });
+        if let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries) {
+            let _ = atomic::rename_with_retry_locked(&dest, path);
+            return Err(cause);
+        }
+        Ok(())
+    }
+
+    /// The trashed notes, most recently trashed first, ordered by
+    /// the moment itself rather than its written form.
+    pub fn scan_trash(&self) -> Result<Vec<Note>> {
+        let dir = self.trash_dir();
+        let pins = registries::read_pins(&self.pins_path());
+        let entries = self.read_trash_entries();
+        let mut earliest: HashMap<&str, (&str, &str)> = HashMap::new();
+        for entry in &entries {
+            earliest
+                .entry(entry.file_name.as_str())
+                .or_insert((entry.folder.as_str(), entry.trashed_at.as_str()));
+        }
+        let mut notes = Vec::new();
+        if let Ok(read) = fs::read_dir(&dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if is_symlink_path(&path) {
+                    continue;
+                }
+                if path.is_file()
+                    && has_md_extension(&path)
+                    && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    let read = read_note_file(&path);
+                    let modified = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .map(moment_of)
+                        .unwrap_or_else(Moment::now);
+                    let (folder, trashed_at) = earliest.get(file_name).copied().unwrap_or_default();
+                    notes.push(Note {
+                        pinned: registries::pin_matches(&pins, folder, file_name),
+                        content_hash: fnv1a_hex(read.content.as_bytes()),
+                        file_name: file_name.to_string(),
+                        folder: folder.to_string(),
+                        content: read.content,
+                        created_at: modified.rfc3339(),
+                        modified_at: modified.rfc3339(),
+                        created: modified,
+                        modified,
+                        size_bytes: read.size_bytes,
+                        load_error: read.load_error,
+                        name_valid: is_safe_bare_md_name(file_name),
+                        needs_transcode: read.needs_transcode,
+                        trashed_at: (!trashed_at.is_empty()).then(|| trashed_at.to_string()),
+                    });
+                }
+            }
+        }
+        notes.sort_by(|a, b| {
+            let key = |note: &Note| {
+                note.trashed_at
+                    .as_deref()
+                    .and_then(Moment::parse_rfc3339)
+                    .unwrap_or(note.modified)
+            };
+            key(b)
+                .cmp(&key(a))
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        Ok(notes)
+    }
+
+    /// Bring a trashed note back to the folder it came from. A
+    /// live note of the same name anywhere refuses the restore.
+    pub fn restore_note(&self, file_name: &str) -> Result<bool> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        let _guard = self.lock_registry();
+        let src = self.trash_dir().join(file_name);
+        if !src.is_file() || is_symlink_path(&src) {
+            return Ok(false);
+        }
+        let mut entries = self.read_trash_entries();
+        let folder = entries
+            .iter()
+            .find(|entry| entry.file_name == file_name)
+            .map(|entry| entry.folder.clone())
+            .unwrap_or_default();
+        // The recorded folder is hand-editable: an invalid one
+        // lands the note in the root rather than losing it.
+        let dest_dir = self
+            .resolve_folder_dir(&folder)
+            .unwrap_or_else(|_| self.notes_dir());
+        if !dest_dir.exists() {
+            fs::create_dir_all(&dest_dir).map_err(|cause| {
+                Error::caused(Kind::Io, "cannot create the folder", cause).with_path(&dest_dir)
+            })?;
+        }
+        if self.find_note_path(file_name).is_some() {
+            return Err(Error::new(
+                Kind::NameExists,
+                "A note with that name already exists.",
+            ));
+        }
+        let dest = dest_dir.join(file_name);
+        atomic::rename_with_retry_locked(&src, &dest).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot restore the note", cause).with_path(&src)
+        })?;
+        self.note_written(&dest, &read_note_file(&dest).content);
+        entries.retain(|entry| entry.file_name != file_name);
+        // The note is restored; a failed registry write must not
+        // report it as failed. The stale entry is harmless.
+        if let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries) {
+            self.log_line(&format!(
+                "restore_note: could not update trash.json: {}",
+                cause.message
+            ));
+        }
+        self.mark_changed();
+        Ok(true)
+    }
+
+    /// Destroy one trashed note for good. Its pin, history and
+    /// drafts go too, unless a live note carries the same name.
+    pub fn delete_permanent(&self, file_name: &str) -> Result<bool> {
+        if !is_safe_bare_md_name(file_name) {
+            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+        }
+        let _guard = self.lock_registry();
+        let path = self.trash_dir().join(file_name);
+        if path.is_file() && !is_symlink_path(&path) {
+            fs::remove_file(&path).map_err(|cause| {
+                Error::caused(Kind::Io, "cannot delete the note", cause).with_path(&path)
+            })?;
+            let mut entries = self.read_trash_entries();
+            entries.retain(|entry| entry.file_name != file_name);
+            let _ = registries::write_trash(&self.trash_registry_path(), &entries);
+            if self.find_note_path(file_name).is_none() {
+                self.unpin(file_name);
+                self.remove_history_and_drafts(file_name);
+            }
+            self.mark_deletions(1);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Destroy every trashed note. Returns how many went; files
+    /// that could not be deleted are reported after the rest.
+    pub fn empty_trash(&self) -> Result<usize> {
+        let _guard = self.lock_registry();
+        let dir = self.trash_dir();
+        let mut emptied: Vec<String> = Vec::new();
+        let mut failures = 0usize;
+        if let Ok(read) = fs::read_dir(&dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if is_symlink_path(&path) {
+                    continue;
+                }
+                if path.is_file() && has_md_extension(&path) {
+                    if fs::remove_file(&path).is_ok() {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            emptied.push(name.to_string());
+                        }
+                    } else {
+                        failures += 1;
+                    }
+                }
+            }
+        }
+        // The registry goes only when no note remains in Trash;
+        // survivors keep their folder records.
+        let any_md_remains = fs::read_dir(&dir)
+            .map(|read| {
+                read.flatten().any(|entry| {
+                    let path = entry.path();
+                    path.is_file() && has_md_extension(&path)
+                })
+            })
+            .unwrap_or(false);
+        if !any_md_remains {
+            let _ = fs::remove_file(self.trash_registry_path());
+        } else {
+            let survivors: Vec<TrashEntry> = self
+                .read_trash_entries()
+                .into_iter()
+                .filter(|entry| self.trash_dir().join(&entry.file_name).is_file())
+                .collect();
+            let _ = registries::write_trash(&self.trash_registry_path(), &survivors);
+        }
+        let orphaned: Vec<String> = emptied
+            .iter()
+            .filter(|name| self.find_note_path(name).is_none())
+            .cloned()
+            .collect();
+        self.unpin_many(&orphaned);
+        for name in &orphaned {
+            self.remove_history_and_drafts(name);
+        }
+        if !emptied.is_empty() {
+            self.mark_deletions(emptied.len());
+        }
+        if failures > 0 {
+            return Err(Error::new(
+                Kind::Partial,
+                format!(
+                    "{failures} note(s) in Trash could not be permanently deleted (the destination may be locked or read-only)."
+                ),
+            ));
+        }
+        Ok(emptied.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn trash_one_generates_unique_names_on_rapid_calls() {
+        let scratch = Scratch::new("trash-unique");
+        let store = Store::for_test(scratch.path());
+        let file_name = "trashuniq.md";
+        let dir = store.trash_dir();
+        let seed = dir.join(file_name);
+        fs::write(&seed, "first").unwrap();
+        let mut entries = store.read_trash_entries();
+        entries.push(TrashEntry {
+            file_name: file_name.to_string(),
+            folder: String::new(),
+            trashed_at: Moment::now().rfc3339(),
+        });
+        registries::write_trash(&store.trash_registry_path(), &entries).unwrap();
+        let src = store.notes_dir().join(file_name);
+        fs::write(&src, "second").unwrap();
+        store.trash_one(&src, file_name, "").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(file_name)).unwrap(), "first");
+        let trashed = store.scan_trash().unwrap();
+        let matches: Vec<_> = trashed
+            .iter()
+            .filter(|n| n.content == "second" || n.content == "first")
+            .collect();
+        assert_eq!(matches.len(), 2, "both contents must be in trash");
+        assert!(!src.exists(), "source must be gone after trash_one");
+    }
+
+    #[test]
+    fn trash_one_keeps_first_trashed_notes_folder() {
+        let scratch = Scratch::new("trash-keeps-folder");
+        let store = Store::for_test(scratch.path());
+        let folder = "trashfolder";
+        assert!(store.create_folder(folder).unwrap());
+        let file_name = "trashkeep.md";
+        let seed = store.trash_dir().join(file_name);
+        fs::write(&seed, "first").unwrap();
+        let mut entries = store.read_trash_entries();
+        entries.push(TrashEntry {
+            file_name: file_name.to_string(),
+            folder: folder.to_string(),
+            trashed_at: Moment::now().rfc3339(),
+        });
+        registries::write_trash(&store.trash_registry_path(), &entries).unwrap();
+        let src = store.notes_dir().join(file_name);
+        fs::write(&src, "second").unwrap();
+        store.trash_one(&src, file_name, "").unwrap();
+        let entries = store.read_trash_entries();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.file_name == file_name && e.folder == folder),
+            "the first trashed note's folder entry must survive; got {entries:?}"
+        );
+    }
+
+    #[test]
+    fn trash_round_trip_and_empty() {
+        let scratch = Scratch::new("trash-round-trip");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("Work").unwrap());
+        let note = store.create_note("Work", "to trash and back").unwrap();
+        assert!(store.delete_note("Work", &note.file_name).unwrap());
+        assert!(store.scan_notes().unwrap().is_empty());
+        let trashed = store.scan_trash().unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].folder, "Work");
+        assert!(trashed[0].trashed_at.is_some());
+        assert!(store.restore_note(&note.file_name).unwrap());
+        let notes = store.scan_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].folder, "Work");
+        // Emptying destroys and drops the registry.
+        assert!(store.delete_note("Work", &note.file_name).unwrap());
+        assert_eq!(store.empty_trash().unwrap(), 1);
+        assert!(store.scan_trash().unwrap().is_empty());
+        assert!(!store.trash_registry_path().exists());
+    }
+}

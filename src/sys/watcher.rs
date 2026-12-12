@@ -1,0 +1,281 @@
+//! Watching the notes folder: one thread, `ReadDirectoryChangesW`,
+//! recursive. It reports only "something changed" — which paths, and
+//! whether the change was Folio's own write, is the app's to work out
+//! from content hashes, debounced there. A report can also mean "the
+//! watch itself stumbled" (buffer overflow, folder replaced); the app
+//! rescans either way, which is the safe answer to both.
+//!
+//! The wake callback runs on the watcher thread. It must only signal —
+//! post a message, set a flag — never touch app state.
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows::core::PCWSTR;
+
+use crate::error::{Error, Result};
+
+/// A running watch. Dropping it stops the thread and waits for it.
+pub struct Watcher {
+    stop: HANDLE,
+    thread: Option<JoinHandle<()>>,
+}
+
+// The stop event may be signalled from any thread; the join handle is
+// only taken on drop, by whoever owns the watcher.
+unsafe impl Send for Watcher {}
+
+impl Watcher {
+    /// Watch `dir` and everything under it. Fails at once when the
+    /// folder cannot be opened, so the app knows watching never began;
+    /// later trouble (the folder vanishing, being replaced) is reported
+    /// through `wake` while the watch reopens it.
+    pub fn start(dir: &Path, wake: impl Fn() + Send + 'static) -> Result<Watcher> {
+        let handle = open_dir(dir).ok_or_else(|| {
+            Error::at(
+                crate::error::Kind::Io,
+                "cannot watch the notes folder for changes",
+                dir,
+            )
+        })?;
+        // SAFETY: plain call; the event is manual-reset so the stop
+        // signal cannot be missed between waits.
+        let stop =
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(Error::from)?;
+        // Handles may cross threads; the wrapper says so for the move.
+        struct SendHandle(HANDLE);
+        unsafe impl Send for SendHandle {}
+        let thread_stop = SendHandle(stop);
+        let thread_handle = SendHandle(handle);
+        let dir = dir.to_path_buf();
+        let thread = std::thread::Builder::new()
+            .name("folio-watcher".to_string())
+            .spawn(move || {
+                let (SendHandle(handle), SendHandle(stop)) = (thread_handle, thread_stop);
+                run(dir, handle, stop, wake)
+            });
+        match thread {
+            Ok(thread) => Ok(Watcher {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                // SAFETY: both handles are ours and unused now.
+                unsafe {
+                    let _ = CloseHandle(stop);
+                    let _ = CloseHandle(handle);
+                }
+                Err(Error::from(error))
+            }
+        }
+    }
+
+    /// Stop watching and wait for the thread to leave.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        // SAFETY: the event is ours; setting it is the whole protocol.
+        unsafe {
+            let _ = SetEvent(self.stop);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // SAFETY: the thread is gone; the event is closed once. On a
+        // second shutdown the handle is already null and this is skipped
+        // by the is_null check a dropped watcher never reaches twice —
+        // shutdown runs from stop() or Drop, never both, because stop()
+        // consumes and Drop then sees thread None but would still run;
+        // so guard on the handle itself.
+        if !self.stop.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.stop);
+            }
+            self.stop = HANDLE::default();
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn open_dir(dir: &Path) -> Option<HANDLE> {
+    let units: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: plain call. BACKUP_SEMANTICS is what lets a directory be
+    // opened at all; OVERLAPPED is what makes the read asynchronous, so
+    // the thread can wait on the stop event beside it.
+    unsafe {
+        CreateFileW(
+            PCWSTR(units.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+        .ok()
+    }
+}
+
+fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
+    let mut handle = Some(first);
+    let mut outage_reported = false;
+    // DWORD-aligned by type, as the API asks; 64 KiB holds a burst of
+    // renames without overflowing into a bare "something changed".
+    let mut buffer = vec![0u32; 16_384];
+    'reopen: loop {
+        let Some(current) = handle.take().or_else(|| open_dir(&dir)) else {
+            // The folder is gone. Say so once per outage, then wait to
+            // be stopped or for it to come back.
+            if !outage_reported {
+                wake();
+                outage_reported = true;
+            }
+            // SAFETY: waiting on our own stop event with a timeout.
+            if unsafe { WaitForSingleObject(stop, 1000) } == WAIT_OBJECT_0 {
+                return;
+            }
+            continue 'reopen;
+        };
+        outage_reported = false;
+        // SAFETY: the event is manual-reset and reset by hand before
+        // each read; it lives as long as this loop iteration's reads.
+        let io = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(io) => io,
+            Err(_) => {
+                unsafe {
+                    let _ = CloseHandle(current);
+                }
+                return;
+            }
+        };
+        loop {
+            let mut overlapped = OVERLAPPED {
+                hEvent: io,
+                ..Default::default()
+            };
+            // SAFETY: buffer and overlapped outlive the pending read —
+            // every path below either collects it or cancels and drains
+            // it before they go out of scope.
+            let issued = unsafe {
+                ReadDirectoryChangesW(
+                    current,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    (buffer.len() * 4) as u32,
+                    true,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_CREATION,
+                    None,
+                    Some(&mut overlapped),
+                    None,
+                )
+            };
+            if issued.is_err() {
+                wake();
+                break;
+            }
+            // SAFETY: both events are ours and alive.
+            let waited = unsafe { WaitForMultipleObjects(&[stop, io], false, INFINITE) };
+            if waited == WAIT_OBJECT_0 {
+                // Stopping: cancel the pending read and drain it, so
+                // the kernel is done with buffer and overlapped before
+                // either is dropped.
+                unsafe {
+                    let _ = CancelIoEx(current, Some(&overlapped));
+                    let mut moved = 0u32;
+                    let _ = GetOverlappedResult(current, &overlapped, &mut moved, true);
+                    let _ = CloseHandle(io);
+                    let _ = CloseHandle(current);
+                }
+                return;
+            }
+            // The read finished (or failed): collect it either way.
+            let mut moved = 0u32;
+            // SAFETY: the io event said this read is done.
+            let collected = unsafe { GetOverlappedResult(current, &overlapped, &mut moved, false) };
+            // Something changed, or the buffer overflowed, or the folder
+            // was replaced — all three mean "rescan". `moved == 0` on a
+            // success is the overflow case; the names are not read, by
+            // design (see the module note).
+            wake();
+            // SAFETY: manual-reset event, cleared before the next read.
+            unsafe {
+                let _ = windows::Win32::System::Threading::ResetEvent(io);
+            }
+            if collected.is_err() {
+                break;
+            }
+        }
+        // SAFETY: no read is pending here — the loop above only breaks
+        // after collecting or failing to issue.
+        unsafe {
+            let _ = CloseHandle(io);
+            let _ = CloseHandle(current);
+        }
+        // Brief pause before reopening, so a folder being replaced does
+        // not spin; stop still answers at once.
+        // SAFETY: waiting on our own stop event with a timeout.
+        if unsafe { WaitForSingleObject(stop, 250) } == WAIT_OBJECT_0 {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn a_change_wakes_and_drop_stops() {
+        let dir = std::env::temp_dir().join(format!("folio-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let watcher = Watcher::start(&dir, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        std::fs::write(dir.join("sub").join("note.md"), "hello").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "the nested write was seen"
+        );
+        watcher.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_folder_fails_at_once() {
+        let dir = std::env::temp_dir().join("folio-watch-no-such-folder-xyz");
+        assert!(Watcher::start(&dir, || {}).is_err());
+    }
+}

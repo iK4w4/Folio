@@ -1,14 +1,8 @@
-# Dependencies
-node_modules/
-
 # Build outputs
-dist/
-src-tauri/target/
-src-tauri/gen/
+target/
 
 # Logs
 *.log
-npm-debug.log*
 
 # OS
 .DS_Store
@@ -24,16 +18,16 @@ Thumbs.db
 # App data (created next to the exe when Folio runs from this folder)
 Notes/
 Trash/
-All Notes.txt
-settings.json
-pins.json
-folders.json
-trash.json
 Drafts/
 History/
 Exports/
-drafts.json
+settings.json
 settings.previous.json
+pins.json
+folders.json
+trash.json
+drafts.json
+All Notes.txt
 All Notes.previous.txt
 folio.log
 folio.log.old
