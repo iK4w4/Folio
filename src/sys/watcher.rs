@@ -251,7 +251,11 @@ mod tests {
 
     #[test]
     fn a_change_wakes_and_drop_stops() {
-        let dir = std::env::temp_dir().join(format!("folio-watch-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "folio-watch-test-{}-{}",
+            std::process::id(),
+            crate::model::time::Moment::now().0
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let wakes = Arc::new(AtomicUsize::new(0));
