@@ -290,7 +290,9 @@ pub fn is_safe_href(value: &str) -> bool {
 
 /// Images: raster `data:` and local files only. Every remote image
 /// is removed whole; nothing is ever fetched. The asset-protocol
-/// URLs the app's own resolver produces count as local.
+/// URLs the app's own resolver produces count as local. A drive-
+/// absolute path (`C:\…`, `C:/…`) counts as local here; the loader
+/// still refuses any whose real target sits outside `Notes/`.
 pub fn is_safe_img_src(value: &str) -> bool {
     let v = decode_url(value);
     if v.is_empty() {
@@ -318,6 +320,23 @@ pub fn is_safe_img_src(value: &str) -> bool {
     }
     if v.starts_with("http://") || v.starts_with("https://") || v.starts_with("//") {
         return false;
+    }
+    // A network path in backslashes (`\\server\share`, and the mixed
+    // spellings Windows also accepts) is remote all the same: opening
+    // it would make Windows reach out to that server.
+    let bytes = v.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\') {
+        return false;
+    }
+    // `C:\…` / `C:/…` is a local file, not a scheme. Drive-relative
+    // `C:…` stays refused: where it points depends on state the note
+    // does not carry.
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return true;
     }
     !has_scheme(&v)
 }
@@ -457,21 +476,23 @@ fn decode_entities(text: &str, numeric_only: bool) -> String {
         let tail = &rest[at + 1..];
         let mut consumed = None;
         if let Some(num) = tail.strip_prefix('#') {
-            let (digits, radix) = match num.strip_prefix(['x', 'X']) {
+            // `prefix` is the `x` of a hex entity: digits start after it.
+            let (digits, radix, prefix) = match num.strip_prefix(['x', 'X']) {
                 Some(hex) => (
                     hex.bytes().take_while(|b| b.is_ascii_hexdigit()).count(),
                     16,
+                    1,
                 ),
-                None => (num.bytes().take_while(|b| b.is_ascii_digit()).count(), 10),
+                None => (
+                    num.bytes().take_while(|b| b.is_ascii_digit()).count(),
+                    10,
+                    0,
+                ),
             };
             if digits > 0 {
-                let digit_str = if radix == 16 {
-                    &num[1..1 + digits]
-                } else {
-                    &num[..digits]
-                };
+                let digit_str = &num[prefix..prefix + digits];
                 if let Ok(code) = u32::from_str_radix(digit_str, radix) {
-                    let after = &tail[1 + (tail.len() - num.len()) + digits..];
+                    let after = &num[prefix + digits..];
                     let semi = usize::from(after.starts_with(';'));
                     // 1.1.0's decodeUrl clamped into range and used
                     // fromCharCode; a surrogate or out-of-range code
@@ -1123,7 +1144,10 @@ fn sanitize_fragment(html: &str, base_line: usize, allow_task_inputs: bool, buil
             continue;
         }
         // Text up to the next '<'.
-        let end = rest[1..].find('<').map_or(html.len(), |j| i + 1 + j);
+        let first = rest.chars().next().map_or(1, char::len_utf8);
+        let end = rest[first..]
+            .find('<')
+            .map_or(html.len(), |j| i + first + j);
         let text = decode_entities(&html[i..end], false);
         builder.add_text(&text, line);
         line += html[i..end].matches('\n').count();
@@ -1973,5 +1997,31 @@ mod tests {
             doc.blocks[0].align,
             vec![Align::Left, Align::Center, Align::Right]
         );
+    }
+
+    #[test]
+    fn numeric_entities_at_the_end_or_before_letters_decode() {
+        assert_eq!(decode_entities("&#65", false), "A");
+        assert_eq!(decode_entities("&#65é", false), "Aé");
+        assert_eq!(decode_entities("&#x41;b", false), "Ab");
+        assert_eq!(decode_entities("java&#115;cript", false), "javascript");
+    }
+
+    #[test]
+    fn html_with_non_ascii_text_after_a_tag_parses() {
+        let _ = parse("<p>سلام</p>\n\n<div>é</div>\n");
+    }
+
+    #[test]
+    fn image_sources_refuse_network_paths_and_keep_local_ones() {
+        assert!(!is_safe_img_src(r"\\server\share\pic.png"));
+        assert!(!is_safe_img_src(r"\/server/share/pic.png"));
+        assert!(!is_safe_img_src(r"/\server/share/pic.png"));
+        assert!(!is_safe_img_src("//server/share/pic.png"));
+        assert!(is_safe_img_src(r"C:\Notes\pic.png"));
+        assert!(is_safe_img_src("C:/Notes/pic.png"));
+        assert!(!is_safe_img_src(r"C:pic.png"), "drive-relative");
+        assert!(is_safe_img_src("pic.png"));
+        assert!(is_safe_img_src("../pic.png"));
     }
 }
