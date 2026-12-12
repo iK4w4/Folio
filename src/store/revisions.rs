@@ -70,7 +70,7 @@ impl Store {
     /// window, for a note with no history yet. Best effort: a
     /// failed snapshot never fails the save it precedes.
     pub(crate) fn snapshot_revision(&self, file_name: &str, previous_content: &str, force: bool) {
-        if previous_content.is_empty() || previous_content.len() > MAX_CONTENT_BYTES {
+        if previous_content.len() > MAX_CONTENT_BYTES {
             return;
         }
         let dir = self.history_dir().join(file_name);
@@ -92,6 +92,12 @@ impl Store {
                 }
             }
         }
+        // An empty previous state is worth keeping only once a
+        // history exists to return from; a brand-new note's empty
+        // start is not a version.
+        if previous_content.is_empty() && snapshots.is_empty() {
+            return;
+        }
         if !force
             && let Some(newest) = newest
             && newest
@@ -101,10 +107,14 @@ impl Store {
         {
             return;
         }
-        let id = format!("{}.md", Moment::now().local().history_name());
-        let dest = dir.join(&id);
-        if dest.exists() {
-            return;
+        // Two forced snapshots inside one second both land: the
+        // second takes a suffix instead of being dropped.
+        let base = Moment::now().local().history_name();
+        let mut dest = dir.join(format!("{base}.md"));
+        let mut n = 2u32;
+        while dest.symlink_metadata().is_ok() {
+            dest = dir.join(format!("{base}-{n}.md"));
+            n += 1;
         }
         if atomic::write(&dest, previous_content.as_bytes()).is_err() {
             return;
@@ -179,7 +189,7 @@ impl Store {
                 }
             }
         }
-        revisions.sort_by(|a, b| b.id.cmp(&a.id));
+        revisions.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
         revisions
     }
 
@@ -270,5 +280,29 @@ mod tests {
             .unwrap();
         let revisions = store.revisions("", "legacy.md");
         assert_eq!(revisions.iter().filter(|r| r.is_binary).count(), 1);
+    }
+
+    #[test]
+    fn forced_snapshots_in_one_second_and_empty_states_are_kept() {
+        let scratch = Scratch::new("revision-same-second");
+        let store = Store::for_test(scratch.path());
+        let name = "revsame.md";
+        store.snapshot_revision(name, "", true);
+        assert!(
+            store.revisions("", name).is_empty(),
+            "no empty first version"
+        );
+        store.snapshot_revision(name, "version one", true);
+        store.snapshot_revision(name, "version two", true);
+        store.snapshot_revision(name, "", true);
+        let revisions = store.revisions("", name);
+        assert_eq!(revisions.len(), 3, "{revisions:?}");
+        let bodies: Vec<String> = revisions
+            .iter()
+            .map(|r| store.read_revision("", name, &r.id).unwrap())
+            .collect();
+        assert!(bodies.iter().any(|b| b == "version one"), "{bodies:?}");
+        assert!(bodies.iter().any(|b| b == "version two"), "{bodies:?}");
+        assert!(bodies.iter().any(|b| b.is_empty()), "{bodies:?}");
     }
 }
