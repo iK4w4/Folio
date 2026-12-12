@@ -25,6 +25,10 @@ use crate::ui::icons::Icon;
 use crate::ui::layout::{self, Group, Scroll, StatusItem};
 use crate::ui::paint::Style;
 
+/// The parsed preview with its measured block heights:
+/// (source, document, (width, base size, zoom, heights) when measured).
+pub type PreviewCache = Option<(String, Document, Option<(u32, u32, u32, Vec<f32>)>)>;
+
 /// Caches that live across frames: paragraph layouts and the parsed preview.
 #[derive(Default)]
 pub struct EditorCache {
@@ -32,7 +36,11 @@ pub struct EditorCache {
     /// Single-line layouts drawn on a shared baseline (gutter numbers,
     /// tag chips, list markers, table cells), keyed by text and font.
     pub labels: HashMap<u64, Rc<Layout>>,
-    pub preview: Option<(String, Document)>,
+    /// The parsed preview for its source text, with the block heights
+    /// measured for one (width, base size, zoom) — measuring a block
+    /// lays it out, and doing that for every block every frame made
+    /// split view walk the whole note through DirectWrite per frame.
+    pub preview: PreviewCache,
     pub images: HashMap<String, Option<crate::app::Picture>>,
     pub spell: HashMap<String, Vec<(usize, usize)>>,
     /// Where the editor text stood in the last frame, for clicking.
@@ -66,7 +74,10 @@ pub struct EditorCache {
 
 /// What the footer and the tags row show about a note's text.
 pub struct NoteStats {
-    source: String,
+    /// The text counted, kept only when it has no revision to key on.
+    /// `None` must not read as the empty text: an empty note shown
+    /// after a counted one would otherwise keep the old counts.
+    source: Option<String>,
     revision: Option<u64>,
     pub words: usize,
     pub characters: usize,
@@ -83,15 +94,12 @@ impl EditorCache {
             .as_ref()
             .is_some_and(|s| match (revision, s.revision) {
                 (Some(now), Some(then)) => now == then,
-                _ => s.source == content,
+                (None, None) => s.source.as_deref() == Some(content),
+                _ => false,
             });
         if !fresh {
             self.stats = Some(NoteStats {
-                source: if revision.is_some() {
-                    String::new()
-                } else {
-                    content.to_string()
-                },
+                source: revision.is_none().then(|| content.to_string()),
                 revision,
                 words: stats::words(content),
                 characters: stats::characters(content),
@@ -239,8 +247,11 @@ pub fn draw_editor(
     composition: Option<(&str, usize)>,
 ) {
     // The edit pane records the caret afresh below; in preview (or
-    // with no note) there is none to report to the IME.
+    // with no note) there is none to report to the IME. The text
+    // revision likewise belongs to this frame's note only: left over
+    // from the last one it would key the caches to the wrong text.
     cache.caret_rect = None;
+    cache.text_revision = None;
     draw.painter.clip(column);
     let pad = draw.z(12.0);
     let width = (column.width - pad * 2.0).max(0.0);
@@ -310,7 +321,16 @@ pub fn draw_editor(
     if state.find_open {
         let bar = Rect::new(left, y, width, find_h);
         draw.panel(bar);
-        draw_find_bar(draw, cache, state, bar, hits, content, caret_on);
+        draw_find_bar(
+            draw,
+            cache,
+            state,
+            bar,
+            hits,
+            content,
+            caret_on,
+            composition,
+        );
         y = bar.bottom() + gap;
     }
     // Panes take the rest, solved with a floor of zero.
@@ -336,6 +356,14 @@ pub fn draw_editor(
     if fading {
         draw.painter.push_opacity(0.25 + 0.75 * appear);
     }
+    // The composition belongs to whichever field has the keyboard:
+    // the find bar above took it when a find field is focused, so
+    // the pane draws it only for the editor itself.
+    let composition = if state.focus == Focus::Editor {
+        composition
+    } else {
+        None
+    };
     match state.settings.view_mode.as_str() {
         "preview" => draw_preview_pane(draw, state, panes, hits, cache, content),
         "split" => {
@@ -1164,6 +1192,33 @@ fn find_bar_height(draw: &Draw, width: f32) -> f32 {
 /// the caret) stays visible instead of being clipped away. The old
 /// field drew no caret at all — only the border ring said it had the
 /// keyboard.
+/// What a find field shows: the typed text with the IME composition
+/// after it, the caret's byte place in that string, and the
+/// composition's byte range to underline. The composition window is
+/// suppressed for the whole window, so a field that does not draw
+/// the composition itself leaves CJK typing invisible until it
+/// commits. Only the focused field composes.
+fn field_display(
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    composition: Option<(&str, usize)>,
+) -> (String, Option<usize>, Option<(usize, usize)>) {
+    let composition = composition.filter(|(comp, _)| focused && !comp.is_empty());
+    match composition {
+        Some((comp, cursor)) => {
+            let caret = text.len() + buffer::snap(comp, cursor);
+            (
+                format!("{text}{comp}"),
+                Some(caret),
+                Some((text.len(), text.len() + comp.len())),
+            )
+        }
+        None if text.is_empty() => (placeholder.to_string(), None, None),
+        None => (text.to_string(), Some(text.len()), None),
+    }
+}
+
 fn find_field(
     draw: &mut Draw,
     rect: Rect,
@@ -1171,6 +1226,7 @@ fn find_field(
     placeholder: &str,
     focused: bool,
     caret_on: bool,
+    composition: Option<(&str, usize)>,
 ) {
     let t = draw.theme;
     let _ = draw
@@ -1192,20 +1248,24 @@ fn find_field(
         rect.height,
     );
     let font = draw.font(12.0);
-    let shown = if text.is_empty() { placeholder } else { text };
-    let rgb = if text.is_empty() { t.faint } else { t.text };
-    let Some(layout) = label_layout(draw, None, shown, font) else {
+    let (shown, caret_byte, comp_range) = field_display(text, placeholder, focused, composition);
+    let rgb = if caret_byte.is_none() {
+        t.faint
+    } else {
+        t.text
+    };
+    let Some(layout) = label_layout(draw, None, &shown, font) else {
         return;
     };
     let (text_w, text_h) = layout.size();
-    let rtl = Direction::of(shown) == Direction::RightToLeft;
+    let rtl = Direction::of(&shown) == Direction::RightToLeft;
     // Right-to-left text starts at the field's right edge, as
     // `Draw::label` placed it; either way an overflowing field shifts
     // so the end of the text stays in view.
     let shift = field_text_shift(text_w, inner.width);
     let x = if rtl && shift == 0.0 {
         inner.right() - text_w
-    } else if text.is_empty() {
+    } else if caret_byte.is_none() {
         placeholder_left(inner.left(), draw.zoom) - shift
     } else {
         inner.left() - shift
@@ -1226,17 +1286,35 @@ fn find_field(
         let context = draw.painter.context();
         layout.draw(context, x, y, &brush);
     }
+    if let Some((start, end)) = comp_range {
+        // The composition is underlined, as in the editor pane.
+        let start16 = buffer::byte_to_utf16(&shown, start) as u32;
+        let len16 = buffer::byte_to_utf16(&shown, end) as u32 - start16;
+        if let Ok(rects) = layout.rectangles(start16, len16) {
+            for r in rects {
+                let _ = draw.painter.fill(
+                    Rect::new(
+                        x + r.left,
+                        baseline + draw.z(2.0),
+                        r.right - r.left,
+                        draw.z(1.0),
+                    ),
+                    color(t.accent_text),
+                );
+            }
+        }
+    }
     if focused && caret_on {
-        // The boundary after the last character, from the layout
-        // itself, so right-to-left text puts the caret at its left
-        // end where typing continues. For an empty field the boundary
-        // is the typed-text origin, clear before the shifted
-        // placeholder.
-        let boundary = if text.is_empty() {
-            inner.left()
-        } else {
-            let end16 = text.encode_utf16().count() as u32;
-            layout.caret(end16).map_or(inner.right(), |c| x + c.x)
+        // The boundary at the caret, from the layout itself, so
+        // right-to-left text puts the caret at its left end where
+        // typing continues. For an empty field the boundary is the
+        // typed-text origin, clear before the shifted placeholder.
+        let boundary = match caret_byte {
+            None => inner.left(),
+            Some(caret) => {
+                let pos16 = buffer::byte_to_utf16(&shown, caret) as u32;
+                layout.caret(pos16).map_or(inner.right(), |c| x + c.x)
+            }
         };
         let metrics = draw
             .text
@@ -1259,6 +1337,7 @@ fn draw_find_bar(
     hits: &mut Vec<(Rect, Hit)>,
     content: &str,
     caret_on: bool,
+    composition: Option<(&str, usize)>,
 ) {
     let t = draw.theme;
     let matches = cache.find_hits(content, &state.find_query);
@@ -1270,7 +1349,7 @@ fn draw_find_bar(
     };
     let counter = format!(
         "{current} / {total}{}",
-        if total >= 5000 { "+" } else { "" }
+        if matches.truncated { "+" } else { "" }
     );
     draw.painter.clip(bar);
     let pad = draw.z(12.0);
@@ -1315,6 +1394,7 @@ fn draw_find_bar(
         "Find in note…",
         state.focus == Focus::Find,
         caret_on,
+        composition,
     );
     if show_counter {
         draw_baseline_label(
@@ -1378,6 +1458,7 @@ fn draw_find_bar(
             "Replace with…",
             state.focus == Focus::Replace,
             caret_on,
+            composition,
         );
         let by = row2_y + row_h + draw.z(8.0);
         let mut bx = bar.right() - pad;
@@ -1419,6 +1500,7 @@ fn draw_find_bar(
             "Replace with…",
             state.focus == Focus::Replace,
             caret_on,
+            composition,
         );
         let mut bx = bar.right() - pad;
         for (label, hit, w) in [
@@ -1442,7 +1524,11 @@ pub struct Row {
     pub end: usize,
     pub top: f32,
     pub height: f32,
-    pub layout: Option<Layout>,
+    /// The row's layout, held here as well as in the cache: a cache
+    /// clear part-way through laying out the visible rows (it clears
+    /// whole past 6000 entries) must not leave the rows laid out
+    /// before it with nothing to paint.
+    pub layout: Option<Rc<Layout>>,
 }
 
 /// Lay out the visible editor rows for `content` in a pane of `width`.
@@ -1490,9 +1576,9 @@ pub fn editor_rows(
                     cache.lines.insert(key, Rc::new(layout));
                 }
             }
-            let exact_h = cache
-                .lines
-                .get(&key)
+            let layout = cache.lines.get(&key).cloned();
+            let exact_h = layout
+                .as_ref()
                 .map_or(est_h, |l| l.size().1.max(line_height));
             rows.push(Row {
                 line,
@@ -1500,10 +1586,8 @@ pub fn editor_rows(
                 end,
                 top: y,
                 height: exact_h,
-                layout: None,
+                layout,
             });
-            // The layout itself is fetched again at paint time from cache.
-            rows.last_mut().unwrap().layout = None;
             y += exact_h;
         } else {
             y += est_h;
@@ -1680,14 +1764,16 @@ fn draw_edit_pane(
             continue;
         }
         let text = &content[row.start..row.end];
-        let key = row_key(text, text_rect.width, font);
-        let Some(layout) = cache.lines.get(&key).cloned() else {
+        let Some(layout) = &row.layout else {
             continue;
         };
         // Selection and find highlights behind the text.
+        let mut cursor = Utf16Cursor::default();
         for (range, fill) in highlight_ranges(row, selection, find_matches, state.find_current) {
-            let start16 = buffer::byte_to_utf16(text, range.0 - row.start) as u32;
-            let len16 = buffer::byte_to_utf16(text, range.1 - row.start) as u32 - start16;
+            let start16 = cursor.units_at(text, range.0 - row.start);
+            let len16 = cursor
+                .units_at(text, range.1 - row.start)
+                .saturating_sub(start16);
             if let Ok(rects) = layout.rectangles(start16, len16) {
                 for r in rects {
                     let rect = Rect::new(
@@ -1698,6 +1784,7 @@ fn draw_edit_pane(
                     );
                     let fill = match fill.a {
                         1 => t.accent.fade(0.45),
+                        3 => t.accent.fade(0.65),
                         _ => t.warn.fade(0.35),
                     };
                     let _ = draw.painter.fill_rounded(rect, draw.z(2.0), color(fill));
@@ -1708,16 +1795,22 @@ fn draw_edit_pane(
             let context = draw.painter.context();
             layout.draw(context, text_rect.left(), row_top, &brush);
         }
-        // Spell underlines.
+        // Spell underlines. Ranges are in order; only the row's
+        // share is walked.
         if state.settings.spell_check && !in_trash {
-            for &(s, e) in spell_ranges {
-                if e <= row.start || s >= row.end {
-                    continue;
+            let mut cursor = Utf16Cursor::default();
+            let first = spell_ranges.partition_point(|&(_, e)| e <= row.start);
+            for &(s, e) in spell_ranges.iter().skip(first) {
+                if s >= row.end {
+                    break;
                 }
                 let s = s.max(row.start);
                 let e = e.min(row.end);
-                let start16 = buffer::byte_to_utf16(text, s - row.start) as u32;
-                let len16 = buffer::byte_to_utf16(text, e - row.start) as u32 - start16;
+                if e <= s {
+                    continue;
+                }
+                let start16 = cursor.units_at(text, s - row.start);
+                let len16 = cursor.units_at(text, e - row.start).saturating_sub(start16);
                 if let Ok(rects) = layout.rectangles(start16, len16) {
                     for r in rects {
                         // Hung from the line's baseline, not the line
@@ -1876,6 +1969,12 @@ fn draw_composition(
     width
 }
 
+/// The ranges to paint behind one row: the selection (kind 1), the
+/// find matches (kind 2), and the current match (kind 3, painted
+/// stronger — the counter says which of the matches is current, and
+/// the paint has to agree or there is no way to see it). Matches are
+/// in order, so the row's share is found by binary search instead of
+/// walking every match (up to the 5000 cap) for every visible row.
 fn highlight_ranges(
     row: &Row,
     selection: (usize, usize),
@@ -1883,7 +1982,6 @@ fn highlight_ranges(
     current: usize,
 ) -> Vec<((usize, usize), Rgb)> {
     let mut out = Vec::new();
-    let _ = current;
     if selection.0 < selection.1 && selection.1 > row.start && selection.0 < row.end {
         out.push((
             (selection.0.max(row.start), selection.1.min(row.end)),
@@ -1895,20 +1993,51 @@ fn highlight_ranges(
             },
         ));
     }
-    for &(s, e) in find {
-        if e > row.start && s < row.end {
+    let first = find.partition_point(|&(_, e)| e <= row.start);
+    for (index, &(s, e)) in find.iter().enumerate().skip(first) {
+        if s >= row.end {
+            break;
+        }
+        if e > s {
             out.push((
                 (s.max(row.start), e.min(row.end)),
                 Rgb {
                     r: 0,
                     g: 0,
                     b: 0,
-                    a: 2,
+                    a: if index == current { 3 } else { 2 },
                 },
             ));
         }
     }
     out
+}
+
+/// Byte offsets to UTF-16 units for a run of ranges in order, without
+/// recounting the line from its start for every range: a huge line
+/// with thousands of find matches or spell ranges in it was counted
+/// once per range per frame. A position behind the cursor restarts
+/// the count, so out-of-order ranges still answer rightly.
+#[derive(Default)]
+struct Utf16Cursor {
+    byte: usize,
+    units: usize,
+}
+
+impl Utf16Cursor {
+    fn units_at(&mut self, text: &str, byte: usize) -> u32 {
+        let byte = buffer::snap(text, byte);
+        if byte < self.byte {
+            self.byte = 0;
+            self.units = 0;
+        }
+        self.units += text[self.byte..byte]
+            .chars()
+            .map(char::len_utf16)
+            .sum::<usize>();
+        self.byte = byte;
+        self.units as u32
+    }
 }
 
 fn pane_banner(draw: &mut Draw, pane: Rect, top: f32, text: &str, accent: Rgb) -> f32 {
@@ -2135,9 +2264,29 @@ fn draw_preview_pane(
     // The parsed preview is reused until the text changes. Comparing the
     // text is a single memory compare, cheaper than hashing it, and the
     // document is borrowed out of the cache rather than copied each frame.
-    let (source, document) = match cache.preview.take() {
-        Some((source, document)) if source == content => (source, document),
-        _ => (content.to_string(), crate::model::markdown::parse(content)),
+    let (source, document, mut heights) = match cache.preview.take() {
+        Some((source, document, heights)) if source == content => (source, document, heights),
+        _ => (
+            content.to_string(),
+            crate::model::markdown::parse(content),
+            None,
+        ),
+    };
+    // Block heights for this width and size, measured once. They
+    // travel with the parsed document, so a text change drops them
+    // with it; a width, font size or zoom change remeasures.
+    let heights_key = (body.width.to_bits(), base.to_bits(), draw.zoom.to_bits());
+    let heights = match heights.take() {
+        Some((w, b, z, heights))
+            if (w, b, z) == heights_key && heights.len() == document.blocks.len() =>
+        {
+            heights
+        }
+        _ => document
+            .blocks
+            .iter()
+            .map(|block| block_height(draw, block, body.width, base))
+            .collect(),
     };
     let session = state
         .selected_note()
@@ -2148,8 +2297,7 @@ fn draw_preview_pane(
     // Where each block stands, for split-view scroll sync. This was
     // never recorded, so the sync in app::mod could never run.
     let mut placed: Vec<(usize, f32, f32)> = Vec::with_capacity(document.blocks.len());
-    for block in &document.blocks {
-        let height = block_height(draw, block, body.width, base);
+    for (block, &height) in document.blocks.iter().zip(&heights) {
         placed.push((block.source_line, y + scroll - body.top(), height));
         if y + height >= pane.top() && y <= pane.bottom() {
             draw_block(
@@ -2160,11 +2308,16 @@ fn draw_preview_pane(
                 base,
                 hits,
                 cache,
+                false,
             );
         }
         y += height;
     }
-    cache.preview = Some((source, document));
+    cache.preview = Some((
+        source,
+        document,
+        Some((heights_key.0, heights_key.1, heights_key.2, heights)),
+    ));
     cache.preview_blocks = placed;
     draw.painter.unclip();
     let total = y + scroll - body.top() + top_pad * 2.0;
@@ -2190,8 +2343,22 @@ fn block_font(block: &Block, base: f32) -> Font {
     }
 }
 
+/// The text a block lays out. A code block's text lives in `code`,
+/// not in spans — joining the spans gave an empty card. One trailing
+/// break is the fence's, not a blank last line of code.
 fn block_text(block: &Block) -> String {
+    if block.kind == BlockKind::CodeBlock {
+        let code = block.code.strip_suffix('\n').unwrap_or(&block.code);
+        return code.strip_suffix('\r').unwrap_or(code).to_string();
+    }
     block.spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+/// Body text colour in the preview: the text colour, not muted.
+/// Styled runs already painted in the text colour, so plain words
+/// sat washed out beside their own bold words. A quote keeps muted.
+fn body_rgb(theme: &crate::model::theme::Theme, in_quote: bool) -> Rgb {
+    if in_quote { theme.muted } else { theme.text }
 }
 
 /// The line spacing a block is drawn with. Measuring a block with a
@@ -2206,13 +2373,92 @@ fn block_line_spacing(block: &Block, font: Font) -> f32 {
     }
 }
 
+/// The height of a block's own spans laid out at `width`, with no
+/// bottom margin. Zero when the block has no span text — a quote or
+/// a loose list item carries its words in child paragraphs, and
+/// measuring its own empty spans gave it one empty line.
+fn spans_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
+    let text = block_text(block);
+    if text.is_empty() {
+        return 0.0;
+    }
+    let font = block_font(block, base);
+    let spacing = block_line_spacing(block, font);
+    let layout = draw.text.layout_styled(
+        &text,
+        font,
+        width,
+        Wrap::AtWords,
+        Direction::of(&text),
+        Some(spacing),
+        &run_styles(block, draw.theme, base),
+    );
+    layout.map_or(spacing, |l| l.size().1)
+}
+
+/// One table cell laid out in its column: wrapped at the column's
+/// inner width, so a `<br>` break or a long word takes the lines it
+/// needs instead of clipping at the cell edge.
+fn cell_layout(draw: &Draw, cell: &Block, inner_w: f32, base: f32) -> Option<Layout> {
+    let text = block_text(cell);
+    draw.text
+        .layout_styled(
+            &text,
+            Font::new(Family::Sans, base),
+            inner_w.max(0.0),
+            Wrap::AtWords,
+            Direction::of(&text),
+            Some(base * 1.4),
+            &run_styles(cell, draw.theme, base),
+        )
+        .ok()
+}
+
+/// A table row's height from its tallest cell: the old fixed row
+/// height, or the cell's lines plus padding when they need more.
+fn table_row_height(tallest_cell: f32, base: f32) -> f32 {
+    (base * 2.2).max(tallest_cell + base * 0.8)
+}
+
+fn table_columns(block: &Block) -> usize {
+    block
+        .children
+        .iter()
+        .map(|row| row.children.len())
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Each table row's height at `width`, measured the way the cells
+/// are drawn.
+fn table_row_heights(draw: &mut Draw, block: &Block, width: f32, base: f32) -> Vec<f32> {
+    let col_w = width / table_columns(block) as f32;
+    let inner_w = (col_w - draw.z(24.0)).max(0.0);
+    block
+        .children
+        .iter()
+        .map(|row| {
+            let tallest = row
+                .children
+                .iter()
+                .filter_map(|cell| cell_layout(draw, cell, inner_w, base))
+                .map(|layout| layout.size().1)
+                .fold(0.0f32, f32::max);
+            table_row_height(tallest, base)
+        })
+        .collect()
+}
+
 fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
     match block.kind {
         BlockKind::Rule => draw.z(49.0),
         BlockKind::Paragraph if is_image_block(block) => draw.z(220.0),
         BlockKind::Table => {
-            let rows = block.children.len().max(1) as f32;
-            rows * base * 2.2 + draw.z(12.0)
+            table_row_heights(draw, block, width, base)
+                .iter()
+                .sum::<f32>()
+                + draw.z(12.0)
         }
         BlockKind::List => {
             // Drawn starting 6 points down, each child carrying its
@@ -2224,6 +2470,44 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
                 .map(|child| block_height(draw, child, width - draw.z(24.0), base))
                 .sum::<f32>()
                 + draw.z(6.0)
+        }
+        BlockKind::BlockQuote => {
+            // The words are in the child blocks; the quote's own
+            // spans (raw HTML) come first when it has any.
+            let inner_w = (width - draw.z(19.0)).max(0.0);
+            let own = spans_height(draw, block, inner_w, base);
+            let children: f32 = block
+                .children
+                .iter()
+                .map(|child| block_height(draw, child, inner_w, base))
+                .sum();
+            let total = if own > 0.0 && children > 0.0 {
+                own + draw.z(12.0) + children
+            } else {
+                own + children
+            };
+            if total > 0.0 {
+                total
+            } else {
+                line_height(base) + draw.z(12.0)
+            }
+        }
+        BlockKind::Item => {
+            // A tight item's words are its own spans; a loose item's
+            // are child paragraphs, and either may carry a nested
+            // list or quote after them.
+            let own = spans_height(draw, block, width, base);
+            let children: f32 = block
+                .children
+                .iter()
+                .map(|child| block_height(draw, child, width, base))
+                .sum();
+            match (own > 0.0, children > 0.0) {
+                (true, true) => own + children,
+                (true, false) => own + draw.z(12.0),
+                (false, true) => children,
+                (false, false) => line_height(base) + draw.z(12.0),
+            }
         }
         BlockKind::CodeBlock => {
             // Measured the way it is drawn: unwrapped, at code
@@ -2246,20 +2530,18 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
             let h = layout.map_or(block_line_spacing(block, font), |l| l.size().1);
             h + draw.z(28.0) + draw.z(12.0)
         }
+        _ if !block.children.is_empty() && block_text(block).is_empty() => block
+            .children
+            .iter()
+            .map(|child| block_height(draw, child, width, base))
+            .sum(),
         _ => {
-            let font = block_font(block, base);
-            let text = block_text(block);
-            let spacing = block_line_spacing(block, font);
-            let layout = draw.text.layout_styled(
-                &text,
-                font,
-                width,
-                Wrap::AtWords,
-                Direction::of(&text),
-                Some(spacing),
-                &run_styles(block, draw.theme, base),
-            );
-            let h = layout.map_or(spacing, |l| l.size().1);
+            let h = spans_height(draw, block, width, base);
+            let h = if h > 0.0 {
+                h
+            } else {
+                block_line_spacing(block, block_font(block, base))
+            };
             h + draw.z(12.0)
         }
     }
@@ -2279,11 +2561,11 @@ fn run_styles(block: &Block, theme: &crate::model::theme::Theme, base: f32) -> V
                 italic: span.italic,
                 size: if span.code { Some(base * 0.81) } else { None },
                 family: if span.code { Some(Family::Mono) } else { None },
-                color: Some(color(if span.link.is_some() {
-                    theme.accent_text
-                } else {
-                    theme.text
-                })),
+                // Only links carry their own colour. A bold or code
+                // run painted in the text colour over a muted quote
+                // (or any body colour but the text colour) stood
+                // darker than the plain words around it.
+                color: span.link.is_some().then_some(color(theme.accent_text)),
                 underline: span.link.is_some(),
                 strike: span.strike,
             });
@@ -2293,6 +2575,40 @@ fn run_styles(block: &Block, theme: &crate::model::theme::Theme, base: f32) -> V
     styles
 }
 
+/// Draw a block's children stacked from `top` inside `rect`'s
+/// width, each at the height `block_height` measured for it.
+/// Returns where the next thing goes.
+#[allow(clippy::too_many_arguments)]
+fn draw_children(
+    draw: &mut Draw,
+    state: &State,
+    block: &Block,
+    left: f32,
+    mut top: f32,
+    width: f32,
+    base: f32,
+    hits: &mut Vec<(Rect, Hit)>,
+    cache: &mut EditorCache,
+    in_quote: bool,
+) -> f32 {
+    for child in &block.children {
+        let h = block_height(draw, child, width, base);
+        draw_block(
+            draw,
+            state,
+            child,
+            Rect::new(left, top, width, h),
+            base,
+            hits,
+            cache,
+            in_quote,
+        );
+        top += h;
+    }
+    top
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_block(
     draw: &mut Draw,
     state: &State,
@@ -2301,6 +2617,7 @@ fn draw_block(
     base: f32,
     hits: &mut Vec<(Rect, Hit)>,
     cache: &mut EditorCache,
+    in_quote: bool,
 ) {
     let t = draw.theme;
     match block.kind {
@@ -2344,6 +2661,7 @@ fn draw_block(
             let text = block_text(block);
             let font = block_font(block, base);
             let mut styles = Vec::new();
+            let mut cursor = Utf16Cursor::default();
             for (s, e, role) in crate::model::highlight::highlight(&text, &block.code_lang) {
                 let rgb = match role {
                     crate::model::highlight::Role::Keyword => t.code_keyword,
@@ -2352,9 +2670,10 @@ fn draw_block(
                     crate::model::highlight::Role::Comment => t.code_comment,
                     crate::model::highlight::Role::Function => t.code_function,
                 };
+                let start = cursor.units_at(&text, s);
                 styles.push(RunStyle {
-                    start: buffer::byte_to_utf16(&text, s) as u32,
-                    len: (buffer::byte_to_utf16(&text, e) - buffer::byte_to_utf16(&text, s)) as u32,
+                    start,
+                    len: cursor.units_at(&text, e).saturating_sub(start),
                     weight: None,
                     italic: false,
                     size: None,
@@ -2398,10 +2717,41 @@ fn draw_block(
             let inner = Rect::new(
                 rect.left() + draw.z(19.0),
                 rect.top(),
-                rect.width - draw.z(19.0),
+                (rect.width - draw.z(19.0)).max(0.0),
                 rect.height,
             );
-            draw_spans(draw, block, inner, base, t.muted, true);
+            // The words are in the child blocks (a paragraph, a
+            // list, another quote); the quote's own spans are only
+            // raw-HTML text. Drawing the spans alone left every
+            // markdown quote empty.
+            let mut y = inner.top();
+            if !block_text(block).is_empty() {
+                let own = spans_height(draw, block, inner.width, base);
+                draw_spans(
+                    draw,
+                    block,
+                    Rect::new(inner.left(), y, inner.width, own),
+                    base,
+                    t.muted,
+                    true,
+                );
+                y += own;
+                if !block.children.is_empty() {
+                    y += draw.z(12.0);
+                }
+            }
+            draw_children(
+                draw,
+                state,
+                block,
+                inner.left(),
+                y,
+                inner.width,
+                base,
+                hits,
+                cache,
+                true,
+            );
         }
         BlockKind::List => {
             let mut y = rect.top() + draw.z(6.0);
@@ -2465,18 +2815,62 @@ fn draw_block(
                     base,
                     hits,
                     cache,
+                    in_quote,
                 );
                 y += h;
             }
         }
         BlockKind::Table => {
-            draw_table(draw, cache, block, rect, base);
+            draw_table(draw, block, rect, base, in_quote);
         }
         BlockKind::Paragraph if is_image_block(block) => {
             draw_image(draw, state, block, rect, base, cache);
         }
+        BlockKind::Item => {
+            // Tight item: its own spans. Loose item: child
+            // paragraphs. Either may carry nested blocks after.
+            let mut y = rect.top();
+            if !block_text(block).is_empty() {
+                let own = spans_height(draw, block, rect.width, base);
+                draw_spans(
+                    draw,
+                    block,
+                    Rect::new(rect.left(), y, rect.width, own),
+                    base,
+                    body_rgb(t, in_quote),
+                    in_quote,
+                );
+                y += own;
+            }
+            draw_children(
+                draw,
+                state,
+                block,
+                rect.left(),
+                y,
+                rect.width,
+                base,
+                hits,
+                cache,
+                in_quote,
+            );
+        }
+        _ if !block.children.is_empty() && block_text(block).is_empty() => {
+            draw_children(
+                draw,
+                state,
+                block,
+                rect.left(),
+                rect.top(),
+                rect.width,
+                base,
+                hits,
+                cache,
+                in_quote,
+            );
+        }
         _ => {
-            draw_spans(draw, block, rect, base, t.muted, false);
+            draw_spans(draw, block, rect, base, body_rgb(t, in_quote), in_quote);
         }
     }
 }
@@ -2513,44 +2907,40 @@ fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, i
     }
 }
 
-fn draw_table(draw: &mut Draw, cache: &mut EditorCache, block: &Block, rect: Rect, base: f32) {
+fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32, in_quote: bool) {
     let t = draw.theme;
     let rows = &block.children;
     if rows.is_empty() {
         return;
     }
-    let cols = rows
-        .iter()
-        .map(|r| r.children.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let cols = table_columns(block);
     let col_w = rect.width / cols as f32;
-    let row_h = base * 2.2;
+    let inner_w = (col_w - draw.z(24.0)).max(0.0);
+    // Row heights from the cells as drawn: a `<br>` break or a long
+    // cell wraps to more lines and the row grows, instead of the
+    // second line clipping under a fixed row height.
+    let heights = table_row_heights(draw, block, rect.width, base);
     let mut y = rect.top();
     for (ri, row) in rows.iter().enumerate() {
+        let row_h = heights.get(ri).copied().unwrap_or(base * 2.2);
         if ri == 0 {
             let _ = draw
                 .painter
                 .fill(Rect::new(rect.left(), y, rect.width, row_h), color(t.glass));
         }
-        for (ci, cell) in row.children.iter().enumerate() {
+        for ci in 0..cols {
             let cell_rect = Rect::new(rect.left() + ci as f32 * col_w, y, col_w, row_h);
             let _ = draw
                 .painter
                 .stroke_rounded(cell_rect, 0.0, 1.0, color(t.glass_border));
-            let text = block_text(cell);
-            // Baseline centred on cap height in the row, the same
-            // rule as the checkbox: line-box centring leaves the
-            // words sitting low in the cell.
-            let cap = draw
-                .text
-                .font_metrics(Font::new(Family::Sans, base))
-                .map_or(base * 0.69, |m| m.cap_height);
-            // The column alignment the markdown asked for, which was
-            // parsed and then ignored: every cell drew left-aligned.
-            let font = draw.font(state_font_size(base, draw.zoom));
-            let text_w = draw.measure(&text, font);
+            let Some(cell) = row.children.get(ci) else {
+                continue;
+            };
+            let Some(layout) = cell_layout(draw, cell, inner_w, base) else {
+                continue;
+            };
+            // The column alignment the markdown asked for, per line
+            // inside the cell's inner width.
             let align = cell
                 .align
                 .first()
@@ -2558,35 +2948,30 @@ fn draw_table(draw: &mut Draw, cache: &mut EditorCache, block: &Block, rect: Rec
                 .filter(|a| *a != Align::None)
                 .or_else(|| block.align.get(ci).copied())
                 .unwrap_or(Align::None);
-            let text_x = match align {
-                Align::Center => cell_rect.left() + ((col_w - text_w) / 2.0).max(draw.z(12.0)),
-                Align::Right => {
-                    (cell_rect.right() - draw.z(12.0) - text_w).max(cell_rect.left() + draw.z(12.0))
-                }
-                _ => cell_rect.left() + draw.z(12.0),
+            match align {
+                Align::Center => layout.centre_lines(),
+                Align::Right => layout.align_trailing(),
+                _ => {}
+            }
+            let rgb = if ri == 0 {
+                t.text
+            } else {
+                body_rgb(t, in_quote)
             };
-            draw_baseline_label(
-                draw,
-                Some(cache),
-                text_x,
-                cell_rect.top() + row_h / 2.0 + cap / 2.0,
-                Rect::new(
+            draw.painter.clip(cell_rect);
+            if let Ok(brush) = draw.painter.brush(color(rgb)) {
+                let context = draw.painter.context();
+                layout.draw(
+                    context,
                     cell_rect.left() + draw.z(12.0),
-                    cell_rect.top(),
-                    (col_w - draw.z(24.0)).max(0.0),
-                    row_h,
-                ),
-                &text,
-                font,
-                if ri == 0 { t.text } else { t.muted },
-            );
+                    cell_rect.top() + base * 0.4,
+                    &brush,
+                );
+            }
+            draw.painter.unclip();
         }
         y += row_h;
     }
-}
-
-fn state_font_size(base: f32, zoom: f32) -> f32 {
-    base / zoom
 }
 
 fn draw_image(
@@ -2642,4 +3027,155 @@ fn draw_image(
 
 fn is_image_block(block: &Block) -> bool {
     block.spans.len() == 1 && block.spans[0].image.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(start: usize, end: usize) -> Row {
+        Row {
+            line: 0,
+            start,
+            end,
+            top: 0.0,
+            height: 10.0,
+            layout: None,
+        }
+    }
+
+    #[test]
+    fn the_current_find_match_paints_stronger_than_the_rest() {
+        let find = [(0, 2), (10, 12), (20, 22), (30, 32)];
+        let ranges = highlight_ranges(&row(10, 25), (0, 0), &find, 2);
+        assert_eq!(
+            ranges,
+            vec![
+                (
+                    (10, 12),
+                    Rgb {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 2
+                    }
+                ),
+                (
+                    (20, 22),
+                    Rgb {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 3
+                    }
+                ),
+            ],
+            "only the row's matches, the current one marked"
+        );
+        // A current index past the matches marks nothing.
+        let ranges = highlight_ranges(&row(0, 40), (1, 3), &find, 99);
+        assert!(ranges.iter().all(|(_, fill)| fill.a != 3));
+        assert_eq!(ranges[0].1.a, 1, "the selection still leads");
+    }
+
+    #[test]
+    fn utf16_cursor_counts_once_and_restarts_backwards() {
+        let text = "aé𐍈b";
+        let mut cursor = Utf16Cursor::default();
+        assert_eq!(cursor.units_at(text, 1), 1);
+        assert_eq!(cursor.units_at(text, 3), 2);
+        assert_eq!(cursor.units_at(text, 7), 4);
+        assert_eq!(cursor.units_at(text, 8), 5);
+        assert_eq!(cursor.units_at(text, 1), 1, "backwards restarts");
+        assert_eq!(cursor.units_at(text, 2), 1, "inside é snaps down");
+    }
+
+    #[test]
+    fn stats_do_not_leak_into_an_empty_note() {
+        let mut cache = EditorCache {
+            text_revision: Some(7),
+            ..EditorCache::default()
+        };
+        assert_eq!(cache.stats("one two").words, 2);
+        // The same counts keyed by revision are reused.
+        assert_eq!(cache.stats("one two").words, 2);
+        // A note with no session (no revision) and no text must not
+        // inherit the counted note's numbers through an empty-string
+        // sentinel.
+        cache.text_revision = None;
+        let stats = cache.stats("");
+        assert_eq!(stats.words, 0);
+        assert_eq!(stats.characters, 0);
+        assert!(stats.tags.is_empty());
+    }
+
+    #[test]
+    fn a_find_field_shows_its_composition() {
+        let (shown, caret, comp) = field_display("ab", "Find…", true, Some(("中文", 3)));
+        assert_eq!(shown, "ab中文");
+        assert_eq!(caret, Some(5));
+        assert_eq!(comp, Some((2, 8)));
+        // An unfocused field does not compose, and an empty focused
+        // field with no composition shows the placeholder.
+        assert_eq!(
+            field_display("ab", "Find…", false, Some(("中文", 3))).0,
+            "ab"
+        );
+        let (shown, caret, comp) = field_display("", "Find…", true, None);
+        assert_eq!(shown, "Find…");
+        assert_eq!(caret, None);
+        assert_eq!(comp, None);
+        // Composing into an empty field replaces the placeholder.
+        assert_eq!(field_display("", "Find…", true, Some(("中", 3))).0, "中");
+    }
+
+    #[test]
+    fn preview_text_comes_from_where_the_parser_put_it() {
+        // Code: in `code`, spans empty, one trailing break dropped.
+        let doc = crate::model::markdown::parse("```\none\ntwo\n```");
+        assert_eq!(block_text(&doc.blocks[0]), "one\ntwo");
+        // Quote: the words are in the child paragraph.
+        let doc = crate::model::markdown::parse("> one\n> two");
+        let quote = &doc.blocks[0];
+        assert_eq!(quote.kind, BlockKind::BlockQuote);
+        assert_eq!(block_text(&quote.children[0]), "one\ntwo");
+        // Loose list: the item's words are in a child paragraph.
+        let doc = crate::model::markdown::parse("- one\n\n- two");
+        let item = &doc.blocks[0].children[0];
+        assert_eq!(item.kind, BlockKind::Item);
+        assert!(
+            item.children.iter().any(|child| block_text(child) == "one"),
+            "loose item carries its text in a child: {item:?}"
+        );
+        // Tight list: the item's own spans.
+        let doc = crate::model::markdown::parse("- one\n- two");
+        assert_eq!(block_text(&doc.blocks[0].children[0]), "one");
+        // A table cell break is a newline the cell layout breaks on.
+        let doc = crate::model::markdown::parse("| A |\n| --- |\n| one<br>two |");
+        let cell = &doc.blocks[0].children[1].children[0];
+        assert_eq!(block_text(cell), "one\ntwo");
+    }
+
+    #[test]
+    fn a_table_row_grows_for_a_multi_line_cell() {
+        // One line at the old fixed height; two lines of 1.4em
+        // spacing plus padding need more.
+        assert_eq!(table_row_height(14.0 * 1.4, 14.0), 14.0 * 2.2);
+        assert_eq!(
+            table_row_height(2.0 * 14.0 * 1.4, 14.0),
+            2.0 * 14.0 * 1.4 + 14.0 * 0.8
+        );
+    }
+
+    #[test]
+    fn preview_body_is_the_text_colour_outside_a_quote() {
+        let theme = crate::model::theme::Theme::derive(
+            crate::model::theme::palette("royal"),
+            crate::model::theme::Mode::Light,
+            70,
+        );
+        assert_eq!(body_rgb(&theme, false), theme.text);
+        assert_eq!(body_rgb(&theme, true), theme.muted);
+        assert_ne!(theme.text, theme.muted);
+    }
 }
