@@ -777,6 +777,7 @@ fn draw_drawer(
     let mut row = |draw: &mut Draw,
                    hits: &mut Hits,
                    icon: Icon,
+                   key: &str,
                    label: &str,
                    count: Option<usize>,
                    selected: bool,
@@ -790,7 +791,7 @@ fn draw_drawer(
         let visible_row = rect.intersect(viewport);
         let h = draw.hover("drawer-row", visible_row, !visible_row.is_empty());
         let on = draw.spring(
-            motion::key_of("drawer-on", label),
+            motion::key_of("drawer-on", key),
             if selected { 1.0 } else { 0.0 },
             half::SLIDE,
         );
@@ -854,6 +855,7 @@ fn draw_drawer(
         draw,
         hits,
         Icon::Archive,
+        "scope-all",
         "All notes",
         Some(state.notes.len()),
         state.scope == Scope::All,
@@ -865,6 +867,7 @@ fn draw_drawer(
         draw,
         hits,
         Icon::Inbox,
+        "scope-no-folder",
         "No folder",
         Some(root_count),
         state.scope == Scope::NoFolder,
@@ -877,6 +880,7 @@ fn draw_drawer(
             draw,
             hits,
             Icon::Folder,
+            &format!("scope-folder:{}", folder.name),
             &folder.name.clone(),
             Some(folder.count),
             selected,
@@ -888,6 +892,7 @@ fn draw_drawer(
         draw,
         hits,
         Icon::Trash2,
+        "scope-trash",
         "Trash",
         Some(state.trash.len()),
         state.scope == Scope::Trash,
