@@ -5,16 +5,16 @@
 <h1 align="center">Folio</h1>
 
 <p align="center">
-  A small, fast, portable notes app for Windows.<br>
-  Notes are plain Markdown files on disk — no accounts, no cloud, no lock-in.<br>
-  If the app ever goes away, your notes stay readable.
+  A portable notes app for Windows. Notes are plain Markdown files
+  on disk — no account, no cloud, no lock-in. If the app ever goes
+  away, your notes stay readable.
 </p>
 
 <p align="center">
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
-  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-2.8_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/download_size-2.9_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -41,36 +41,40 @@
 
 ## Download
 
-Get `Folio.exe` from the [Releases](https://github.com/iK4w4/Folio/releases)
-page and run it. One portable file — drop it in any folder or on a
-USB drive. Everything it needs lives next to the exe.
+Download `Folio.exe` from the
+[Releases](https://github.com/iK4w4/Folio/releases) page and run it.
+Windows 10 or 11. One portable file, no installer — put it in any
+folder or on a USB drive. Everything it needs lives next to the exe.
+Each release lists the SHA-256 of the exe so you can verify the
+download.
 
 ## Features
 
 | | |
 |---|---|
-| **No titles** | The first line *is* the note — files are named from the date and first words (Persian, Arabic, Cyrillic, CJK, and Latin all work) |
-| **Instant autosave** | Saves 500 ms after every keystroke, and right away on note switch or window close |
-| **Undo that lasts** | Undo/redo survives autosave — saving never resets the stack |
-| **Folders** | Real subfolders under `Notes/` — drag a note onto a folder to move it |
-| **Right-click actions** | Pin, move, duplicate, export, and trash, all in the note's menu |
-| **Search & sort** | Live search over title and body with phrase, exclusion, and typo-tolerant matching; sort by Created, Newest, Oldest, or A–Z |
+| **No titles** | The first line is the note. Files are named from the date and first words, in any script |
+| **Autosave** | Saves 500 ms after every keystroke, and right away on note switch or window close |
+| **Undo** | Undo and redo survive autosave; saving never resets the stack |
+| **Folders** | Real subfolders under `Notes/`. Drag a note onto a folder to move it |
+| **Note actions** | Pin, move, duplicate, export, and trash from the note's right-click menu |
+| **Search and sort** | Search over title and body with phrases, exclusions, and typo tolerance; sort by Created, Newest, Oldest, or A–Z |
 | **Quick switcher** | Ctrl+O jumps to any note by part of its title or folder name |
-| **Find & Replace** | In the editor's find bar, with the same forgiving matching as search |
+| **Find and replace** | In the editor's find bar, with the same matching as search |
 | **Previous versions** | Every note keeps earlier versions of itself, restorable from the note's menu |
-| **Crash recovery** | Work in progress is parked on disk as you type and offered back after a crash or power cut |
+| **Crash recovery** | Work in progress is kept on disk as you type and offered back after a crash or power cut |
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
-| **Opens any encoding** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters, and convert to UTF-8 when saved |
-| **Backup file** | `All Notes.txt` next to the exe holds the whole collection, rewritten after every change — the previous copy is kept as `All Notes.previous.txt`, and every backup carries an integrity check |
+| **Text encodings** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters and convert to UTF-8 when saved |
+| **Backup file** | `All Notes.txt` next to the exe holds the whole collection and is rewritten after every change. The previous copy is kept, and every backup carries an integrity check |
 | **Themes** | Dark and Light mode, sixteen color palettes, an adjustable glass effect, zoom 90–150% |
-| **Gentle motion** | Dialogs, menus, cards and panes fade and slide in; follows Windows' "Show animations" setting and costs nothing when idle |
+| **Motion** | Dialogs, menus, cards, and panes fade and slide in. Follows the Windows "Show animations" setting |
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
+| **Right-to-left text** | Persian, Arabic, and Hebrew notes shape and edit correctly, including mixed-direction lines |
 | **Single instance** | Opening Folio again focuses the running window instead of a second copy |
-| **Fully offline** | No accounts, no cloud, no tracking, no network calls |
+| **Offline** | No account, no cloud, no tracking, no network calls |
 
 ## Where your data lives
 
-Everything sits next to the exe — the app is fully portable:
+Everything sits next to the exe:
 
 ```
 Folio.exe
@@ -87,11 +91,29 @@ History/          previous versions of your notes
 Exports/          exported notes and backups
 All Notes.txt     the whole collection, as one backup file
 All Notes.previous.txt  the previous backup, kept in case the newest is lost
-folio.log         a plain log file, written only when something goes wrong
+folio.log         written only when something goes wrong
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
-A copy of `All Notes.txt` is also kept in step in a `Folio` folder in your Documents, so a copy survives outside the app folder. Preferences → Backup can save a backup copy wherever you like.
+A copy of `All Notes.txt` is also kept in a `Folio` folder in your
+Documents. Preferences → Backup can save a backup copy wherever you
+like.
+
+## Security
+
+Folio is fully offline and stores everything as plain files.
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+**Plain files means no encryption.** Your notes are readable by
+anyone who can open the Folio folder; there is no password or lock.
+Do not keep secrets in Folio unless the folder itself is protected.
+
+**The backup lives in the same folder.** `All Notes.txt` and its
+previous copy protect against a bad save or a deleted note, not
+against losing the folder or the disk. Keep a second copy somewhere
+else.
+
+Each note is capped at 4 MB of text.
 
 ## Build from source
 
@@ -106,24 +128,6 @@ cargo build --release --locked
 Output: `target\x86_64-pc-windows-msvc\release\Folio.exe`.
 Cross-compiling from Linux works with `cargo-xwin`:
 `cargo xwin build --release --target x86_64-pc-windows-msvc`.
-
-## Security
-
-Folio is fully offline and stores everything as plain files you
-own. See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
-
-**Plain files means no encryption.** Your notes are readable by
-anyone who can open the Folio folder — there is no password or lock.
-Don't keep secrets in Folio unless the folder itself is protected
-(a private user account, an encrypted drive).
-
-**The backup lives in the same folder.** `All Notes.txt` (and its
-previous copy) protect you against a bad save or a deleted note,
-not against losing the folder or the disk. Copy the folder — or use
-Preferences → Backup — to keep a second copy somewhere else.
-
-Each note is capped at 4 MB of text, which is far beyond any real
-note.
 
 ## Credits
 
