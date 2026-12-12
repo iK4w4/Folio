@@ -14,6 +14,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowRect, IsWindow, MINMAXINFO, SendMessageW, WM_APP, WM_GETMINMAXINFO,
 };
 
+/// Window tests share process-wide state (the class, DPI awareness),
+/// so they run one at a time even though the harness runs tests in
+/// parallel.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const OUTER: u32 = WM_APP + 10;
 const INNER: u32 = WM_APP + 11;
 
@@ -87,6 +92,7 @@ impl Events for Probe {
 
 #[test]
 fn the_window_opens_the_way_folios_does() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     window::sharp_on_every_screen().unwrap();
     let options = Options {
         title: "Folio test",
@@ -137,6 +143,7 @@ fn the_window_opens_the_way_folios_does() {
 
 #[test]
 fn a_failure_while_opening_ends_the_program_with_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     struct Refusing;
     impl Events for Refusing {
         fn opened(&mut self, _window: Window) -> Result<()> {
@@ -165,6 +172,7 @@ fn a_failure_while_opening_ends_the_program_with_it() {
 
 #[test]
 fn the_window_is_called_folio_and_is_gone_after_the_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     struct Closing(Option<Window>);
     impl Events for Closing {
         fn opened(&mut self, window: Window) -> Result<()> {
