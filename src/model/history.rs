@@ -166,6 +166,10 @@ impl History {
         if text == self.present {
             return;
         }
+        // Cursors are clamped to the documents they belong to, so
+        // undo and redo can never hand back a caret past the end.
+        let before = before.min(self.present.chars().count());
+        let after = after.min(text.chars().count());
         let (start, removed, inserted) = diff_region(&self.present, text);
         let involves_newline = inserted.contains('\n') || removed.contains('\n');
         let paste_like = inserted.chars().count() > 50 || removed.chars().count() > 50;
@@ -482,5 +486,17 @@ mod tests {
         }
         assert_eq!(drain_undo(&mut h), 500);
         assert_eq!(h.present(), "a".repeat(100));
+    }
+
+    #[test]
+    fn cursors_are_clamped_to_their_documents() {
+        let mut history = History::new("abc", 0);
+        history.record("abcd", 999, 999, Kind::Type, true);
+        let (text, cursor) = history.undo().unwrap();
+        assert_eq!(text, "abc");
+        assert_eq!(cursor, 3);
+        let (text, cursor) = history.redo().unwrap();
+        assert_eq!(text, "abcd");
+        assert_eq!(cursor, 4);
     }
 }
