@@ -53,6 +53,9 @@ impl Log {
             .append(true)
             .open(&self.0.path)
         {
+            // One event, one line: a message carrying a newline
+            // (a path can) must not forge a second log line.
+            let message = message.replace(['\n', '\r'], " ");
             let _ = writeln!(file, "[{}] {}", Moment::now().rfc3339(), message);
         }
     }
@@ -184,5 +187,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_message_cannot_forge_a_second_line() {
+        let scratch = Scratch::new("log-forge");
+        let log = Log::open(scratch.path());
+        log.write("first\n[2099-01-01] forged");
+        let text = fs::read_to_string(scratch.path().join("folio.log")).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("forged"));
     }
 }
