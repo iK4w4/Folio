@@ -744,8 +744,13 @@ impl Theme {
                 s5,
                 s1.mix(s2, 0.5),
                 s4,
-                s5.mix(s4, 0.3),
-                s5.mix(s4, 0.55),
+                // Secondary text leans to the text colour, not the accent,
+                // so a preview line never reads as a link. Faint is the
+                // same calm mix taken further toward the background —
+                // never the accent, which made timestamps and counts
+                // read as links too. Both are stepped to 4.5:1 below.
+                s5.mix(s1, 0.32),
+                s5.mix(s1, 0.44),
                 s1.mix(s5, 0.14),
                 s1,
                 Rgb::from_hex("#f87171"),
@@ -760,7 +765,7 @@ impl Theme {
                     s1,
                     s5.mix(WHITE, 0.12),
                     s3,
-                    s3.mix(s1, 0.35),
+                    s1.mix(bg, 0.30),
                     s1.mix(bg, 0.42),
                     s1.mix(bg, 0.82),
                     bg,
