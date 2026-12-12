@@ -73,9 +73,16 @@ impl Gfx {
             match made {
                 Ok(()) => {
                     if let (Some(device), Some(direct)) = (device, direct) {
-                        return Gfx::with(device, direct);
+                        // A device that was made but cannot draw (a
+                        // basic display driver on a build server, say)
+                        // must not stop the software driver being tried.
+                        match Gfx::with(device, direct) {
+                            Ok(gfx) => return Ok(gfx),
+                            Err(error) => reason = error,
+                        }
+                    } else {
+                        reason = windows::core::Error::empty();
                     }
-                    reason = windows::core::Error::empty();
                 }
                 Err(error) => reason = error,
             }
