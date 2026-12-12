@@ -125,9 +125,24 @@ mod tests {
     #[test]
     fn text_round_trips_through_the_clipboard() {
         // This takes over the real clipboard; it is the only honest test.
-        assert!(set_text("Folio clipboard test — سلام\nsecond line"));
+        // A session with no desktop (a build server) may refuse the
+        // clipboard outright; then there is nothing to assert.
+        if !set_text("Folio clipboard test — سلام\nsecond line") {
+            eprintln!("skipped: this session has no usable clipboard");
+            return;
+        }
+        // Another program (clipboard history, say) can hold the
+        // clipboard for a moment between write and read; retry briefly.
+        let mut read = None;
+        for _ in 0..50 {
+            read = get_text();
+            if read.as_deref() == Some("Folio clipboard test — سلام\nsecond line") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(
-            get_text().as_deref(),
+            read.as_deref(),
             Some("Folio clipboard test — سلام\nsecond line")
         );
         assert!(set_text(""));
