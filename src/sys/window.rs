@@ -106,17 +106,25 @@ fn attach(events: &mut dyn Events) -> Owner {
 
 /// Give the owner to one step, alone. Anything Windows sends meanwhile is
 /// parked, and delivered right after the step, oldest first.
-fn alone<R>(owner: *mut dyn Events, step: impl FnOnce(&mut dyn Events) -> R) -> R {
+///
+/// A panic inside a step must not unwind into Windows, which would end
+/// the program on the spot and lose unsaved text: it is caught here (the
+/// panic hook has already logged it), the step counts as unanswered, and
+/// the program carries on so autosave still runs.
+fn alone<R>(owner: *mut dyn Events, step: impl FnOnce(&mut dyn Events) -> R) -> Option<R> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     // SAFETY: the owner is the one `run` was given, alive as long as
     // `Attached` is. `BUSY` keeps every other use out while the step runs,
     // so it is never in use twice at once.
     let events = unsafe { &mut *owner };
     BUSY.with(|busy| busy.set(1));
-    let result = step(events);
+    let result = catch_unwind(AssertUnwindSafe(|| step(&mut *events))).ok();
     while let Some((hwnd, message, wparam, lparam)) =
         PARKED.with(|parked| parked.borrow_mut().pop_front())
     {
-        events.message(Window(hwnd), message, wparam, lparam);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            events.message(Window(hwnd), message, wparam, lparam)
+        }));
     }
     BUSY.with(|busy| busy.set(0));
     result
@@ -137,6 +145,7 @@ fn deliver(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     alone(owner, |events| {
         events.message(Window(hwnd), message, wparam, lparam)
     })
+    .flatten()
 }
 
 /// Tell the owner that every message sent so far has been handled.
