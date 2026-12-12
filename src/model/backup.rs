@@ -240,8 +240,9 @@ pub fn parse(text: &str) -> Vec<BackupEntry> {
                 let body_start = lines[i + 3].2;
                 let body_end = if n == 0 {
                     body_start
-                } else if i + 4 + n <= lines.len() {
-                    lines[i + 4 + n - 1].2
+                } else if let Some(last) = (i + 4).checked_add(n).filter(|&end| end <= lines.len())
+                {
+                    lines[last - 1].2
                 } else {
                     text.len()
                 };
@@ -560,6 +561,25 @@ mod tests {
             parse(&plus).is_empty(),
             "a leading '+' must not frame the entry"
         );
+    }
+
+    #[test]
+    fn backup_huge_lines_count_neither_panics_nor_frames_past_the_file() {
+        let divider = "=".repeat(80);
+        let framed = format!(
+            "{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 3\n{divider}\n\nbody\n\n"
+        );
+        // Past usize: outside the count grammar, so the entry does
+        // not frame at all (and the parse must not overflow trying).
+        let past_usize = framed.replace("LINES: 3", "LINES: 99999999999999999999999999999");
+        assert!(parse(&past_usize).is_empty());
+        // The largest count there is: the body runs to the end of
+        // the file, counted with checked arithmetic, never wrapping
+        // back into the middle of it.
+        let huge = framed.replace("LINES: 3", &format!("LINES: {}", usize::MAX));
+        let entries = parse(&huge);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "body");
     }
 
     // The eight frontend backup tests (lib/backup.test.ts), ported
