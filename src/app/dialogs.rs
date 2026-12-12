@@ -37,10 +37,7 @@ pub enum DlgAct {
     Page(usize),
     Palette(&'static str),
     Mode(bool),
-    Zoom(i32),
-    Glassiness(i32),
     Toggle(ToggleKind),
-    EditorSize(i32),
     EditorFont(&'static str),
     BackupRestore,
     BackupCopy,
@@ -650,6 +647,14 @@ pub fn draw_dialog(
     view
 }
 
+/// The Preferences side-nav row step and height: four rows must
+/// fit the body, so at a short window and zoom 150 the step
+/// shrinks instead of painting the last rows over the footer.
+fn preferences_nav(body_height: f32, zoom: f32) -> (f32, f32) {
+    let step = (42.0 * zoom).min(body_height.max(0.0) / 4.0);
+    (step, (step - 4.0 * zoom).max(0.0))
+}
+
 fn preferences(
     draw: &mut Draw,
     state: &State,
@@ -676,9 +681,10 @@ fn preferences(
     let nav_w =
         layout::clamp(body.width * 0.24, draw.z(88.0), draw.z(132.0)).min(body.width.max(0.0));
     let pages = ["Appearance", "Display", "Editor", "Backup"];
+    let (nav_step, nav_row_h) = preferences_nav(body.height, draw.zoom);
     let mut nav_y = body.top();
     for (i, name) in pages.iter().enumerate() {
-        let row = Rect::new(body.left(), nav_y, nav_w, draw.z(38.0));
+        let row = Rect::new(body.left(), nav_y, nav_w, nav_row_h);
         let chosen = i == page;
         // Fill, ring and text all ease with one value; the weight stays
         // put so the label never changes width.
@@ -715,7 +721,7 @@ fn preferences(
             fg,
         );
         push(acts, row, DlgAct::Page(i), rect);
-        nav_y += draw.z(42.0);
+        nav_y += nav_step;
     }
     let page_view = Rect::new(
         body.left() + nav_w + draw.z(24.0),
@@ -2003,7 +2009,7 @@ fn versions(
             t.muted,
         );
     }
-    for (i, (label, size, _)) in list.iter().enumerate() {
+    for (i, (_, label, size)) in list.iter().enumerate() {
         let row = Rect::new(body.left(), y, width, row_h);
         if row.bottom() >= body.top() && row.top() <= body.bottom() {
             draw.surface_scaled(
@@ -2393,6 +2399,22 @@ mod tests {
             assert!(near(track.top() - 18.0 * zoom, 8.0 * zoom));
             assert!(near(52.0 * zoom - track.bottom(), 8.0 * zoom));
             assert!(near(52.0 * zoom + 14.0 * zoom, 66.0 * zoom));
+        }
+    }
+
+    #[test]
+    fn preferences_nav_fits_a_short_body_at_every_zoom() {
+        for zoom in ZOOMS {
+            // A tall body keeps the full step.
+            let (step, row) = preferences_nav(600.0 * zoom, zoom);
+            assert!(near(step, 42.0 * zoom), "z{zoom}");
+            assert!(near(row, 38.0 * zoom), "z{zoom}");
+            // The shortest window (440 points) at this zoom: the
+            // four rows end inside the body, never over the footer.
+            let body = 179.0 * zoom / 1.5;
+            let (step, row) = preferences_nav(body, zoom);
+            assert!(step * 4.0 <= body + 0.001, "z{zoom}");
+            assert!(row < step && row >= 0.0, "z{zoom}");
         }
     }
 }
