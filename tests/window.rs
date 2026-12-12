@@ -7,7 +7,9 @@
 use folio::error::Result;
 use folio::sys::window::{self, Events, Options, Window};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowRect, IsWindow, MINMAXINFO, SendMessageW, WM_APP, WM_GETMINMAXINFO,
 };
@@ -104,7 +106,24 @@ fn the_window_opens_the_way_folios_does() {
     );
     assert!(probe.dpi >= 96);
     let unit = |points: i32| window::scale(points, probe.dpi);
-    assert_eq!(probe.client, (unit(960), unit(640)), "960 by 640 points");
+    // The window opens at 960 by 640 points, but never larger than nine
+    // tenths of the work area, so a small screen (a build server, say)
+    // opens it smaller. Expect exactly that clamped size.
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+    let area = info.rcWork;
+    let expected = (
+        unit(960).min((area.right - area.left) * 9 / 10),
+        unit(640).min((area.bottom - area.top) * 9 / 10),
+    );
+    assert_eq!(
+        probe.client, expected,
+        "960 by 640 points, clamped to the screen"
+    );
     assert_eq!(
         probe.window_rect, probe.client,
         "the drawing area is the whole window: no frame of its own"
