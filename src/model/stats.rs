@@ -162,6 +162,15 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_counts_seven_words_forty_one_characters() {
+        // The status bar in the screenshot: newlines count as
+        // characters, the trailing one included.
+        let text = "Youuuuuuuuu\nwhats up bitches\nheh heh\nwtf\n";
+        assert_eq!(words(text), 7);
+        assert_eq!(characters(text), 41);
+    }
+
+    #[test]
     fn extra_cjk_characters_each_count_as_a_word() {
         // Twenty-three Han characters: 1.1.0 said one word.
         assert_eq!(words("这是一个没有空格的中文句子用来测试字数统计功能"), 23);
