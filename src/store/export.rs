@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
 use crate::model::backup::{self, Integrity};
-use crate::model::names::{MAX_CONTENT_BYTES, is_safe_bare_md_name};
+use crate::model::names::{MAX_CONTENT_BYTES, is_safe_bare_md_name, name_identity};
 use crate::model::notes::{list_note_names, list_trash_names, read_note_file};
 use crate::model::registries::read_text_lossy;
 use crate::store::Store;
@@ -137,15 +137,17 @@ impl Store {
                 self.log_line(
                     "export_backup: regeneration was refused; exporting the previous backup generation instead",
                 );
-                let content = read_text_lossy(&previous).unwrap_or_default();
+                // Copied byte for byte: a lossy read would
+                // rewrite any byte that is not valid UTF-8.
+                let content = fs::read(&previous).unwrap_or_default();
                 let dest = self.backup_copy_dest(documents);
-                atomic::write(&dest, content.as_bytes())?;
+                atomic::write(&dest, &content)?;
                 return Ok(dest);
             }
         }
-        let content = read_text_lossy(&src).unwrap_or_default();
+        let content = fs::read(&src).unwrap_or_default();
         let dest = self.backup_copy_dest(documents);
-        atomic::write(&dest, content.as_bytes())?;
+        atomic::write(&dest, &content)?;
         Ok(dest)
     }
 
@@ -211,7 +213,7 @@ impl Store {
             if !is_safe_bare_md_name(&entry.file_name) {
                 continue;
             }
-            let key = entry.file_name.to_lowercase();
+            let key = name_identity(&entry.file_name);
             if existing_names.contains(&key) {
                 continue;
             }
@@ -248,9 +250,14 @@ impl Store {
         }
         // Every entry that did not land is tallied as a known
         // departure, so the next backup rewrite passes its guard.
+        // The tally is keyed by the backup it came from, so
+        // restoring the same backup twice cannot tally twice.
         let not_landed = skipped_trashed + skipped_oversize + failures;
         if restored_count > 0 || not_landed > 0 {
-            self.mark_deletions(not_landed);
+            let signature = crate::model::fnv::fnv1a_hex(
+                format!("{main_content}\u{0}{prev_content}").as_bytes(),
+            );
+            self.tally_restore(&signature, not_landed);
         }
         let message = if used_previous_for_corruption && restored_count > 0 {
             let suffix = if failures > 0 {
@@ -697,6 +704,30 @@ mod tests {
         assert_eq!(
             store.restore_backup().unwrap(),
             "The backup file 'All Notes.txt' failed its integrity check, and no usable previous backup was found."
+        );
+    }
+
+    #[test]
+    fn restoring_the_same_backup_twice_tallies_once() {
+        let scratch = Scratch::new("restore-twice-tally");
+        let store = Store::for_test(scratch.path());
+        let trashed = store.create_note("", "tally trashed body").unwrap();
+        assert!(store.delete_note("", &trashed.file_name).unwrap());
+        let divider = "=".repeat(80);
+        let text = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n# Exported At: x\n# Format: Plain Markdown with dividers\n\n{divider}\nFILE: {} | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nsmall body\n\n",
+            trashed.file_name
+        );
+        fs::write(store.backup_path(), &text).unwrap();
+        let before = store.guard_deletions();
+        let _ = store.restore_backup().unwrap();
+        let after_first = store.guard_deletions();
+        let _ = store.restore_backup().unwrap();
+        assert_eq!(after_first, before + 1);
+        assert_eq!(
+            store.guard_deletions(),
+            after_first,
+            "the same backup must not tally its skipped entry twice"
         );
     }
 }
