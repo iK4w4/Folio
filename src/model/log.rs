@@ -55,7 +55,19 @@ impl Log {
         {
             // One event, one line: a message carrying a newline
             // (a path can) must not forge a second log line.
-            let message = message.replace(['\n', '\r'], " ");
+            let message: String = message
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .take(2000)
+                .collect();
             let _ = writeln!(file, "[{}] {}", Moment::now().rfc3339(), message);
         }
     }
