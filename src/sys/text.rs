@@ -258,18 +258,6 @@ impl Text {
         })
     }
 
-    /// Is a typeface of this family installed?
-    pub fn has_family(&self, family: Family) -> bool {
-        installed(
-            &self.fonts,
-            match family {
-                Family::Sans => SANS,
-                Family::Serif => SERIF,
-                Family::Mono => MONO,
-            },
-        )
-    }
-
     /// Lay out a paragraph. `width` is the width to wrap at, in the units
     /// of [`Font::size`]. The height is never limited.
     pub fn layout(
@@ -789,25 +777,6 @@ impl Layout {
             position += length;
         }
         Ok(clusters)
-    }
-
-    /// The name of the typeface this layout was asked to draw the unit at
-    /// `position` in. DirectWrite answers with the requested family, not the
-    /// one it fell back to; [`has_glyph`](Self::has_glyph) is how a missing
-    /// script is proved to have fallen back.
-    pub fn family_at(&self, position: u32) -> Result<String> {
-        let mut length = 0u32;
-        unsafe {
-            self.layout
-                .GetFontFamilyNameLength(position, &mut length, None)
-        }?;
-        // The length is in characters and does not count the closing zero
-        // that the copy adds.
-        let mut name = vec![0u16; length as usize + 1];
-        unsafe { self.layout.GetFontFamilyName(position, &mut name, None) }?;
-        Ok(String::from_utf16_lossy(&name)
-            .trim_end_matches('\0')
-            .to_string())
     }
 
     /// Draw the paragraph with the top of its first line at (`x`, `y`).
