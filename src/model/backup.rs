@@ -196,6 +196,48 @@ fn header_value(parts: &[&str], key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Split a `FILE: … | FOLDER: … | CREATED: … | MODIFIED: …`
+/// header. A note name may itself contain `|`, so the fixed
+/// markers are located from the right; the name is whatever sits
+/// between `FILE:` and the folder marker.
+fn parse_header(header: &str) -> (String, String, String, String) {
+    let markers = [" | FOLDER:", " | CREATED:", " | MODIFIED:"];
+    let mut bounds: Vec<usize> = Vec::new();
+    let mut limit = header.len();
+    for marker in markers.iter().rev() {
+        match header[..limit].rfind(marker) {
+            Some(at) => {
+                bounds.push(at);
+                limit = at;
+            }
+            None => {
+                let parts: Vec<&str> = header.split('|').collect();
+                return (
+                    header_value(&parts, "file:"),
+                    header_value(&parts, "folder:"),
+                    header_value(&parts, "created:"),
+                    header_value(&parts, "modified:"),
+                );
+            }
+        }
+    }
+    bounds.reverse();
+    let value = |from: usize, to: usize| header[from..to].trim().to_string();
+    let file = header[..bounds[0]]
+        .trim_start()
+        .strip_prefix("FILE:")
+        .or_else(|| header[..bounds[0]].trim_start().get(5..))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (
+        file,
+        value(bounds[0] + markers[0].len(), bounds[1]),
+        value(bounds[1] + markers[1].len(), bounds[2]),
+        value(bounds[2] + markers[2].len(), header.len()),
+    )
+}
+
 /// Read a backup into entries. A framed entry is divider, `FILE:`,
 /// `LINES: n`, divider, then exactly n body lines read by count. A
 /// legacy entry has no count line and its body runs to the next
@@ -270,18 +312,17 @@ pub fn parse(text: &str) -> Vec<BackupEntry> {
 
     raw.into_iter()
         .map(|(header, body_start, body_end)| {
-            let parts: Vec<&str> = header.split('|').collect();
-            let folder = header_value(&parts, "folder:");
+            let (file_name, folder, created_at, modified_at) = parse_header(header);
             BackupEntry {
                 header: header.to_string(),
-                file_name: header_value(&parts, "file:"),
+                file_name,
                 folder: if folder.eq_ignore_ascii_case("root") {
                     String::new()
                 } else {
                     folder
                 },
-                created_at: header_value(&parts, "created:"),
-                modified_at: header_value(&parts, "modified:"),
+                created_at,
+                modified_at,
                 content: strip_framing(&text[body_start..body_end]).to_string(),
             }
         })
@@ -423,7 +464,13 @@ impl Guard {
     /// count and an optional log line (the guard healed). On
     /// refusal, the backup must be left exactly as it is.
     pub fn check(&mut self, notes: &[Note]) -> Result<(usize, Option<String>), Refusal> {
-        if notes.iter().any(|note| note.load_error.is_some()) {
+        // Only an unreadable note makes the scan untrustworthy.
+        // A duplicate or oversize note is already left out of the
+        // backup; refusing for it froze the backup forever.
+        if notes
+            .iter()
+            .any(|note| note.load_error.as_deref() == Some("unreadable"))
+        {
             // A load-error refusal breaks any count streak: healing
             // must never carry across a scan that could not be read.
             self.refusal_streak_count = None;
@@ -785,5 +832,23 @@ mod tests {
         guard.note_written(5, 4);
         guard.tally_restore("other", 3);
         assert_eq!(guard.deletions_since_write(), 3);
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn a_pipe_in_a_note_name_round_trips() {
+        let divider = "=".repeat(80);
+        let text = format!(
+            "{divider}\nFILE: a|b.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 3\n{divider}\n\nbody\n\n"
+        );
+        let entries = parse(&text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name, "a|b.md");
+        assert_eq!(entries[0].folder, "");
+        assert_eq!(entries[0].created_at, "x");
     }
 }
