@@ -255,18 +255,31 @@ fn draft_entry_of(value: &Value) -> Option<DraftEntry> {
 }
 
 pub fn read_drafts(path: &Path) -> Vec<DraftEntry> {
+    read_drafts_checked(path).unwrap_or_default()
+}
+
+/// Like [`read_drafts`], but `None` when the file exists with
+/// content that does not parse as a drafts registry. Callers that
+/// would delete or rewrite based on the list must not treat a
+/// corrupt registry as an empty one.
+pub fn read_drafts_checked(path: &Path) -> Option<Vec<DraftEntry>> {
     let Some(data) = read_text_lossy(path) else {
-        return Vec::new();
+        // Missing (or unreadable): no registry to protect. A file
+        // that exists but cannot be read still counts as present.
+        return if path.exists() {
+            None
+        } else {
+            Some(Vec::new())
+        };
     };
-    let Some(value) = json::parse(&data) else {
-        return Vec::new();
-    };
+    if data.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let value = json::parse(&data)?;
     // Only the envelope ever existed for drafts; a bare array is
-    // not a drafts registry and reads as empty, as in 1.1.0.
-    let Some(entries) = value.get("entries").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    entries.iter().filter_map(draft_entry_of).collect()
+    // not a drafts registry.
+    let entries = value.get("entries").and_then(Value::as_array)?;
+    Some(entries.iter().filter_map(draft_entry_of).collect())
 }
 
 pub fn write_drafts(path: &Path, entries: &[DraftEntry]) -> Result<bool> {
