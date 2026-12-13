@@ -223,8 +223,17 @@ impl SwapChain {
 
     /// Follow the window to a new size.
     pub fn resize(&mut self, gfx: &Gfx, size: PixelSize) -> Result<()> {
-        if size == self.size || size.width == 0 || size.height == 0 {
+        if size.width == 0 || size.height == 0 {
             return Ok(());
+        }
+        if size == self.size {
+            // A failed bind once left no target; retry it instead
+            // of early-returning on the committed size forever.
+            return if self.target.is_none() {
+                self.bind(gfx)
+            } else {
+                Ok(())
+            };
         }
         unsafe { gfx.context.SetTarget(None) };
         self.target = None;
@@ -237,8 +246,9 @@ impl SwapChain {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )
         }?;
+        self.bind(gfx)?;
         self.size = size;
-        self.bind(gfx)
+        Ok(())
     }
 
     fn bind(&mut self, gfx: &Gfx) -> Result<()> {
