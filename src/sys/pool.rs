@@ -111,17 +111,6 @@ impl Drop for Pool {
     }
 }
 
-/// One named thread for a job with its own lifetime (the backup writer,
-/// the watcher). The name shows in debuggers and crash dumps.
-pub fn spawn_named<F>(name: &str, job: F) -> std::io::Result<JoinHandle<()>>
-where
-    F: FnOnce() + Send + 'static,
-{
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(job)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
