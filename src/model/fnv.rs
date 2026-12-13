@@ -11,6 +11,15 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Continue an FNV-1a hash over more bytes.
+pub fn fnv1a_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// The hash as 16 lowercase hex characters, the form written to disk.
 pub fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{:016x}", fnv1a(bytes))
