@@ -224,6 +224,9 @@ pub enum MenuAction {
     SpellFix(String),
     SpellAdd(String),
     SpellIgnore(String),
+    ReloadNote,
+    OverwriteNote,
+    SaveCopy,
 }
 
 /// A banner above the editor.
@@ -255,7 +258,6 @@ pub struct State {
     pub sort: Sort,
     pub search: String,
     pub search_applied: String,
-    pub search_changed: Option<Instant>,
     pub selected: Option<(String, String)>,
     pub sessions: HashMap<String, NoteSession>,
     pub focus: Focus,
@@ -274,12 +276,16 @@ pub struct State {
     pub find_current: usize,
     pub toast: Option<(String, Instant)>,
     pub settings_dirty_since: Option<Instant>,
-    pub editor_off: bool,
-    pub loading: bool,
     pub list_error: Option<String>,
     pub versions_list: Vec<(String, String, String)>,
     pub folder_name: String,
     pub pending_draft: Option<(String, String)>,
+    /// Settings file could not be read at start: defaults are in
+    /// use and saves are held so the file is not overwritten.
+    pub settings_corrupt: bool,
+    /// Cached visible-note order for its key: searching cloned
+    /// every note body and re-ran the search on every frame.
+    pub visible_cache: std::cell::RefCell<Option<(u64, Vec<usize>)>>,
 }
 
 impl State {
@@ -293,7 +299,6 @@ impl State {
             sort: Sort::Created,
             search: String::new(),
             search_applied: String::new(),
-            search_changed: None,
             selected: None,
             sessions: HashMap::new(),
             focus: Focus::List,
@@ -311,12 +316,12 @@ impl State {
             find_current: 0,
             toast: None,
             settings_dirty_since: None,
-            editor_off: false,
-            loading: true,
             list_error: None,
             versions_list: Vec::new(),
             folder_name: String::new(),
             pending_draft: None,
+            settings_corrupt: false,
+            visible_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -478,6 +483,16 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "Ctrl + K",
         what: "Link",
+        group: "EDITOR",
+    },
+    Binding {
+        keys: "Ctrl + Shift + X",
+        what: "Strikethrough",
+        group: "EDITOR",
+    },
+    Binding {
+        keys: "Ctrl + 1 / 2 / 3",
+        what: "Heading 1 / 2 / 3 (again to clear)",
         group: "EDITOR",
     },
     Binding {
