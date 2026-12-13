@@ -1,6 +1,7 @@
 //! Repo guards that used to be Python scripts under `tools/`.
 //!
-//! Two checks, ported one for one so the tree is Rust only:
+//! Three checks. The first two were ported from Python scripts so
+//! the tree is Rust only; the third guards the note-switch frame:
 //!
 //! - `version_pins_agree` (was `tools/check_pins.py`): the Cargo.toml
 //!   version is semver, every dependency is pinned with `=`, the
@@ -15,6 +16,8 @@
 //!   lib/markdown.test.ts 42, lib/search.test.ts 39,
 //!   lib/themes.test.ts 548); the 71 backend names are the list from
 //!   the 1.1.0 backend audit. 748 unique names in total.
+//! - `note_switch_first_frame_is_complete`: switching notes never
+//!   fades or settles in a second frame.
 //!
 //! A name counts as ported when a Rust identifier in the tree carries
 //! it, sanitised the way the port sanitises it (camel-case humps
@@ -1109,4 +1112,23 @@ fn ported_test_names_all_present() {
         missing.len(),
         missing.join("\n")
     );
+}
+
+#[test]
+fn note_switch_first_frame_is_complete() {
+    // No pane fade keyed by the note: switching notes must not paint
+    // the new note at partial opacity (the screen-flash bug).
+    let editor = read("src/app/editor.rs");
+    assert!(
+        !editor.contains("panes-token"),
+        "editor panes must not fade in on note switch"
+    );
+    // Selection settles (spell ranges, card reveal) before the scene
+    // is drawn, not after present in a second frame.
+    let app = read("src/app/mod.rs");
+    let settle = app
+        .find("A note switch settles before the first frame")
+        .expect("selection settle block");
+    let scene = app.find("render::draw_scene").expect("scene draw");
+    assert!(settle < scene, "selection must settle before drawing");
 }
