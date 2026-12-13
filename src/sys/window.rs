@@ -36,9 +36,6 @@ const CLASS: PCWSTR = w!("FolioWindow");
 pub const FRAME: u32 = WM_APP + 1;
 /// A worker thread has something to hand over.
 pub const WAKE: u32 = WM_APP + 2;
-/// The clock of an animation: draw the next frame.
-pub const TICK: u32 = WM_APP + 3;
-
 /// The window, as light to pass around as a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window(pub HWND);
