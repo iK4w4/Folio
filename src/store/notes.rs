@@ -11,7 +11,7 @@ use crate::model::atomic;
 use crate::model::fnv::fnv1a_hex;
 use crate::model::names::{
     MAX_CONTENT_BYTES, created_moment_from_name, generated_name, is_safe_bare_md_name, md_stem,
-    sanitize_bare_md_name, stem_fitting,
+    name_identity, sanitize_bare_md_name, stem_fitting,
 };
 use crate::model::notes::{
     Note, collect_notes, moment_of, name_taken_in_dir, note_from_path, read_note_file,
@@ -224,11 +224,10 @@ impl Store {
             if !is_safe_bare_md_name(name) {
                 continue;
             }
-            // The named copy first; a bare name with no folder copy
-            // falls back to wherever the note lives, as 1.1.0 did.
-            let located = self
-                .locate_in_folder(folder, name)
-                .or_else(|| self.find_note_path(name));
+            // Only the named copy: falling back to a same-named
+            // note in another folder moves the wrong note when
+            // the row the user acted on is stale.
+            let located = self.locate_in_folder(folder, name);
             let Some((old_path, old_folder)) = located else {
                 continue;
             };
@@ -364,7 +363,17 @@ impl Store {
         let pins = registries::read_pins(&self.pins_path());
         // Already safe and the copy a bare-name lookup resolves to:
         // nothing to repair. A safe duplicate still repairs.
+        let identity_twin = fs::read_dir(&dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.path() != path
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| name_identity(n) == name_identity(file_name))
+            })
+        });
         if is_safe_bare_md_name(file_name)
+            && !identity_twin
             && let Some((found, _)) = self.find_note_path(file_name)
             && found == path
         {
@@ -798,10 +807,11 @@ mod tests {
             .save_note("", "huge.md", "small", None, false)
             .unwrap_err();
         assert_eq!(err.kind, Kind::TooLarge);
-        // And the backup guard refuses a scan holding it.
+        // The backup still writes, leaving the oversize note
+        // out: refusing would freeze every other note's backup.
         store.mark_changed();
-        assert!(store.flush_backup(None).is_err());
-        assert!(!store.backup_path().exists());
+        assert!(store.flush_backup(None).is_ok());
+        assert!(store.backup_path().exists());
     }
 
     #[test]
