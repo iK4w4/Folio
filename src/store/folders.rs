@@ -250,11 +250,13 @@ impl Store {
     /// names. Non-note leftovers keep the folder and are reported,
     /// never deleted.
     pub fn delete_folder(&self, name: &str) -> Result<bool> {
-        let clean = clean_folder_name(name)
+        let clean = clean_folder_name(name.trim())
+            .filter(|clean| clean == name.trim())
+            .filter(|clean| !clean.eq_ignore_ascii_case("root"))
             .ok_or_else(|| Error::new(Kind::InvalidName, "Invalid folder name"))?;
         let _guard = self.lock_registry();
         let notes_dir = self.notes_dir();
-        let folder_path = notes_dir.join(&clean);
+        let folder_path = self.resolve_folder_dir(&clean)?;
         let existed_on_disk =
             folder_path.exists() && folder_path.is_dir() && !is_symlink_path(&folder_path);
         if existed_on_disk {
