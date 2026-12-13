@@ -21,7 +21,6 @@ impl Store {
         }
         let (path, _) = self
             .locate_in_folder(folder, file_name)
-            .or_else(|| self.find_note_path(file_name))
             .ok_or_else(|| Error::new(Kind::NotFound, "Note not found."))?;
         let disk_name = path
             .file_name()
@@ -139,13 +138,13 @@ impl Store {
                 );
                 // Copied byte for byte: a lossy read would
                 // rewrite any byte that is not valid UTF-8.
-                let content = fs::read(&previous).unwrap_or_default();
+                let content = fs::read(&previous)?;
                 let dest = self.backup_copy_dest(documents);
                 atomic::write(&dest, &content)?;
                 return Ok(dest);
             }
         }
-        let content = fs::read(&src).unwrap_or_default();
+        let content = fs::read(&src)?;
         let dest = self.backup_copy_dest(documents);
         atomic::write(&dest, &content)?;
         Ok(dest)
@@ -189,14 +188,13 @@ impl Store {
             }
         } else {
             entries = backup::parse(&main_content);
-            if entries.is_empty() {
-                let prev_entries = backup::parse(&prev_content);
-                if !prev_entries.is_empty() {
-                    entries = prev_entries;
-                    if main_path.exists() {
-                        used_previous_for_corruption = true;
-                    }
-                }
+            // A present, valid backup with no entries is the truth
+            // (every note was deleted); only a missing main falls
+            // back to the previous generation.
+            if entries.is_empty()
+                && (!main_path.exists() || backup::integrity(&main_content) != Integrity::Valid)
+            {
+                entries = backup::parse(&prev_content);
             }
         }
         if entries.is_empty() && main_content.trim().is_empty() && prev_content.trim().is_empty() {
@@ -211,6 +209,7 @@ impl Store {
         let mut skipped_oversize = 0usize;
         for entry in entries {
             if !is_safe_bare_md_name(&entry.file_name) {
+                failures += 1;
                 continue;
             }
             let key = name_identity(&entry.file_name);
