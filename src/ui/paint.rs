@@ -248,8 +248,9 @@ pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
         // The stroke follows the corners; the clip keeps only the part that
         // lies in the top pixel row, which is what an inset line is.
         painter.clip(Rect::new(rect.x, rect.y, rect.width, rect.height.min(1.0)));
-        painter.stroke_rounded(border_rect, border_radius, 1.0, highlight)?;
+        let stroked = painter.stroke_rounded(border_rect, border_radius, 1.0, highlight);
         painter.unclip();
+        stroked?;
     }
     if let Some(shade) = style.shade {
         let shade_h = rect.height.min(1.0);
@@ -259,24 +260,11 @@ pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
             rect.width,
             shade_h,
         ));
-        painter.stroke_rounded(border_rect, border_radius, 1.0, shade)?;
+        let stroked = painter.stroke_rounded(border_rect, border_radius, 1.0, shade);
         painter.unclip();
+        stroked?;
     }
     Ok(())
-}
-
-/// The centreline of the focus ring around `rect`: inflated 3 points
-/// with the radius grown by the same 3, so the ring is concentric with
-/// the surface. Stroked 2 wide it spans from 2 to 4 points outside the
-/// surface — a 2-point clear gap, then the ring.
-fn ring_geometry(rect: Rect, radius: f32) -> (Rect, f32) {
-    (rect.inflate(3.0), radius.max(0.0) + 3.0)
-}
-
-/// A keyboard focus ring: 2 px, two pixels outside the surface.
-pub fn focus_ring(painter: &mut Painter, rect: Rect, radius: f32, color: Color) -> Result<()> {
-    let (ring, radius) = ring_geometry(rect, radius);
-    painter.stroke_rounded(ring, radius, 2.0, color)
 }
 
 /// A divider: a hairline `height` tall. The line is centred on the
@@ -436,23 +424,6 @@ mod tests {
             border_geometry(Rect::new(0.0, 0.0, 40.0, 20.0), 999.0).1,
             998.5
         );
-    }
-
-    #[test]
-    fn focus_ring_is_concentric_with_a_two_point_gap() {
-        for zoom in [0.9, 1.0, 1.25, 1.5] {
-            let rect = Rect::new(50.0 * zoom, 50.0 * zoom, 120.0 * zoom, 32.0 * zoom);
-            let radius = 10.0 * zoom;
-            let (ring, ring_radius) = ring_geometry(rect, radius);
-            // Centreline 3 out, stroked 2: inner edge 2 clear of the
-            // surface, outer edge 4 out, on every side.
-            assert_eq!(ring.left() - 1.0, rect.left() - 4.0);
-            assert_eq!(ring.left() + 1.0, rect.left() - 2.0);
-            assert_eq!(ring.right() + 1.0, rect.right() + 4.0);
-            assert_eq!(ring.bottom() + 1.0, rect.bottom() + 4.0);
-            assert_eq!(ring.left() + ring_radius, rect.left() + radius);
-            assert_eq!(ring.top() + ring_radius, rect.top() + radius);
-        }
     }
 
     #[test]
