@@ -429,10 +429,6 @@ impl Buffer {
     pub fn utf16_to_byte(&self, units: usize) -> usize {
         utf16_to_byte(&self.text, units)
     }
-
-    pub fn caret_utf16(&self) -> usize {
-        self.byte_to_utf16(self.caret)
-    }
 }
 
 /// Snap `pos` down to a character boundary inside `text`.
