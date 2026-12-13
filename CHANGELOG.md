@@ -5,6 +5,37 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] - 2026-12-13
+
+### Added
+- The formatting toolbar shows which formatting is active at the caret
+- Ctrl+1, Ctrl+2 and Ctrl+3 for headings, and Ctrl+Shift+X for strikethrough
+- Line numbers sit cleanly on the editor surface, sized to the largest number, with the current line highlighted
+
+### Changed
+- The default colour theme is now Tangerine. Existing choices stay as they are, and the theme can be changed in Preferences at any time
+- Every formatting button toggles: pressing it again removes the formatting instead of adding more
+- Clicking a control no longer leaves an outline around it. The outline shows only when moving with the keyboard, and it fits the control itself instead of the whole row
+- Switching notes no longer flashes. The new note appears complete right away
+- Closing a dialog returns focus to where you were
+- Undo and redo restore the whole selection, not just the caret
+
+### Fixed
+- Heading markers no longer stack up when the heading button is pressed again
+- A note with very deeply nested quotes could crash the app
+- An unclosed script tag could hide the rest of the note in the preview
+- A damaged drafts file could delete parked drafts
+- Restoring a backup could bring back notes that were deleted on purpose, and a note with a | in its name was lost on restore
+- Undo put the caret in the wrong place in Persian and emoji text
+- The folder button in Trash could move a different note
+- When a note changes outside Folio, the menu now has Reload from Disk, Overwrite File, and Save a Copy
+- Export could miss the last seconds of typing
+- HTML tables and footnotes show correctly in the preview
+- Spell underlines from the previous note could show on the next note
+- The horizontal rule button could delete the selected text
+- Ctrl+Shift+B, Ctrl+Shift+I and Ctrl+Shift+K also triggered the plain shortcuts
+- Many small fixes: spell suggestions for the clicked word, triple-click selects a line, Shift+click extends the selection, and more
+
 ## [2.0.3] - 2026-12-12
 
 A deep bug-fix release: the preview shows your lines as you typed them, and a long list of quiet bugs is gone.
