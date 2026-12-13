@@ -785,8 +785,13 @@ impl Store {
     }
 
     pub(crate) fn sweep_orphan_draft_bodies(&self) {
+        // A corrupt registry claims nothing on paper; sweeping
+        // then would delete every parked draft body.
+        let Some(metas) = registries::read_drafts_checked(&self.drafts_registry_path()) else {
+            return;
+        };
         let mut claimed: HashSet<PathBuf> = HashSet::new();
-        for meta in registries::read_drafts(&self.drafts_registry_path()) {
+        for meta in metas {
             claimed.insert(self.draft_body_path(&meta.folder, &meta.file_name));
             claimed.insert(self.legacy_draft_body_path(&meta.file_name));
         }
