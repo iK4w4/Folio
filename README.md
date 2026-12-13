@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-2.9_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-3.0_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -92,6 +92,7 @@ Exports/          exported notes and backups
 All Notes.txt     the whole collection, as one backup file
 All Notes.previous.txt  the previous backup, kept in case the newest is lost
 folio.log         written only when something goes wrong
+folio.log.old     the previous log, kept when a new one starts
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
