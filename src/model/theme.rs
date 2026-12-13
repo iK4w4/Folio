@@ -482,9 +482,14 @@ pub const PALETTES: [Palette; 16] = [
     },
 ];
 
-/// The palette with this id; Forest (the first) for an unknown id.
+/// The palette with this id; the default palette for an unknown id.
 pub fn palette(id: &str) -> &'static Palette {
-    PALETTES.iter().find(|p| p.id == id).unwrap_or(&PALETTES[0])
+    PALETTES.iter().find(|p| p.id == id).unwrap_or_else(|| {
+        PALETTES
+            .iter()
+            .find(|p| p.id == "tangerine")
+            .expect("default palette exists")
+    })
 }
 
 impl Palette {
@@ -588,16 +593,6 @@ pub fn glass_strong_alpha(glassiness: i32) -> f64 {
     } else {
         0.84 - (0.84 - 0.72) * ((g - 70.0) / 30.0)
     }
-}
-
-/// Backdrop blur in px for a glassiness: 6 at 0, 24 at 100.
-pub fn glass_blur_px(glassiness: i32) -> f64 {
-    6.0 + f64::from(glassiness.clamp(0, 100)) * 0.18
-}
-
-/// Backdrop saturation percent for a glassiness: 130 at 0, 200 at 100.
-pub fn glass_saturate_pct(glassiness: i32) -> f64 {
-    130.0 + f64::from(glassiness.clamp(0, 100)) * 0.7
 }
 
 struct GlassTokens {
