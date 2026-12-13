@@ -852,7 +852,12 @@ fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
         return false;
     }
     if ac.len() == bc.len() {
-        return ac.iter().zip(&bc).filter(|(x, y)| x != y).count() <= 1;
+        let diff: Vec<usize> = (0..ac.len()).filter(|&i| ac[i] != bc[i]).collect();
+        return diff.len() <= 1
+            || (diff.len() == 2
+                && diff[1] == diff[0] + 1
+                && ac[diff[0]] == bc[diff[1]]
+                && ac[diff[1]] == bc[diff[0]]);
     }
     let (short, long) = if ac.len() < bc.len() {
         (&ac, &bc)
@@ -1817,5 +1822,17 @@ mod tests {
         let docs = vec![filed, doc("b.md", "meeting notes")];
         assert_eq!(names(&docs, "recip"), ["a.md"]);
         assert_eq!(names(&docs, "recipies"), ["a.md"]);
+    }
+}
+
+#[cfg(test)]
+mod typo_tests {
+    use super::*;
+
+    #[test]
+    fn a_transposed_typo_matches() {
+        assert!(edit_distance_at_most_one("budgte", "budget"));
+        assert!(edit_distance_at_most_one("budget", "budgte"));
+        assert!(!edit_distance_at_most_one("budgte", "badget"));
     }
 }
