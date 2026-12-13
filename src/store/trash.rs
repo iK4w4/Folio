@@ -25,9 +25,7 @@ impl Store {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
         let _guard = self.lock_registry();
-        let located = self
-            .locate_in_folder(folder, file_name)
-            .or_else(|| self.find_note_path(file_name));
+        let located = self.locate_in_folder(folder, file_name);
         if let Some((path, folder_label)) = located {
             let disk_name = path
                 .file_name()
