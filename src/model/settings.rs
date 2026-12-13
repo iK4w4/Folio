@@ -26,7 +26,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             theme: "dark".to_string(),
-            palette: "forest".to_string(),
+            palette: "tangerine".to_string(),
             zoom: 100,
             editor_font_family: "system".to_string(),
             ui_bold: false,
@@ -50,7 +50,7 @@ impl Settings {
             self.theme = "dark".to_string();
         }
         if !PALETTE_IDS.contains(&self.palette.as_str()) {
-            self.palette = "forest".to_string();
+            self.palette = "tangerine".to_string();
         }
         self.zoom = self.zoom.clamp(90, 150);
         self.glassiness = self.glassiness.clamp(0, 100);
@@ -197,7 +197,7 @@ mod tests {
         };
         s.sanitize();
         assert_eq!(s.theme, "dark");
-        assert_eq!(s.palette, "forest");
+        assert_eq!(s.palette, "tangerine");
         assert_eq!(s.zoom, 90);
         assert_eq!(s.editor_font_size, 12);
     }
@@ -207,7 +207,7 @@ mod tests {
         let text = Settings::default().to_json();
         assert_eq!(
             text,
-            "{\n  \"theme\": \"dark\",\n  \"palette\": \"forest\",\n  \"zoom\": 100,\n  \"editorFontFamily\": \"system\",\n  \"uiBold\": false,\n  \"spellCheck\": true,\n  \"lineNumbers\": false,\n  \"glassiness\": 70,\n  \"editorFontSize\": 14,\n  \"viewMode\": \"edit\",\n  \"version\": 1\n}"
+            "{\n  \"theme\": \"dark\",\n  \"palette\": \"tangerine\",\n  \"zoom\": 100,\n  \"editorFontFamily\": \"system\",\n  \"uiBold\": false,\n  \"spellCheck\": true,\n  \"lineNumbers\": false,\n  \"glassiness\": 70,\n  \"editorFontSize\": 14,\n  \"viewMode\": \"edit\",\n  \"version\": 1\n}"
         );
         assert_eq!(Settings::from_json(&text), Some(Settings::default()));
     }
@@ -228,6 +228,26 @@ mod tests {
         );
         assert_eq!(
             Settings::from_json("{\"unknown\": [1, 2]}"),
+            Some(Settings::default())
+        );
+    }
+}
+
+#[cfg(test)]
+mod default_palette_tests {
+    use super::*;
+
+    #[test]
+    fn first_open_default_is_tangerine_and_saved_choice_stays() {
+        assert_eq!(Settings::default().palette, "tangerine");
+        let saved = Settings::from_json("{\"palette\": \"forest\"}").unwrap();
+        assert_eq!(saved.palette, "forest", "a saved choice is untouched");
+        let missing = Settings::from_json("{\"theme\": \"light\"}").unwrap();
+        assert_eq!(missing.palette, "tangerine");
+        let unknown = Settings::from_json("{\"palette\": \"nope\"}").unwrap();
+        assert_eq!(unknown.palette, "tangerine");
+        assert_eq!(
+            Settings::from_json(&Settings::default().to_json()),
             Some(Settings::default())
         );
     }
