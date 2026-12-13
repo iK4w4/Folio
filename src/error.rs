@@ -91,12 +91,6 @@ impl Error {
         self.cause = Some(cause);
         self
     }
-
-    /// The same failure about another file.
-    pub fn set_kind(mut self, kind: Kind) -> Error {
-        self.kind = kind;
-        self
-    }
 }
 
 impl fmt::Display for Error {
