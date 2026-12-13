@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2024"
 rust-version = "1.100"
 description = "A fast, portable, liquid-glass notes app for Windows"
