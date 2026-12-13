@@ -80,7 +80,14 @@ impl Store {
             content.as_bytes(),
             atomic::RENAME_BUDGET_LOCKED_MS,
         )?;
-        let mut metas = registries::read_drafts(&self.drafts_registry_path());
+        let Some(mut metas) = registries::read_drafts_checked(&self.drafts_registry_path()) else {
+            // The body is parked; rewriting a corrupt registry
+            // from an empty list would orphan every other draft.
+            return Err(Error::new(
+                Kind::Corrupt,
+                "The drafts file could not be read, so the draft was parked without updating it.",
+            ));
+        };
         metas.retain(|m| !(m.file_name == file_name && m.folder == folder));
         metas.push(DraftEntry {
             file_name: file_name.to_string(),
