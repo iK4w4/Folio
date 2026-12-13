@@ -277,6 +277,29 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
                     && &next_line[..ind_end] == indent
                     && &next_line[ind_end..q_end] == quote;
                 if !ok {
+                    // A loose list separates items with a blank
+                    // line; renumbering must cross it or the next
+                    // item keeps a duplicate number.
+                    if next_line.trim().is_empty() {
+                        // Cross only when the item after the blank
+                        // was next in sequence (a loose list), not
+                        // a different list starting elsewhere.
+                        let after = &new[next_end..];
+                        let after = after.strip_prefix('\n').unwrap_or(after);
+                        let ind = take_spaces(after, 0);
+                        let (q, _) = take_quotes(after, ind);
+                        let num: String = after[q..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        if num.parse::<u64>().ok() == Some(expected - 1)
+                            && &after[..ind] == indent
+                            && &after[ind..q] == quote
+                        {
+                            scan = next_end;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 let num_start = next_start + digits_start;
