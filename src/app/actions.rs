@@ -42,7 +42,6 @@ impl<'a> Actions<'a> {
         if let Ok(folders) = self.store.folders() {
             self.state.folders = folders;
         }
-        self.state.loading = false;
         self.ensure_selection();
     }
 
@@ -74,7 +73,13 @@ impl<'a> Actions<'a> {
             return;
         };
         let key = format!("{folder}\n{name}");
-        if !self.state.sessions.contains_key(&key) {
+        if self.state.sessions.contains_key(&key) {
+            // A clean session must not keep showing text the file
+            // no longer holds after an external change.
+            if self.state.scope != Scope::Trash {
+                self.adopt_disk_text(&folder, &name);
+            }
+        } else {
             let pool = if self.state.scope == Scope::Trash {
                 &self.state.trash
             } else {
@@ -201,6 +206,72 @@ impl<'a> Actions<'a> {
         }
     }
 
+    /// Conflict recovery: take the file on disk, dropping the
+    /// edits here. The draft parked by the failed save is cleared.
+    pub fn reload_note(&mut self, folder: &str, name: &str) {
+        self.refresh();
+        let Some(note) = self
+            .state
+            .notes
+            .iter()
+            .find(|n| n.folder == folder && n.file_name == name)
+            .cloned()
+        else {
+            self.state.toast("The note is no longer on disk.");
+            return;
+        };
+        let key = format!("{folder}\n{name}");
+        if let Some(session) = self.state.sessions.get_mut(&key) {
+            let caret = session.buffer.caret().min(note.content.len());
+            session.buffer.set_text(&note.content);
+            session.buffer.set_selection(caret, caret);
+            session.history.reset(&note.content, caret);
+            session.base_hash = note.content_hash.clone();
+            session.saved_text = note.content.clone();
+            session.save = SaveState::Saved;
+            session.dirty_since = None;
+        }
+        let _ = self.store.clear_draft(folder, name, "");
+        self.state.toast("Reloaded from disk");
+    }
+
+    /// Conflict recovery: write the edits here over the file.
+    pub fn overwrite_note(&mut self, folder: &str, name: &str) {
+        self.save_note(folder, name, true);
+        let key = format!("{folder}\n{name}");
+        if self
+            .state
+            .sessions
+            .get(&key)
+            .is_some_and(|s| s.save == SaveState::Saved)
+        {
+            self.state.toast("Saved over the file on disk");
+        }
+    }
+
+    /// Conflict/orphan recovery: keep the text here as a new note.
+    pub fn save_copy(&mut self, folder: &str, name: &str) {
+        let key = format!("{folder}\n{name}");
+        let Some(text) = self
+            .state
+            .sessions
+            .get(&key)
+            .map(|s| s.buffer.text().to_string())
+        else {
+            return;
+        };
+        match self.store.create_note(folder, &text) {
+            Ok(note) => {
+                let id = note.id();
+                self.refresh();
+                self.state.selected = Some(id);
+                self.open_selected(true);
+                self.state.toast("Saved as a new note");
+            }
+            Err(error) => self.notice("Save a Copy Failed", &error),
+        }
+    }
+
     pub fn toggle_pin(&mut self, folder: &str, name: &str) {
         let pinned = self
             .state
@@ -221,6 +292,7 @@ impl<'a> Actions<'a> {
             .move_notes(&[(folder.to_string(), name.to_string())], dest)
         {
             Ok(_) => {
+                let session = self.state.sessions.remove(&format!("{folder}\n{name}"));
                 self.refresh();
                 // Follow the note if it was open and still exists somewhere.
                 if self
@@ -237,6 +309,9 @@ impl<'a> Actions<'a> {
                         .or_else(|| self.state.notes.iter().find(|n| n.file_name == name))
                     {
                         self.state.selected = Some(note.id());
+                    }
+                    if let (Some(session), Some((f, n))) = (session, self.state.selected.clone()) {
+                        self.state.sessions.insert(format!("{f}\n{n}"), session);
                     }
                     self.open_selected(false);
                 }
@@ -299,6 +374,9 @@ impl<'a> Actions<'a> {
     }
 
     pub fn export_note(&mut self, folder: &str, name: &str) {
+        if !self.flush_for_export(folder, name) {
+            return;
+        }
         match self.store.export_note(folder, name) {
             Ok(path) => {
                 self.state.dialog = Some(Dialog::Notice {
@@ -310,7 +388,25 @@ impl<'a> Actions<'a> {
         }
     }
 
+    /// Export reads the file on disk, so the open note's latest
+    /// text must land first. False when it could not be saved:
+    /// exporting then would silently ship stale text.
+    fn flush_for_export(&mut self, folder: &str, name: &str) -> bool {
+        if self.state.selected.as_ref() == Some(&(folder.to_string(), name.to_string())) {
+            self.flush_current();
+            let key = format!("{folder}\n{name}");
+            if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
+                self.state.toast("Save the note first, then export it.");
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn download_note(&mut self, folder: &str, name: &str) {
+        if !self.flush_for_export(folder, name) {
+            return;
+        }
         let Some(downloads) = shell::downloads_dir() else {
             self.state.toast("Could not find the Downloads folder.");
             return;
@@ -333,10 +429,15 @@ impl<'a> Actions<'a> {
                     .iter()
                     .find(|n| n.folder == folder && n.file_name == name)
                     .map(|n| n.content.clone())
-            })
-            .unwrap_or_default();
+            });
+        let Some(text) = text else {
+            self.state.toast("Note not found.");
+            return;
+        };
         if crate::sys::clipboard::set_text(&text) {
             self.state.toast("Copied!");
+        } else {
+            self.state.toast("Could not copy.");
         }
     }
 
@@ -385,8 +486,32 @@ impl<'a> Actions<'a> {
         }
         match self.store.rename_folder(old, new.trim()) {
             Ok(_) => {
+                let new = new.trim().to_string();
                 if self.state.scope == Scope::Folder(old.to_string()) {
-                    self.state.scope = Scope::Folder(new.trim().to_string());
+                    self.state.scope = Scope::Folder(new.clone());
+                }
+                // Sessions and selection follow the folder, or a
+                // note later recreated at the old path would
+                // resurrect stale text and history.
+                let prefix = format!("{old}\n");
+                let keys: Vec<String> = self
+                    .state
+                    .sessions
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(session) = self.state.sessions.remove(&key) {
+                        self.state
+                            .sessions
+                            .insert(format!("{new}\n{}", &key[prefix.len()..]), session);
+                    }
+                }
+                if let Some((f, n)) = self.state.selected.clone()
+                    && f == old
+                {
+                    self.state.selected = Some((new, n));
                 }
                 self.refresh();
             }
@@ -399,6 +524,16 @@ impl<'a> Actions<'a> {
             Ok(_) => {
                 if self.state.scope == Scope::Folder(name.to_string()) {
                     self.state.scope = Scope::All;
+                }
+                // Its notes moved to the root, possibly renamed:
+                // drop their sessions rather than resurrect stale
+                // text under a recycled name.
+                let prefix = format!("{name}\n");
+                self.state.sessions.retain(|k, _| !k.starts_with(&prefix));
+                if let Some((f, _)) = self.state.selected.clone()
+                    && f == name
+                {
+                    self.state.selected = None;
                 }
                 self.refresh();
             }
@@ -436,6 +571,39 @@ impl<'a> Actions<'a> {
 
 /// Indices into the current pool, in list order (scope, search, sort).
 pub fn visible_indices(state: &State) -> Vec<usize> {
+    let pool = if state.scope == Scope::Trash {
+        &state.trash
+    } else {
+        &state.notes
+    };
+    // Key over everything the order depends on; note bodies enter
+    // through their content hashes, so an edit invalidates.
+    let mut key = crate::model::fnv::fnv1a(
+        format!(
+            "{:?}|{:?}|{}",
+            state.scope, state.sort, state.search_applied
+        )
+        .as_bytes(),
+    );
+    for note in pool {
+        key = crate::model::fnv::fnv1a_mix(key, note.folder.as_bytes());
+        key = crate::model::fnv::fnv1a_mix(key, note.file_name.as_bytes());
+        key = crate::model::fnv::fnv1a_mix(key, note.content_hash.as_bytes());
+        key = crate::model::fnv::fnv1a_mix(key, &[note.pinned as u8]);
+        key = crate::model::fnv::fnv1a_mix(key, &note.modified.0.to_le_bytes());
+        key = crate::model::fnv::fnv1a_mix(key, &note.created.0.to_le_bytes());
+    }
+    if let Some((cached_key, indices)) = state.visible_cache.borrow().as_ref()
+        && *cached_key == key
+    {
+        return indices.clone();
+    }
+    let indices = visible_indices_uncached(state);
+    *state.visible_cache.borrow_mut() = Some((key, indices.clone()));
+    indices
+}
+
+fn visible_indices_uncached(state: &State) -> Vec<usize> {
     let pool = if state.scope == Scope::Trash {
         &state.trash
     } else {
@@ -519,47 +687,6 @@ pub fn plain_error(error: &Error) -> String {
     }
 }
 
-/// The title quoted in a confirm dialog: first line, 32 characters.
-pub fn quoted_title(content: &str) -> String {
-    let title = display::title(content);
-    let mut out: String = title.chars().take(32).collect();
-    if title.chars().count() > 32 {
-        out.push('…');
-    }
-    if out.is_empty() {
-        "Empty note".into()
-    } else {
-        out
-    }
-}
-
-/// Quick switcher picks: title matches first, then body, newest first.
-pub fn quick_picks(state: &State, query: &str) -> Vec<(String, String)> {
-    let query = query.trim().to_lowercase();
-    let mut scored: Vec<(i32, usize, (String, String))> = state
-        .notes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, note)| {
-            let title = display::title(&note.content).to_lowercase();
-            let score = if query.is_empty() {
-                0
-            } else if title.starts_with(&query) {
-                3
-            } else if title.contains(&query) {
-                2
-            } else if note.content.to_lowercase().contains(&query) {
-                1
-            } else {
-                return None;
-            };
-            Some((score, index, (note.folder.clone(), note.file_name.clone())))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().take(12).map(|(_, _, id)| id).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,8 +726,8 @@ mod tests {
     // Created is creation order, newest first, and editing a note
     // does not move it: the card's date label is the modified
     // time, so a just-edited older note sits below a newer empty
-    // one whose label reads older. That is 1.1.0's behaviour too
-    // (App.tsx sort, NotesList modified label) — the list stays
+    // one whose label reads older. That is 1.1.0's behaviour too,
+    // so the list stays
     // still while a note is being worked on.
     #[test]
     fn created_sort_ignores_edits() {
