@@ -71,6 +71,40 @@ pub fn baseline_aligned_top(target_baseline: f32, layout_baseline: f32) -> f32 {
     target_baseline - layout_baseline
 }
 
+/// Digits in the largest line number (`line_count` lines are numbered
+/// 1..=line_count). The gutter grows only when this grows.
+pub fn line_number_digits(line_count: usize) -> usize {
+    let mut digits = 1;
+    let mut rest = line_count.max(1) / 10;
+    while rest > 0 {
+        digits += 1;
+        rest /= 10;
+    }
+    digits
+}
+
+/// Clear space left of the number column, logical points.
+pub const GUTTER_LEFT_PAD: f32 = 12.0;
+/// Clear space between the numbers and the text, logical points.
+pub const GUTTER_TEXT_GAP: f32 = 14.0;
+
+/// Width of the line-number gutter for a measured widest number
+/// (`number_w`, already zoomed). No slab and no divider: the numbers
+/// sit on the editor surface itself, right-aligned in this column,
+/// with balanced air on both sides. The old fixed 52-point column
+/// plus the full side padding pushed the text far right for a
+/// one-digit number; this is exactly as wide as the numbers need.
+pub fn gutter_width(number_w: f32, zoom: f32) -> f32 {
+    GUTTER_LEFT_PAD * zoom + number_w.max(0.0) + GUTTER_TEXT_GAP * zoom
+}
+
+/// Left edge of a number of width `number_w` right-aligned in a
+/// gutter of `gutter_w` starting at `gutter_left`: every number ends
+/// on the same column, one text-gap left of the text.
+pub fn gutter_number_left(gutter_left: f32, gutter_w: f32, number_w: f32, zoom: f32) -> f32 {
+    gutter_left + gutter_w - GUTTER_TEXT_GAP * zoom - number_w
+}
+
 /// The baseline for a position inside a laid-out paragraph, from the
 /// paragraph's visual lines as `(start, end, baseline)` in UTF-16
 /// units. A position at a wrap point belongs to the line it starts
@@ -651,6 +685,38 @@ mod tests {
             assert!(close(top + number_baseline, text_baseline), "zoom {zoom}");
             // Wrapped paragraphs number their first visual line.
             assert!(top < row_top + line_height(size), "zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn gutter_width_follows_digit_count_and_zoom() {
+        // Grows only when the digit count grows.
+        assert_eq!(line_number_digits(1), 1);
+        assert_eq!(line_number_digits(9), 1);
+        assert_eq!(line_number_digits(10), 2);
+        assert_eq!(line_number_digits(99), 2);
+        assert_eq!(line_number_digits(100), 3);
+        assert_eq!(line_number_digits(1000), 4);
+        for zoom in ZOOMS {
+            // A mono digit at 11 points, measured widths scale with zoom.
+            let digit_w = 6.6 * zoom;
+            let one = gutter_width(digit_w, zoom);
+            let two = gutter_width(digit_w * 2.0, zoom);
+            let three = gutter_width(digit_w * 3.0, zoom);
+            assert!(close(two - one, digit_w), "zoom {zoom}");
+            assert!(close(three - two, digit_w), "zoom {zoom}");
+            // One digit is far narrower than the old fixed 52 + padding.
+            assert!(one < 40.0 * zoom, "zoom {zoom}");
+            // Numbers right-align on one column: 9 and 10 end together,
+            // one text-gap left of the text, clear of the left pad.
+            let left9 = gutter_number_left(0.0, two, digit_w, zoom);
+            let left10 = gutter_number_left(0.0, two, digit_w * 2.0, zoom);
+            assert!(
+                close(left9 + digit_w, left10 + digit_w * 2.0),
+                "zoom {zoom}"
+            );
+            assert!(close(two - (left9 + digit_w), GUTTER_TEXT_GAP * zoom));
+            assert!(left10 >= GUTTER_LEFT_PAD * zoom - 0.001, "zoom {zoom}");
         }
     }
 
