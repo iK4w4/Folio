@@ -1,5 +1,5 @@
 //! Compatibility: a data folder in 1.1.0's exact formats opens in
-//! 2.0.0, is used, and every file it writes back is still in 1.1.0's
+//! the current version, is used, and every file it writes back is still in 1.1.0's
 //! format, so the folder works in both versions. Runs on any machine:
 //! the store carries no Windows types.
 
