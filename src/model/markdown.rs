@@ -22,7 +22,7 @@
 //! and [`task_positions`] gives the exact byte offset of each
 //! task's state character for flipping it in the source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -510,7 +510,7 @@ fn decode_entities(text: &str, numeric_only: bool) -> String {
                     consumed = Some(1 + (tail.len() - after.len()) + semi);
                 }
             }
-        } else if !numeric_only && let Some(semi) = tail.find(';') {
+        } else if !numeric_only && let Some(semi) = tail[..tail.len().min(34)].find(';') {
             let name = &tail[..semi];
             if let Some((_, value)) = NAMED_ENTITIES.iter().find(|(n, _)| *n == name) {
                 out.push_str(value);
@@ -801,6 +801,11 @@ struct Builder {
     /// so it can never shift the real tasks' indices.
     allow_task_inputs: bool,
     task_count: usize,
+    /// Blocks past the nesting cap: counted, not pushed, so a note
+    /// nested thousands deep cannot overflow the stack in parse,
+    /// draw, or drop. Their text still lands in the deepest kept
+    /// block.
+    suppressed: usize,
 }
 
 impl Builder {
@@ -812,10 +817,15 @@ impl Builder {
             skipping: None,
             allow_task_inputs,
             task_count: 0,
+            suppressed: 0,
         }
     }
 
     fn push_block(&mut self, block: Block, tag: Option<String>) {
+        if self.stack.len() >= 100 {
+            self.suppressed += 1;
+            return;
+        }
         self.stack.push(Frame {
             block,
             tag,
@@ -831,6 +841,10 @@ impl Builder {
     }
 
     fn pop_block(&mut self) {
+        if self.suppressed > 0 {
+            self.suppressed -= 1;
+            return;
+        }
         if let Some(frame) = self.stack.pop() {
             self.append_block(frame.block);
         }
@@ -1034,6 +1048,9 @@ impl Builder {
                     InlineStyle::Link(href, tag.attr("title").unwrap_or("").to_string()),
                 ));
             }
+            // Table sections unwrap: rows sit directly under the
+            // table, the shape the renderer and Markdown tables use.
+            "thead" | "tbody" => {}
             // Block tags.
             _ => {
                 self.close_paragraph();
@@ -1107,6 +1124,15 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// An unclosed dropped tag or inline HTML style must not leak
+    /// past the block it started in: `<script>` with no close once
+    /// swallowed the rest of the document, and an unclosed
+    /// `<strong>` made every following paragraph bold.
+    fn clear_html_state(&mut self) {
+        self.skipping = None;
+        self.styles.retain(|(tag, _)| tag.is_none());
     }
 
     fn close_paragraph(&mut self) {
@@ -1215,8 +1241,11 @@ fn slugify(text: &str) -> String {
 }
 
 fn assign_heading_ids(blocks: &mut [Block]) {
-    fn walk(blocks: &mut [Block], counts: &mut HashMap<String, usize>, used: &mut Vec<String>) {
+    fn walk(blocks: &mut [Block], counts: &mut HashMap<String, usize>, used: &mut HashSet<String>) {
         for block in blocks {
+            if block.kind == BlockKind::Heading && !block.heading_id.is_empty() {
+                used.insert(block.heading_id.clone());
+            }
             if block.kind == BlockKind::Heading && block.heading_id.is_empty() {
                 let base = slugify(&block.text());
                 let mut n = *counts.get(&base).unwrap_or(&0);
@@ -1230,13 +1259,13 @@ fn assign_heading_ids(blocks: &mut [Block]) {
                     candidate = format!("{base}-{n}");
                 }
                 counts.insert(base, n + 1);
-                used.push(candidate.clone());
+                used.insert(candidate.clone());
                 block.heading_id = candidate;
             }
             walk(&mut block.children, counts, used);
         }
     }
-    walk(blocks, &mut HashMap::new(), &mut Vec::new());
+    walk(blocks, &mut HashMap::new(), &mut HashSet::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,7 +1277,15 @@ fn options() -> Options {
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
     options
+}
+
+fn shift_source_lines(block: &mut Block, by: usize) {
+    block.source_line += by;
+    for child in &mut block.children {
+        shift_source_lines(child, by);
+    }
 }
 
 /// Parse note Markdown into a document tree.
@@ -1382,6 +1419,7 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                     } else {
                         builder.close_paragraph();
                     }
+                    builder.clear_html_state();
                 }
                 TagEnd::Heading(_)
                 | TagEnd::BlockQuote(_)
@@ -1393,12 +1431,44 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                 | TagEnd::TableRow
                 | TagEnd::TableCell => {
                     builder.pop_block();
+                    builder.clear_html_state();
                 }
                 TagEnd::HtmlBlock => {
                     if let Some(frame) = builder.stack.pop() {
                         let base_line = frame.block.source_line;
-                        sanitize_fragment(&frame.raw_html, base_line, false, &mut builder);
+                        // An unclosed dropped tag (script, style…)
+                        // makes the Markdown parser swallow the
+                        // rest of the note as raw HTML. The tag's
+                        // block ends at the first blank line; what
+                        // follows is Markdown again.
+                        let raw = frame.raw_html;
+                        let lower = raw.to_lowercase();
+                        let unclosed = DROP_WITH_CONTENTS.iter().any(|tag| {
+                            lower.matches(&format!("<{tag}")).count()
+                                > lower.matches(&format!("</{tag}")).count()
+                        });
+                        let split = if unclosed {
+                            raw.find("\n\n").map(|at| at + 2)
+                        } else {
+                            None
+                        };
+                        match split {
+                            Some(at) if at < raw.len() => {
+                                sanitize_fragment(&raw[..at], base_line, false, &mut builder);
+                                builder.clear_html_state();
+                                let rest = parse_with_resolver(&raw[at..], resolve_image);
+                                let offset = base_line + raw[..at].matches('\n').count();
+                                for mut block in rest.blocks {
+                                    shift_source_lines(&mut block, offset);
+                                    builder.append_block(block);
+                                }
+                            }
+                            _ => {
+                                sanitize_fragment(&raw, base_line, false, &mut builder);
+                            }
+                        }
                     }
+                    builder.clear_html_state();
                 }
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
                     builder.styles.pop();
@@ -1458,6 +1528,11 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
             }
             Event::Rule => {
                 builder.append_block(Block::new(BlockKind::Rule, source_line));
+            }
+            Event::FootnoteReference(label) => {
+                if image_collect.is_none() {
+                    builder.add_text(&format!("[^{label}]"), source_line);
+                }
             }
             Event::TaskListMarker(checked) => {
                 let index = builder.task_count;
@@ -2152,5 +2227,66 @@ mod tests {
             assert_eq!(joined(&doc.blocks[0]), "one", "{src:?}");
             assert!(doc.blocks[0].spans.iter().all(|s| !s.hard_break));
         }
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    fn all_text(blocks: &[Block]) -> String {
+        blocks
+            .iter()
+            .map(|b| b.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn deeply_nested_quotes_do_not_overflow() {
+        let doc = parse(&format!("{}x\n", "> ".repeat(20000)));
+        assert!(all_text(&doc.blocks).contains('x'));
+        let doc = parse(&format!("{}x\n", "<blockquote>".repeat(20000)));
+        assert!(all_text(&doc.blocks).contains('x'));
+    }
+
+    #[test]
+    fn unclosed_dropped_tag_does_not_swallow_the_document() {
+        let doc = parse("<script>\nfoo\n\n# Heading\n\ntext\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("Heading"), "{text}");
+        assert!(text.contains("text"), "{text}");
+        let doc = parse("a <script> b\n\nimportant text\n");
+        assert!(all_text(&doc.blocks).contains("important text"));
+    }
+
+    #[test]
+    fn unclosed_inline_style_does_not_leak_to_next_paragraph() {
+        let doc = parse("a <strong>b\n\nc plain\n");
+        let plain = doc
+            .blocks
+            .iter()
+            .find(|b| b.text().contains("c plain"))
+            .expect("second paragraph");
+        assert!(plain.spans.iter().all(|s| !s.bold));
+    }
+
+    #[test]
+    fn html_table_sections_unwrap_to_rows() {
+        let doc = parse(
+            "<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>cell</td></tr></tbody></table>\n",
+        );
+        let text = all_text(&doc.blocks);
+        assert!(text.contains('H') && text.contains("cell"), "{text}");
+        let table = &doc.blocks[0];
+        assert!(table.children.iter().all(|row| !row.children.is_empty()));
+    }
+
+    #[test]
+    fn footnote_is_not_a_link_to_its_definition() {
+        let doc = parse("text[^1]\n\n[^1]: the note\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("[^1]"), "{text}");
+        assert!(text.contains("the note"), "{text}");
     }
 }
