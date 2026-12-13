@@ -11,8 +11,8 @@ use crate::app::render::Hit;
 use crate::app::state::*;
 use crate::model::caret::{
     FontMetrics, baseline_aligned_top, baseline_offset, caret_bar, estimated_line_rows,
-    field_text_shift, fit_within, line_height, placeholder_left, squiggle_span, squiggle_step,
-    task_checkbox,
+    field_text_shift, fit_within, gutter_number_left, gutter_width, line_height,
+    line_number_digits, placeholder_left, squiggle_span, squiggle_step, task_checkbox,
 };
 use crate::model::markdown::{Align, Block, BlockKind, Document, Span};
 use crate::model::search;
@@ -61,6 +61,8 @@ pub struct EditorCache {
     pub preview_blocks: Vec<(usize, f32, f32)>,
     /// Preview content height from the last frame, for scroll clamping.
     pub preview_total: f32,
+    /// The preview pane from the last frame, for clipping hits.
+    pub preview_rect: Rect,
     /// Counts and tags for the text they were taken from, so the footer
     /// and the tags row do not walk the whole note every frame.
     pub stats: Option<NoteStats>,
@@ -70,6 +72,10 @@ pub struct EditorCache {
     /// Find matches for (revision, query), shared by the find bar and the
     /// pane and kept until the text or the query changes.
     pub find: Option<(u64, String, Rc<search::FindRanges>)>,
+    /// Toolbar buttons on for (revision, anchor, caret), so the
+    /// paragraph parse behind them runs once per caret move, not
+    /// once per frame.
+    pub toolbar_active: Option<(u64, usize, usize, [bool; 18])>,
 }
 
 /// What the footer and the tags row show about a note's text.
@@ -316,7 +322,28 @@ pub fn draw_editor(
     // Edit/Split/Preview; disabled and faded when not editing.
     let editing = state.settings.view_mode != "preview" && !in_trash;
     let bar = Rect::new(left, y, width, toolbar_height(draw, rows));
-    draw_toolbar(draw, bar, rows, editing, hits);
+    // The toolbar reflects the caret: buttons for the formatting
+    // the caret (or the whole selection) already has are lit.
+    let active = match (editing, session) {
+        (true, Some(session)) => {
+            let key = (
+                session.buffer.revision(),
+                session.buffer.anchor(),
+                session.buffer.caret(),
+            );
+            match cache.toolbar_active {
+                Some((rev, anchor, caret, states)) if (rev, anchor, caret) == key => states,
+                _ => {
+                    let states =
+                        crate::model::format::active_states(session.buffer.text(), key.1, key.2);
+                    cache.toolbar_active = Some((key.0, key.1, key.2, states));
+                    states
+                }
+            }
+        }
+        _ => [false; 18],
+    };
+    draw_toolbar(draw, bar, rows, editing, &active, hits);
     y = bar.bottom() + gap;
     if state.find_open {
         let bar = Rect::new(left, y, width, find_h);
@@ -340,22 +367,9 @@ pub fn draw_editor(
         width,
         (column.bottom() - y - draw.z(12.0)).max(0.0),
     );
-    // Opening another note or switching the view fades the panes in, so
-    // the change reads as one movement rather than a jump.
-    let appear = draw.motion.enter(
-        crate::app::motion::key_of("panes", 0u8),
-        crate::app::motion::key_of(
-            "panes-token",
-            (note.key(), state.settings.view_mode.as_str()),
-        ),
-        crate::app::motion::dur::PANE,
-        0.0,
-        crate::ui::anim::Ease::OutCubic,
-    );
-    let fading = appear < 0.999;
-    if fading {
-        draw.painter.push_opacity(0.25 + 0.75 * appear);
-    }
+    // No fade on note switch or view switch: the first frame of the
+    // new note is already complete at full strength. Fading the
+    // panes in from 25% opacity read as the screen flashing.
     // The composition belongs to whichever field has the keyboard:
     // the find bar above took it when a find field is focused, so
     // the pane draws it only for the editor itself.
@@ -400,9 +414,6 @@ pub fn draw_editor(
             content,
             composition,
         ),
-    }
-    if fading {
-        draw.painter.pop_layer();
     }
     draw.painter.unclip();
 }
@@ -586,7 +597,9 @@ fn draw_command_bar(
         let rect = Rect::new(group.left() + offset, group.top(), btn, btn);
         if rect.right() <= group.right() + 0.5 {
             draw.icon_button(rect, icon, active, enabled);
-            hits.push((rect, hit));
+            if enabled {
+                hits.push((rect, hit));
+            }
         }
     };
 
@@ -655,7 +668,9 @@ fn draw_command_bar(
             );
         }
 
-        hits.push((folder_btn, Hit::FolderPick));
+        if !in_trash {
+            hits.push((folder_btn, Hit::FolderPick));
+        }
         icon_at(
             draw,
             hits,
@@ -1025,6 +1040,7 @@ fn draw_toolbar(
     bar: Rect,
     max_rows: usize,
     editing: bool,
+    active: &[bool; 18],
     hits: &mut Vec<(Rect, Hit)>,
 ) {
     draw.panel(bar);
@@ -1056,7 +1072,7 @@ fn draw_toolbar(
             }
             Some(icon) => {
                 let btn = Rect::new(tx, ty, draw.z(28.0), draw.z(28.0));
-                draw.icon_button(btn, *icon, false, editing);
+                draw.icon_button(btn, *icon, active[i], editing);
                 if editing {
                     hits.push((btn, Hit::Toolbar(i)));
                 }
@@ -1237,7 +1253,8 @@ fn find_field(
         if focused { 1.0 } else { 0.0 },
         crate::app::motion::half::SLIDE,
     );
-    let border = blend(t.glass_border, t.ring, f);
+    // Quiet border only; the caret carries the focus, no outline.
+    let border = blend(t.glass_border, blend(t.border_strong, t.ring, 0.55), f);
     let _ = draw
         .painter
         .stroke_rounded(rect, draw.z(10.0), 1.0, color(border));
@@ -1682,17 +1699,24 @@ fn draw_edit_pane(
         pane.width,
         (pane.bottom() - footer_h - body_top).max(0.0),
     );
+    // Side padding shrinks with the pane so split halves stay usable.
+    let side_pad = (body.width / 8.0).clamp(draw.z(12.0), draw.z(32.0));
+    // The gutter is exactly as wide as the largest line number needs,
+    // with balanced air both sides. It replaces the left side padding
+    // instead of adding to it, so toggling numbers moves the text by
+    // the number column only, not by a fixed slab plus padding.
     let gutter_w = if state.settings.line_numbers {
-        draw.z(52.0).min(body.width * 0.3)
+        let lines = content.bytes().filter(|&b| b == b'\n').count() + 1;
+        let widest = "8".repeat(line_number_digits(lines));
+        gutter_width(draw.measure(&widest, draw.mono(11.0)), draw.zoom).min(body.width * 0.3)
     } else {
         0.0
     };
-    // Side padding shrinks with the pane so split halves stay usable.
-    let side_pad = (body.width / 8.0).clamp(draw.z(12.0), draw.z(32.0));
+    let left_inset = if gutter_w > 0.0 { gutter_w } else { side_pad };
     let text_rect = Rect::new(
-        body.left() + gutter_w + side_pad,
+        body.left() + left_inset,
         body.top() + draw.z(24.0).min(body.height / 4.0),
-        (body.width - gutter_w - side_pad * 2.0).max(0.0),
+        (body.width - left_inset - side_pad).max(0.0),
         (body.height - draw.z(40.0)).max(0.0),
     );
     let font = editor_font(state, draw.zoom);
@@ -1715,14 +1739,8 @@ fn draw_edit_pane(
         .map(|r| (r.start, r.end, r.top, r.height))
         .collect();
     draw.painter.clip(body);
-    if gutter_w > 0.0 {
-        let gutter = Rect::new(body.left(), body.top(), gutter_w, body.height);
-        let _ = draw.painter.fill(gutter, color(t.bg.fade(0.3)));
-        let _ = draw.painter.fill(
-            Rect::new(gutter.right() - 1.0, gutter.top(), 1.0, gutter.height),
-            color(t.glass_border),
-        );
-    }
+    // No gutter slab and no divider: numbers sit on the editor
+    // surface itself, like a standard editor.
     let selection = session.map(|s| s.buffer.selection()).unwrap_or((0, 0));
     let caret = session.map_or(0, |s| s.buffer.caret());
     let find_hits = if state.find_open {
@@ -1830,22 +1848,29 @@ fn draw_edit_pane(
             }
         }
         if gutter_w > 0.0 {
-            // The number's baseline is the first visual line's
-            // baseline. Centring the mono line box in the row left it
-            // points above the text it numbered.
+            // One number per logical line, on its first visual row
+            // (wrapped rows below it stay blank). The number's
+            // baseline is that row's text baseline. Right-aligned on
+            // one column; the caret's line is accent, the rest faint.
             let number = (row.line + 1).to_string();
-            let number_font = draw.mono(11.0);
+            let current =
+                state.focus == Focus::Editor && !in_trash && caret >= row.start && caret <= row.end;
+            let number_font = if current {
+                draw.mono(11.0).heavy(Weight::Semibold)
+            } else {
+                draw.mono(11.0)
+            };
             let w = draw.measure(&number, number_font);
             let baseline = row_top + baseline_offset(font.size);
             draw_baseline_label(
                 draw,
                 Some(cache),
-                body.left() + gutter_w - w - draw.z(12.0),
+                gutter_number_left(body.left(), gutter_w, w, draw.zoom),
                 baseline,
                 Rect::new(body.left(), row_top, gutter_w, line_height(font.size)),
                 &number,
                 number_font,
-                t.faint,
+                if current { t.accent_text } else { t.faint },
             );
         }
         // Caret. Its rect is recorded every frame, blink or not, so
@@ -1919,7 +1944,6 @@ fn draw_edit_pane(
 /// composition's own caret inside it. A pane-coloured backing masks
 /// the note text it covers; the note is not changed until the
 /// composition commits. Returns the width drawn.
-#[allow(clippy::too_many_arguments)]
 fn draw_composition(
     draw: &mut Draw,
     text: &str,
@@ -2231,6 +2255,7 @@ fn draw_preview_pane(
     content: &str,
 ) {
     let t = draw.theme;
+    cache.preview_rect = pane;
     draw.panel(pane);
     hits.push((pane, Hit::PreviewArea));
     let side_pad = (pane.width / 8.0).clamp(draw.z(12.0), draw.z(32.0));
@@ -2351,7 +2376,16 @@ fn block_text(block: &Block) -> String {
         let code = block.code.strip_suffix('\n').unwrap_or(&block.code);
         return code.strip_suffix('\r').unwrap_or(code).to_string();
     }
-    block.spans.iter().map(|s| s.text.as_str()).collect()
+    // An inline image shows its alt text in the flow; a lone
+    // image block is drawn as a picture instead.
+    block
+        .spans
+        .iter()
+        .map(|s| match &s.image {
+            Some(image) if s.text.is_empty() => image.alt.as_str(),
+            _ => s.text.as_str(),
+        })
+        .collect()
 }
 
 /// Body text colour in the preview: the text colour, not muted.
@@ -2551,21 +2585,37 @@ fn run_styles(block: &Block, theme: &crate::model::theme::Theme, base: f32) -> V
     let mut styles = Vec::new();
     let mut pos = 0u32;
     for span in &block.spans {
-        let len = span.text.encode_utf16().count() as u32;
-        if len > 0 && (span.bold || span.italic || span.strike || span.code || span.link.is_some())
+        let shown = match &span.image {
+            Some(image) if span.text.is_empty() => image.alt.as_str(),
+            _ => span.text.as_str(),
+        };
+        let len = shown.encode_utf16().count() as u32;
+        if len > 0
+            && (span.bold
+                || span.italic
+                || span.strike
+                || span.code
+                || span.link.is_some()
+                || span.image.is_some())
         {
             styles.push(RunStyle {
                 start: pos,
                 len,
                 weight: if span.bold { Some(Weight::Bold) } else { None },
-                italic: span.italic,
+                italic: span.italic || span.image.is_some(),
                 size: if span.code { Some(base * 0.81) } else { None },
                 family: if span.code { Some(Family::Mono) } else { None },
                 // Only links carry their own colour. A bold or code
                 // run painted in the text colour over a muted quote
                 // (or any body colour but the text colour) stood
                 // darker than the plain words around it.
-                color: span.link.is_some().then_some(color(theme.accent_text)),
+                color: if span.link.is_some() {
+                    Some(color(theme.accent_text))
+                } else if span.image.is_some() {
+                    Some(color(theme.muted))
+                } else {
+                    None
+                },
                 underline: span.link.is_some(),
                 strike: span.strike,
             });
@@ -2578,7 +2628,6 @@ fn run_styles(block: &Block, theme: &crate::model::theme::Theme, base: f32) -> V
 /// Draw a block's children stacked from `top` inside `rect`'s
 /// width, each at the height `block_height` measured for it.
 /// Returns where the next thing goes.
-#[allow(clippy::too_many_arguments)]
 fn draw_children(
     draw: &mut Draw,
     state: &State,
@@ -2608,7 +2657,6 @@ fn draw_children(
     top
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_block(
     draw: &mut Draw,
     state: &State,
@@ -2785,10 +2833,13 @@ fn draw_block(
                             draw.painter
                                 .stroke_rounded(box_rect, side / 4.0, 1.5, color(t.muted));
                     }
-                    hits.push((box_rect, Hit::Toolbar(1000 + task.index)));
+                    let clipped = box_rect.intersect(cache.preview_rect);
+                    if clipped.width > 0.0 && clipped.height > 0.0 {
+                        hits.push((clipped, Hit::Toolbar(1000 + task.index)));
+                    }
                     String::new()
                 } else if let Some(start) = block.ordered_start {
-                    format!("{}.", start + i as u64)
+                    format!("{}.", start.saturating_add(i as u64))
                 } else {
                     "•".to_string()
                 };
@@ -2987,12 +3038,24 @@ fn draw_image(
     let image = span.and_then(|s| s.image.clone());
     let alt = image.as_ref().map_or("", |i| i.alt.as_str()).to_string();
     let src = image.map(|i| i.src).unwrap_or_default();
-    let picture = cache
-        .images
-        .entry(src.clone())
-        .or_insert_with(|| crate::app::load_preview_image(state, &src));
+    let folder = state
+        .selected
+        .as_ref()
+        .map(|(folder, _)| folder.as_str())
+        .unwrap_or("");
+    let key = format!("{folder}\n{src}");
+    if !cache.images.contains_key(&key) {
+        if cache.images.len() >= 64 {
+            cache.images.clear();
+        }
+        // A failed load is not cached: the file may appear later.
+        if let Some(loaded) = crate::app::load_preview_image(state, &src) {
+            cache.images.insert(key.clone(), Some(loaded));
+        }
+    }
+    let picture = cache.images.get_mut(&key);
     match picture {
-        Some(picture) => {
+        Some(Some(picture)) => {
             let (w, h) = picture.size();
             // Fitted inside the block keeping its shape; capping the
             // height after scaling by width stretched tall images.
@@ -3008,7 +3071,7 @@ fn draw_image(
                 .painter
                 .stroke_rounded(dest, draw.z(14.0), 1.0, color(t.glass_border));
         }
-        None => {
+        _ => {
             if !alt.is_empty() {
                 draw_baseline_label(
                     draw,
