@@ -320,6 +320,138 @@ pub fn submenu_parent(card: Rect, row: Rect) -> Rect {
     Rect::new(card.left(), row.top(), card.width, row.height)
 }
 
+/// Whether keyboard focus should be drawn. This is the standard
+/// focus-visible rule: using the mouse hides the ring, using the
+/// keyboard (Tab, arrows, Home/End, activation keys) shows it again.
+/// Selection is separate and keeps its own chosen look either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusVisible {
+    visible: bool,
+}
+
+impl FocusVisible {
+    pub fn mouse(&mut self) {
+        self.visible = false;
+    }
+
+    pub fn keyboard(&mut self) {
+        self.visible = true;
+    }
+
+    pub fn is_visible(self) -> bool {
+        self.visible
+    }
+}
+
+/// The ring around one exact control, never around its row or labels.
+/// Two points of air at every zoom is enough to read as a ring without
+/// reaching neighbouring text.
+pub fn focus_ring(control: Rect, zoom: f32) -> Rect {
+    control.inflate(2.0 * zoom)
+}
+
+/// Slider-row geometry: label and value above the track, end labels
+/// below it. The hit rect is taller than the painted track for the
+/// pointer, but keyboard focus rings `track` only, so the ring stays
+/// clear of every label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderRowGeometry {
+    pub label: Rect,
+    pub value: Rect,
+    pub track: Rect,
+    pub hit: Rect,
+    pub low: Rect,
+    pub high: Rect,
+    pub height: f32,
+}
+
+pub fn slider_row_geometry(
+    x: f32,
+    y: f32,
+    width: f32,
+    value_w: f32,
+    low_w: f32,
+    high_w: f32,
+    zoom: f32,
+) -> SliderRowGeometry {
+    let z = |v: f32| v * zoom;
+    let width = width.max(0.0);
+    let track = Rect::new(x, y + z(26.0), width, z(18.0));
+    let hit_h = track.height.max(z(space::TARGET));
+    SliderRowGeometry {
+        label: Rect::new(x, y, (width - value_w - z(12.0)).max(0.0), z(18.0)),
+        value: Rect::new(x + width - value_w, y, value_w, z(18.0)),
+        track,
+        hit: Rect::new(
+            track.left(),
+            track.top() + (track.height - hit_h) / 2.0,
+            track.width,
+            hit_h,
+        ),
+        low: Rect::new(track.left(), y + z(52.0), low_w, z(14.0)),
+        high: Rect::new(track.right() - high_w, y + z(52.0), high_w, z(14.0)),
+        height: z(66.0),
+    }
+}
+
+/// The painted slider track inside its taller pointer hit rect.
+pub fn slider_track_from_hit(hit: Rect, zoom: f32) -> Rect {
+    let height = (18.0 * zoom).min(hit.height.max(0.0));
+    Rect::new(
+        hit.left(),
+        hit.top() + (hit.height - height) / 2.0,
+        hit.width,
+        height,
+    )
+}
+
+/// Check-row geometry: (label rect, description rect, switch track).
+/// The two text lines as one block and the switch all centre on the
+/// row's middle; label and switch pads match (14). Keyboard focus
+/// rings the switch only, never the row or its text.
+pub fn check_row_geometry(row: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    let text_w = (row.width - z(76.0)).max(0.0);
+    (
+        Rect::new(row.left() + z(14.0), row.top() + z(8.5), text_w, z(18.0)),
+        Rect::new(row.left() + z(14.0), row.top() + z(27.5), text_w, z(16.0)),
+        Rect::new(
+            row.right() - z(54.0),
+            row.top() + (row.height - z(22.0)) / 2.0,
+            z(40.0),
+            z(22.0),
+        ),
+    )
+}
+
+/// Versions-row geometry: (label rect, size rect, button rect).
+/// Label pad and button pad match (14); the gaps either side of
+/// the size match (12). Keyboard focus rings the button only.
+pub fn versions_row_geometry(row: Rect, size_w: f32, zoom: f32) -> (Rect, Rect, Rect) {
+    let z = |v: f32| v * zoom;
+    let btn_w = z(82.0);
+    (
+        Rect::new(
+            row.left() + z(14.0),
+            row.top(),
+            (row.width - z(14.0) - size_w - z(12.0) - btn_w - z(26.0)).max(0.0),
+            row.height,
+        ),
+        Rect::new(
+            row.right() - btn_w - z(26.0) - size_w,
+            row.top(),
+            size_w,
+            row.height,
+        ),
+        Rect::new(
+            row.right() - btn_w - z(14.0),
+            row.top() + z(6.0),
+            btn_w,
+            z(32.0),
+        ),
+    )
+}
+
 /// Slider mathematics. The thumb travels inside the track; its centre maps
 /// linearly onto `[min, max]`; values snap to `step`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1332,6 +1464,73 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn focus_ring_shows_for_keyboard_not_mouse() {
+        let mut focus = FocusVisible::default();
+        assert!(!focus.is_visible());
+        // Tab / arrows show it; a mouse click hides it again; the
+        // next arrow key (e.g. on a slider just clicked) shows it.
+        focus.keyboard();
+        assert!(focus.is_visible());
+        focus.mouse();
+        assert!(!focus.is_visible());
+        focus.keyboard();
+        assert!(focus.is_visible());
+    }
+
+    #[test]
+    fn slider_focus_ring_clears_every_label_at_every_zoom() {
+        for zoom in ZOOMS {
+            let g = slider_row_geometry(
+                100.0,
+                200.0,
+                460.0 * zoom,
+                34.0 * zoom,
+                28.0 * zoom,
+                28.0 * zoom,
+                zoom,
+            );
+            let ring = focus_ring(g.track, zoom);
+            for label in [g.label, g.value, g.low, g.high] {
+                assert!(
+                    !overlaps(ring, label),
+                    "z{zoom} ring {ring:?} label {label:?}"
+                );
+            }
+            // Clear gaps, not just non-overlap: 4 points above and
+            // below the ring before any label text.
+            assert!(
+                ring.top() - g.label.bottom() >= 4.0 * zoom - 0.001,
+                "z{zoom}"
+            );
+            assert!(g.low.top() - ring.bottom() >= 4.0 * zoom - 0.001, "z{zoom}");
+            // The pointer hit rect is taller than the ring: clicking
+            // near the labels still grabs the slider, but the ring
+            // never paints there. Rebuilding the track from the hit
+            // rect (what the painter does) gives the same ring.
+            assert!(g.hit.height > ring.height);
+            assert_eq!(slider_track_from_hit(g.hit, zoom), g.track);
+        }
+    }
+
+    #[test]
+    fn check_and_versions_focus_rings_clear_their_text_at_every_zoom() {
+        for zoom in ZOOMS {
+            let row = Rect::new(0.0, 0.0, 460.0 * zoom, 52.0 * zoom);
+            let (label, desc, switch) = check_row_geometry(row, zoom);
+            let ring = focus_ring(switch, zoom);
+            assert!(!overlaps(ring, label), "z{zoom}");
+            assert!(!overlaps(ring, desc), "z{zoom}");
+            assert!(ring.left() - label.right() >= 6.0 * zoom - 0.001, "z{zoom}");
+
+            let row = Rect::new(0.0, 0.0, 412.0 * zoom, 44.0 * zoom);
+            let (label, size, button) = versions_row_geometry(row, 42.0 * zoom, zoom);
+            let ring = focus_ring(button, zoom);
+            assert!(!overlaps(ring, label), "z{zoom}");
+            assert!(!overlaps(ring, size), "z{zoom}");
         }
     }
 }
