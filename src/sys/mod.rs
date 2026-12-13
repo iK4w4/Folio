@@ -1,5 +1,5 @@
 //! Everything that talks to Windows: the window, drawing, text, file
-//! watching, the clipboard, spelling, threads and the clock.
+//! watching, the clipboard, spelling and threads.
 
 pub mod blur;
 pub mod clipboard;
@@ -13,7 +13,6 @@ pub mod shell;
 pub mod single_instance;
 pub mod spell;
 pub mod text;
-pub mod time;
 pub mod watcher;
 pub mod wic;
 pub mod window;
