@@ -138,6 +138,7 @@ fn open_dir(dir: &Path) -> Option<HANDLE> {
 fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
     let mut handle = Some(first);
     let mut outage_reported = false;
+    let mut failures: u32 = 0;
     // DWORD-aligned by type, as the API asks; 64 KiB holds a burst of
     // renames without overflowing into a bare "something changed".
     let mut buffer = vec![0u32; 16_384];
@@ -192,7 +193,10 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
                 )
             };
             if issued.is_err() {
-                wake();
+                if failures == 0 {
+                    wake();
+                }
+                failures = failures.saturating_add(1);
                 break;
             }
             // SAFETY: both events are ours and alive.
@@ -218,7 +222,15 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
             // was replaced — all three mean "rescan". `moved == 0` on a
             // success is the overflow case; the names are not read, by
             // design (see the module note).
-            wake();
+            if collected.is_ok() {
+                failures = 0;
+                wake();
+            } else if failures == 0 {
+                wake();
+            }
+            if collected.is_err() {
+                failures = failures.saturating_add(1);
+            }
             // SAFETY: manual-reset event, cleared before the next read.
             unsafe {
                 let _ = windows::Win32::System::Threading::ResetEvent(io);
@@ -236,7 +248,8 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
         // Brief pause before reopening, so a folder being replaced does
         // not spin; stop still answers at once.
         // SAFETY: waiting on our own stop event with a timeout.
-        if unsafe { WaitForSingleObject(stop, 250) } == WAIT_OBJECT_0 {
+        let pause = (250u32 << failures.min(5)).min(5000);
+        if unsafe { WaitForSingleObject(stop, pause) } == WAIT_OBJECT_0 {
             return;
         }
     }
