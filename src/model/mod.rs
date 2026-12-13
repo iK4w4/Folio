@@ -8,6 +8,7 @@ pub mod continue_markup;
 pub mod decode;
 pub mod display;
 pub mod fnv;
+pub mod format;
 pub mod highlight;
 pub mod history;
 pub mod json;
