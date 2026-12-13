@@ -1,5 +1,5 @@
 //! Note and folder names: what is safe, and how new names are made.
-//! The rules are 1.1.0's, with one rule for folder names everywhere
+//! The rules are 1.1.0's, with one rule for folder names everywhere:
 //! `validate_folder_name` says in plain words what
 //! `clean_folder_name` would refuse, and the store asks it before
 //! creating or renaming a folder.
@@ -35,7 +35,11 @@ pub const PALETTE_IDS: [&str; 16] = [
 /// the same name spelled with different normalisation or case is
 /// the same note, the way the filesystem sees it.
 pub fn name_identity(file_name: &str) -> String {
+    // NTFS upcases before comparing: final sigma and long s fold
+    // onto sigma and s there, so they are the same name here too.
     props::to_lowercase(&props::compose_nfc(file_name))
+        .replace('\u{03c2}', "\u{03c3}")
+        .replace('\u{017f}', "s")
 }
 
 /// Is this a reserved device name (CON, PRN, AUX, NUL, COM1-9,
@@ -497,5 +501,17 @@ mod tests {
     fn identity_ignores_case_and_normalisation() {
         assert_eq!(name_identity("Café.md"), name_identity("cafe\u{301}.MD"));
         assert_eq!(name_identity("NOTE.md"), "note.md");
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn ntfs_folded_names_share_an_identity() {
+        assert_eq!(name_identity("ΟΣ.md"), name_identity("οσ.md"));
+        assert_eq!(name_identity("ΟΣ.md"), name_identity("ος.md"));
+        assert_eq!(name_identity("ſ.md"), name_identity("s.md"));
     }
 }
