@@ -32,6 +32,11 @@ struct Step {
     inserted: String,
     cursor_before: usize,
     cursor_after: usize,
+    /// Selection anchors before/after, so undo restores the whole
+    /// selection, not just the caret. Equal to the cursor when
+    /// nothing was selected.
+    anchor_before: usize,
+    anchor_after: usize,
 }
 
 const BURST_THRESHOLD_MS: f64 = 700.0;
@@ -68,6 +73,15 @@ fn diff_region(prev: &str, next: &str) -> (usize, String, String) {
         prev[start..prev_end].to_string(),
         next[start..next_end].to_string(),
     )
+}
+
+/// A byte offset moved down to the nearest character boundary.
+fn snap_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// Characters a step stores, for the memory cap.
@@ -142,7 +156,20 @@ impl History {
     /// Backspace right after it is another). Recording the unchanged
     /// text is a no-op.
     pub fn record(&mut self, text: &str, before: usize, after: usize, kind: Kind, force: bool) {
-        self.record_at(
+        self.record_selection(text, (before, before), (after, after), kind, force);
+    }
+
+    /// [`History::record`] keeping the whole selection:
+    /// `(anchor, caret)` before and after the edit.
+    pub fn record_selection(
+        &mut self,
+        text: &str,
+        before: (usize, usize),
+        after: (usize, usize),
+        kind: Kind,
+        force: bool,
+    ) {
+        self.record_selection_at(
             text,
             before,
             after,
@@ -163,13 +190,28 @@ impl History {
         force: bool,
         now_ms: f64,
     ) {
+        self.record_selection_at(text, (before, before), (after, after), kind, force, now_ms);
+    }
+
+    /// [`History::record_selection`] with the clock handed in.
+    pub fn record_selection_at(
+        &mut self,
+        text: &str,
+        before: (usize, usize),
+        after: (usize, usize),
+        kind: Kind,
+        force: bool,
+        now_ms: f64,
+    ) {
         if text == self.present {
             return;
         }
         // Cursors are clamped to the documents they belong to, so
         // undo and redo can never hand back a caret past the end.
-        let before = before.min(self.present.chars().count());
-        let after = after.min(text.chars().count());
+        let anchor_before = snap_boundary(&self.present, before.0.min(self.present.len()));
+        let before = snap_boundary(&self.present, before.1.min(self.present.len()));
+        let anchor_after = snap_boundary(text, after.0.min(text.len()));
+        let after = snap_boundary(text, after.1.min(text.len()));
         let (start, removed, inserted) = diff_region(&self.present, text);
         let involves_newline = inserted.contains('\n') || removed.contains('\n');
         let paste_like = inserted.chars().count() > 50 || removed.chars().count() > 50;
@@ -198,6 +240,7 @@ impl History {
                 &last.removed.clone(),
             );
             let cursor_before = last.cursor_before;
+            let anchor_before = last.anchor_before;
             let (start, removed, inserted) = diff_region(&before_last, text);
             *self.steps.last_mut().expect("checked above") = Step {
                 start,
@@ -205,6 +248,8 @@ impl History {
                 inserted,
                 cursor_before,
                 cursor_after: after,
+                anchor_before,
+                anchor_after,
             };
         } else {
             self.steps.push(Step {
@@ -213,6 +258,8 @@ impl History {
                 inserted,
                 cursor_before: before,
                 cursor_after: after,
+                anchor_before,
+                anchor_after,
             });
         }
         // A fresh edit invalidates redo; clear before trimming so the
@@ -228,6 +275,12 @@ impl History {
 
     /// Undo one step: the restored text and the caret before it.
     pub fn undo(&mut self) -> Option<(String, usize)> {
+        self.undo_selection().map(|(text, _, caret)| (text, caret))
+    }
+
+    /// Undo one step: the restored text and the whole selection
+    /// `(anchor, caret)` from before it.
+    pub fn undo_selection(&mut self) -> Option<(String, usize, usize)> {
         let step = self.steps.pop()?;
         self.present = splice(
             &self.present,
@@ -236,15 +289,22 @@ impl History {
             &step.removed,
         );
         let cursor = step.cursor_before;
+        let anchor = step.anchor_before;
         self.redo_steps.push(step);
         // The next record must never merge across an undo.
         self.last_kind = None;
         self.last_record_ms = 0.0;
-        Some((self.present.clone(), cursor))
+        Some((self.present.clone(), anchor, cursor))
     }
 
     /// Redo one step: the re-applied text and the caret after it.
     pub fn redo(&mut self) -> Option<(String, usize)> {
+        self.redo_selection().map(|(text, _, caret)| (text, caret))
+    }
+
+    /// Redo one step: the re-applied text and the whole selection
+    /// `(anchor, caret)` from after it.
+    pub fn redo_selection(&mut self) -> Option<(String, usize, usize)> {
         let step = self.redo_steps.pop()?;
         self.present = splice(
             &self.present,
@@ -253,10 +313,11 @@ impl History {
             &step.inserted,
         );
         let cursor = step.cursor_after;
+        let anchor = step.anchor_after;
         self.steps.push(step);
         self.last_kind = None;
         self.last_record_ms = 0.0;
-        Some((self.present.clone(), cursor))
+        Some((self.present.clone(), anchor, cursor))
     }
 
     fn trim_to_cap(&mut self) {
@@ -498,5 +559,48 @@ mod tests {
         let (text, cursor) = history.redo().unwrap();
         assert_eq!(text, "abcd");
         assert_eq!(cursor, 4);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn undo_and_redo_restore_the_whole_selection() {
+        let mut h = History::new("hello world", 0);
+        // Bold applied to a selection: one forced step.
+        h.record_selection_at("**hello** world", (0, 5), (2, 7), Kind::Other, true, 0.0);
+        assert_eq!(h.undo_selection(), Some(("hello world".to_string(), 0, 5)));
+        assert_eq!(
+            h.redo_selection(),
+            Some(("**hello** world".to_string(), 2, 7))
+        );
+        // A backwards selection keeps its direction.
+        h.record_selection_at("**hello** world!", (7, 2), (15, 15), Kind::Other, true, 1.0);
+        assert_eq!(h.undo_selection().map(|(_, a, c)| (a, c)), Some((7, 2)));
+    }
+
+    #[test]
+    fn coalesced_steps_keep_the_first_anchor() {
+        let mut h = History::new("", 0);
+        h.record_selection_at("a", (0, 0), (1, 1), Kind::Type, false, 0.0);
+        h.record_selection_at("ab", (1, 1), (2, 2), Kind::Type, false, 50.0);
+        assert_eq!(h.undo_selection(), Some((String::new(), 0, 0)));
+    }
+}
+
+#[cfg(test)]
+mod caret_unit_tests {
+    use super::*;
+
+    #[test]
+    fn undo_caret_is_a_byte_offset_in_multibyte_text() {
+        let mut h = History::new("سلامسلام", 16);
+        h.record_at("سلامسلامx", 16, 17, Kind::Type, true, 0.0);
+        let (_, caret) = h.undo().unwrap();
+        assert_eq!(caret, 16);
+        let (_, caret) = h.redo().unwrap();
+        assert_eq!(caret, 17);
     }
 }
