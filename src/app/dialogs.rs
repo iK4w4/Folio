@@ -23,6 +23,10 @@ use crate::sys::text::{Family, Font, Weight};
 use crate::ui::geom::{Point, Rect};
 use crate::ui::icons::Icon;
 use crate::ui::layout::{self, Scroll, Slider, space};
+use crate::ui::layout::{
+    check_row_geometry, focus_ring, slider_row_geometry, slider_track_from_hit,
+    versions_row_geometry,
+};
 use crate::ui::paint::{self, Style};
 
 /// What a dialog control does when clicked. The app stores the last frame's
@@ -194,24 +198,6 @@ fn header_geometry(band: Rect, zoom: f32) -> (Rect, Rect, Rect) {
     )
 }
 
-/// Check-row geometry: (label rect, description rect, switch track).
-/// The two text lines as one block and the switch all centre on the
-/// row's middle; label and switch pads match (14).
-fn check_geometry(row: Rect, zoom: f32) -> (Rect, Rect, Rect) {
-    let z = |v: f32| v * zoom;
-    let text_w = (row.width - z(76.0)).max(0.0);
-    (
-        Rect::new(row.left() + z(14.0), row.top() + z(8.5), text_w, z(18.0)),
-        Rect::new(row.left() + z(14.0), row.top() + z(27.5), text_w, z(16.0)),
-        Rect::new(
-            row.right() - z(54.0),
-            row.top() + (row.height - z(22.0)) / 2.0,
-            z(40.0),
-            z(22.0),
-        ),
-    )
-}
-
 /// Palette-cell geometry: (colour bar, name rect, check rect). The
 /// bar and the name share a left edge; the name and the check share
 /// a middle; pads match (10) on both sides.
@@ -235,34 +221,6 @@ fn palette_geometry(cell: Rect, zoom: f32) -> (Rect, Rect, Rect) {
             cell.top() + z(28.0),
             z(14.0),
             z(14.0),
-        ),
-    )
-}
-
-/// Versions-row geometry: (label rect, size rect, button rect).
-/// Label pad and button pad match (14); the gaps either side of
-/// the size match (12).
-fn versions_geometry(row: Rect, size_w: f32, zoom: f32) -> (Rect, Rect, Rect) {
-    let z = |v: f32| v * zoom;
-    let btn_w = z(82.0);
-    (
-        Rect::new(
-            row.left() + z(14.0),
-            row.top(),
-            (row.width - z(14.0) - size_w - z(12.0) - btn_w - z(26.0)).max(0.0),
-            row.height,
-        ),
-        Rect::new(
-            row.right() - btn_w - z(26.0) - size_w,
-            row.top(),
-            size_w,
-            row.height,
-        ),
-        Rect::new(
-            row.right() - btn_w - z(14.0),
-            row.top() + z(6.0),
-            btn_w,
-            z(32.0),
         ),
     )
 }
@@ -305,7 +263,6 @@ fn section(draw: &mut Draw, x: f32, y: f32, width: f32, title: &str) {
 /// A selectable button with a clear chosen state: accent fill when
 /// chosen, glass with a hover lift otherwise. Icon and label are
 /// centred as one group, so they can never collide.
-#[allow(clippy::too_many_arguments)]
 fn choice_button(
     draw: &mut Draw,
     rect: Rect,
@@ -346,7 +303,6 @@ fn choice_button(
 /// the thumb travelling inside the track, and the end labels aligned
 /// to the track ends. The hit rect is a full 32-point target, taller
 /// than the painted track. Returns the height used, in points.
-#[allow(clippy::too_many_arguments)]
 fn slider_row(
     draw: &mut Draw,
     x: f32,
@@ -363,24 +319,15 @@ fn slider_row(
 ) -> f32 {
     let t = draw.theme;
     let value_w = draw.measure(value_text, draw.mono(11.0));
-    draw.label(
-        Rect::new(
-            x,
-            y,
-            (width - value_w - draw.z(12.0)).max(0.0),
-            draw.z(18.0),
-        ),
-        label,
-        draw.font(12.0),
-        t.text,
-    );
-    draw.label(
-        Rect::new(x + width - value_w, y, value_w, draw.z(18.0)),
-        value_text,
-        draw.mono(11.0),
-        t.muted,
-    );
-    let track = slider.track;
+    let lo_w = draw.measure(ends.0, draw.font(10.0));
+    let hi_w = draw.measure(ends.1, draw.font(10.0));
+    // One geometry for labels, track and hit rect (layout core), so
+    // the keyboard ring around the track can never reach the labels.
+    let geometry = slider_row_geometry(x, y, width, value_w, lo_w, hi_w, draw.zoom);
+    draw.label(geometry.label, label, draw.font(12.0), t.text);
+    draw.label(geometry.value, value_text, draw.mono(11.0), t.muted);
+    let track = geometry.track;
+    let slider = Slider { track, ..slider };
     let bar = Rect::new(
         track.left(),
         track.top() + (track.height - draw.z(6.0)) / 2.0,
@@ -395,7 +342,7 @@ fn slider_row(
         .painter
         .fill_gradient_135(filled, draw.z(3.0), color(t.accent), color(t.accent2));
     let thumb = slider.thumb_rect(value);
-    let hit = slider.hit_rect(draw.z(space::TARGET));
+    let hit = geometry.hit;
     let visible = hit.intersect(clip);
     let h = draw.hover("slider", visible, !visible.is_empty());
     let grab = draw.press("slider-grab", visible, !visible.is_empty());
@@ -418,24 +365,11 @@ fn slider_row(
     let _ =
         draw.painter
             .stroke_rounded(ring, ring_radius, draw.z(2.0), color(t.on_accent.fade(0.9)));
-    // End labels sit under the track ends, clear of the hit rect.
-    let ends_y = y + draw.z(52.0);
-    let lo_w = draw.measure(ends.0, draw.font(10.0));
-    draw.label(
-        Rect::new(track.left(), ends_y, lo_w, draw.z(14.0)),
-        ends.0,
-        draw.font(10.0),
-        t.faint,
-    );
-    let hi_w = draw.measure(ends.1, draw.font(10.0));
-    draw.label(
-        Rect::new(track.right() - hi_w, ends_y, hi_w, draw.z(14.0)),
-        ends.1,
-        draw.font(10.0),
-        t.faint,
-    );
+    // End labels sit under the track ends, clear of the ring.
+    draw.label(geometry.low, ends.0, draw.font(10.0), t.faint);
+    draw.label(geometry.high, ends.1, draw.font(10.0), t.faint);
     push(acts, hit, act, clip);
-    draw.z(66.0)
+    geometry.height
 }
 
 /// Build the `Slider` for a row starting at (`x`, `y`): label line,
@@ -453,7 +387,6 @@ fn slider_at(draw: &Draw, x: f32, y: f32, width: f32, min: f32, max: f32) -> Sli
 
 /// An on/off setting row with a plain-words description. The whole row
 /// is the target; hover lifts it, the box shows the state.
-#[allow(clippy::too_many_arguments)]
 fn check_row(
     draw: &mut Draw,
     x: f32,
@@ -483,7 +416,7 @@ fn check_row(
             color(t.glass_highlight),
         ),
     );
-    let (label_rect, desc_rect, track) = check_geometry(row, draw.zoom);
+    let (label_rect, desc_rect, track) = check_row_geometry(row, draw.zoom);
     draw.label(label_rect, label, draw.font(12.0), t.text);
     draw.label(desc_rect, desc, draw.font(11.0), t.muted);
     // A switch rather than a box: the knob slides and the track fills
@@ -526,17 +459,22 @@ fn check_row(
     draw.z(52.0)
 }
 
-/// A text field: recessed fill, focus ring, optional leading icon,
+/// A text field: recessed fill, quiet border, optional leading icon,
 /// placeholder when empty. The caller records the `Field` act.
 fn text_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, icon: Option<Icon>) {
     let t = draw.theme;
     let _ = draw
         .painter
         .fill_rounded(rect, draw.z(12.0), color(t.bg.fade(0.4)));
-    let (ring_rect, ring_radius) = inner_stroke(rect, draw.z(12.0), 1.5);
-    let _ = draw
-        .painter
-        .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring));
+    // A quiet border, not an outline: the caret says where typing
+    // goes, as in a standard text field.
+    let (ring_rect, ring_radius) = inner_stroke(rect, draw.z(12.0), 1.0);
+    let _ = draw.painter.stroke_rounded(
+        ring_rect,
+        ring_radius,
+        1.0,
+        color(blend(t.border_strong, t.ring, 0.55)),
+    );
     let mut x = rect.left() + draw.z(12.0);
     if let Some(icon) = icon {
         draw.icon(
@@ -582,9 +520,31 @@ fn text_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, icon: 
     );
 }
 
+/// The exact control a keyboard focus ring hugs, and its corner
+/// radius in logical points. Never the row around it: a slider rings
+/// its track (not the label/value/end labels), a check row rings its
+/// switch (not its text), a versions row rings its Restore button.
+/// Text fields and quick-switcher rows get no ring: the caret and
+/// the active-row fill already say where you are.
+fn focus_control(hit: &DlgHit, zoom: f32) -> Option<(Rect, f32)> {
+    let control = match hit.act {
+        DlgAct::Field | DlgAct::QuickPick(_) => return None,
+        DlgAct::SliderZoom | DlgAct::SliderGlass | DlgAct::SliderSize => {
+            (slider_track_from_hit(hit.rect, zoom), 9.0)
+        }
+        DlgAct::Toggle(_) => (check_row_geometry(hit.rect, zoom).2, 11.0),
+        DlgAct::Palette(_) => (hit.rect, 14.0),
+        DlgAct::Close => (hit.rect, 9.0),
+        _ => (hit.rect, 10.0),
+    };
+    Some(control)
+}
+
 /// Draw the open dialog. Returns its scrollable body, if it has one, so
 /// the app can route the wheel and thumb drags to it. `focus` is the
-/// keyboard-focused index into `acts`; its rect gets the focus ring.
+/// keyboard-focused index into `acts` when focus is visible (the
+/// caller applies focus-visible: mouse use passes `None`); the ring
+/// hugs that control only, clipped to where it was drawn.
 pub fn draw_dialog(
     draw: &mut Draw,
     state: &State,
@@ -628,17 +588,21 @@ pub fn draw_dialog(
     };
     if let Some(index) = focus
         && let Some(hit) = acts.get(index)
-        && !hit.visible().is_empty()
+        && let Some((control, radius)) = focus_control(hit, draw.zoom)
+        && !control.intersect(hit.clip).is_empty()
     {
-        let rect = hit.visible();
-        let radius = draw.z(10.0);
-        let ring = color(draw.theme.ring);
+        // Clipped to the control's viewport, so a half-scrolled
+        // control's ring never paints over the header or footer.
+        // Three points of slack so the ring's own edge is not cut
+        // where the control sits flush with the viewport edge.
+        draw.painter.clip(hit.clip.inflate(draw.z(3.0)));
         let _ = draw.painter.stroke_rounded(
-            rect.inflate(draw.z(3.0)),
-            radius + draw.z(3.0),
+            focus_ring(control, draw.zoom),
+            draw.z(radius + 2.0),
             draw.z(2.0),
-            ring,
+            color(draw.theme.ring),
         );
+        draw.painter.unclip();
     }
     if let Some(previous) = previous {
         draw.painter.set_transform(&previous);
@@ -1475,6 +1439,7 @@ fn quick(
 ) -> Option<ScrollView> {
     let t = draw.theme;
     let results = quick_results(state, query);
+    let active = active.min(results.len().saturating_sub(1));
     let margin = draw.z(16.0);
     let width = draw.z(512.0).min((window.width - 2.0 * margin).max(0.0));
     let row_h = draw.z(40.0);
@@ -1593,13 +1558,10 @@ fn quick(
             continue;
         }
         if pos == active {
+            // The active row is a selection: a soft fill, no outline.
             let _ = draw
                 .painter
                 .fill_rounded(row, draw.z(12.0), color(t.accent.fade(0.20)));
-            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(12.0), 1.5);
-            let _ =
-                draw.painter
-                    .stroke_rounded(ring_rect, ring_radius, 1.5, color(t.ring.fade(0.6)));
         } else if draw.hovered(row.intersect(list)) {
             let _ = draw
                 .painter
@@ -1698,7 +1660,6 @@ pub fn quick_results(state: &State, query: &str) -> Vec<usize> {
 /// the header, the measured message (and optional field) in a body
 /// that scrolls when the window is short, buttons pinned in the
 /// footer so they can never overlap the field.
-#[allow(clippy::too_many_arguments)]
 fn message_dialog(
     draw: &mut Draw,
     state: &State,
@@ -2021,12 +1982,12 @@ fn versions(
                 ),
             );
             let size_w = draw.measure(size, draw.mono(10.0));
-            let (label_rect, size_rect, btn) = versions_geometry(row, size_w, draw.zoom);
+            let (label_rect, size_rect, btn) = versions_row_geometry(row, size_w, draw.zoom);
             draw.label(label_rect, label, draw.font(12.0), t.text);
             draw.label(size_rect, size, draw.mono(10.0), t.faint);
             let _ = draw.button(btn, "Restore", ButtonKind::Ghost, true);
         }
-        let btn = versions_geometry(row, 0.0, draw.zoom).2;
+        let btn = versions_row_geometry(row, 0.0, draw.zoom).2;
         push(acts, btn, DlgAct::VersionRestore(i), body);
         y += row_h + gap;
     }
@@ -2101,7 +2062,6 @@ pub fn draw_menu(
     views
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_menu_at(
     draw: &mut Draw,
     menu: &Menu,
@@ -2335,7 +2295,7 @@ mod tests {
     fn check_row_text_block_and_switch_share_a_middle() {
         for zoom in ZOOMS {
             let row = Rect::new(0.0, 0.0, 460.0 * zoom, 52.0 * zoom);
-            let (label, desc, track) = check_geometry(row, zoom);
+            let (label, desc, track) = check_row_geometry(row, zoom);
             let block_centre = (label.top() + desc.bottom()) / 2.0;
             assert!(near(block_centre, row.centre().y), "z{zoom}");
             assert!(near(track.centre().y, row.centre().y), "z{zoom}");
@@ -2367,7 +2327,7 @@ mod tests {
         for zoom in ZOOMS {
             let row = Rect::new(0.0, 0.0, 412.0 * zoom, 44.0 * zoom);
             let size_w = 42.0 * zoom;
-            let (label, size, btn) = versions_geometry(row, size_w, zoom);
+            let (label, size, btn) = versions_row_geometry(row, size_w, zoom);
             assert!(near(label.left() - row.left(), row.right() - btn.right()));
             assert!(near(size.left() - label.right(), 12.0 * zoom), "z{zoom}");
             assert!(near(btn.left() - size.right(), 12.0 * zoom), "z{zoom}");
