@@ -39,7 +39,6 @@ pub mod dur {
     pub const LIST: f32 = 260.0;
     /// Extra delay per list row, so cards arrive one after another.
     pub const STAGGER: f32 = 28.0;
-    pub const PANE: f32 = 200.0;
 }
 
 struct Entry {
@@ -135,16 +134,6 @@ impl Motion {
             self.moving = true;
         }
         next
-    }
-
-    /// Like [`to`](Self::to), but a key seen for the first time starts at
-    /// `from` instead of at its target.
-    pub fn to_from(&mut self, key: u64, from: f32, target: f32, half_life_ms: f32) -> f32 {
-        self.springs.entry(key).or_insert(Entry {
-            value: from,
-            used: true,
-        });
-        self.to(key, target, half_life_ms)
     }
 
     /// A transition: 0 when `token` changes for `key`, rising to 1 over
