@@ -406,18 +406,15 @@ fn draw_sidebar(
         half::SLIDE,
     );
     let radius = draw.z(10.0);
-    if f > 0.01 {
-        // A soft accent halo while the field has the keyboard.
-        let _ = draw.painter.stroke_rounded(
-            search_rect.inflate(draw.z(2.0)),
-            radius + draw.z(2.0),
-            draw.z(3.0),
-            color(dim(t.ring.fade(0.28), f)),
-        );
-    }
+    // No halo: a text field shows the caret and a quiet border, the
+    // standard way. Clicking it must not outline the sidebar.
     let fill = blend(t.bg.fade(0.40), t.bg.fade(0.62), h.max(f));
     let _ = draw.painter.fill_rounded(search_rect, radius, color(fill));
-    let border = blend(blend(t.glass_border, t.border_strong, h * 0.6), t.ring, f);
+    let border = blend(
+        blend(t.glass_border, t.border_strong, h * 0.6),
+        blend(t.border_strong, t.ring, 0.55),
+        f,
+    );
     let (border_rect, border_radius) = inner_stroke(search_rect, radius, 1.0);
     let _ = draw
         .painter
@@ -1195,7 +1192,14 @@ fn draw_list(
 
 fn draw_empty(draw: &mut Draw, state: &State, list: Rect, hits: &mut Hits) {
     let t = draw.theme;
-    let (icon, title, text, button) = if !state.search_applied.trim().is_empty() {
+    let (icon, title, text, button) = if let Some(error) = &state.list_error {
+        (
+            Icon::FileWarning,
+            "Couldn't load notes".to_string(),
+            error.clone(),
+            None,
+        )
+    } else if !state.search_applied.trim().is_empty() {
         (
             Icon::SearchX,
             "No notes found".to_string(),
