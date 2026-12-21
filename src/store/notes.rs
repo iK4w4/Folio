@@ -425,7 +425,9 @@ impl Store {
                 (self.notes_dir(), path, String::new())
             }
         };
-        if !path.is_file() || crate::model::notes::is_symlink_path(&path) {
+        if !crate::model::paths::verbatim(&path).is_file()
+            || crate::model::notes::is_symlink_path(&path)
+        {
             return Err(Error::new(Kind::NotFound, "Note not found."));
         }
         let pins = registries::read_pins(&self.pins_path());
@@ -942,13 +944,12 @@ mod lane_a_tests {
     fn unsafe_name_and_folder_are_read_only_with_repair() {
         let scratch = Scratch::new("unsafe-read-only");
         let store = Store::for_test(scratch.path());
-        fs::write(store.notes_dir().join("CON.md"), "reserved").unwrap();
-        fs::create_dir_all(store.notes_dir().join("Work.")).unwrap();
-        fs::write(
-            store.notes_dir().join("Work.").join("plan.md"),
+        Scratch::write_unsafe(&store.notes_dir().join("CON.md"), "reserved");
+        Scratch::create_dir_unsafe(&store.notes_dir().join("Work."));
+        Scratch::write_unsafe(
+            &store.notes_dir().join("Work.").join("plan.md"),
             "in bad folder",
-        )
-        .unwrap();
+        );
         let notes = store.scan_notes().unwrap();
         let con = notes.iter().find(|n| n.file_name == "CON.md").unwrap();
         assert_eq!(con.load_error.as_deref(), Some("invalid_name"));

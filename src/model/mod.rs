@@ -58,6 +58,19 @@ pub(crate) mod scratch {
         pub(crate) fn path(&self) -> &Path {
             &self.path
         }
+
+        /// Write a file whose name plain Windows paths refuse
+        /// (`CON.md`): through the extended-length form, the way
+        /// such a file can exist on disk at all.
+        pub(crate) fn write_unsafe(path: &Path, bytes: &str) {
+            std::fs::write(crate::model::paths::verbatim(path), bytes).unwrap();
+        }
+
+        /// Make a folder whose name plain Windows paths mangle
+        /// (a trailing dot): through the extended-length form.
+        pub(crate) fn create_dir_unsafe(path: &Path) {
+            std::fs::create_dir_all(crate::model::paths::verbatim(path)).unwrap();
+        }
     }
 
     impl Drop for Scratch {

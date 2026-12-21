@@ -133,7 +133,7 @@ impl Store {
         let mut stack: Vec<(PathBuf, usize, String)> =
             vec![(source.to_path_buf(), 0, String::new())];
         while let Some((dir, depth, top_folder)) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
+            let entries = match fs::read_dir(crate::model::paths::verbatim(&dir)) {
                 Ok(entries) => entries,
                 Err(cause) => {
                     report.skipped.push(ImportSkip {
@@ -164,7 +164,7 @@ impl Store {
                     });
                     continue;
                 }
-                if path.is_dir() {
+                if crate::model::paths::verbatim(&path).is_dir() {
                     if options.recursive && depth < MAX_DEPTH {
                         let label = if depth == 0 && options.preserve_folders {
                             entry
@@ -185,7 +185,7 @@ impl Store {
                     }
                     continue;
                 }
-                if !path.is_file() {
+                if !crate::model::paths::verbatim(path.as_path()).is_file() {
                     continue;
                 }
                 let Some(raw_name) = entry.file_name().to_str().map(str::to_string) else {
@@ -273,7 +273,7 @@ impl Store {
         let mut report = ImportReport::default();
         let mut candidates: Vec<Candidate> = Vec::new();
         for path in paths {
-            if is_symlink_path(path) || !path.is_file() {
+            if is_symlink_path(path) || !crate::model::paths::verbatim(path.as_path()).is_file() {
                 report.skipped.push(ImportSkip {
                     source: path.clone(),
                     reason: "links are not followed".to_string(),
@@ -452,7 +452,7 @@ impl Store {
 }
 
 fn read_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = fs::File::open(crate::model::paths::verbatim(path)).ok()?;
     if file.metadata().ok()?.len() > max as u64 {
         return None;
     }
@@ -487,7 +487,7 @@ mod tests {
             "deep note",
         )
         .unwrap();
-        fs::write(source.join("CON.md"), "reserved name").unwrap();
+        Scratch::write_unsafe(&source.join("CON.md"), "reserved name");
         fs::write(source.join("photo.png"), "not a note").unwrap();
         // Existing note with the same name and different content.
         fs::write(store.notes_dir().join("hello.md"), "original hello").unwrap();

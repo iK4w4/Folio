@@ -1070,7 +1070,7 @@ mod lane_a_tests {
         fs::create_dir_all(store.notes_dir().join("Work")).unwrap();
         fs::write(store.notes_dir().join("dup.md"), "root dup").unwrap();
         fs::write(store.notes_dir().join("Work").join("dup.md"), "folder dup").unwrap();
-        fs::write(store.notes_dir().join("CON.md"), "reserved export").unwrap();
+        Scratch::write_unsafe(&store.notes_dir().join("CON.md"), "reserved export");
         let report = store.export_all_as(ExportFormat::Markdown).unwrap();
         assert_eq!(report.exported.len(), 3, "{report:?}");
         assert!(report.skipped.is_empty(), "{report:?}");

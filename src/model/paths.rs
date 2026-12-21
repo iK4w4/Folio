@@ -24,6 +24,47 @@ pub fn program_folder() -> Result<PathBuf> {
         .ok_or_else(|| Error::internal("Folio.exe has no folder of its own"))
 }
 
+/// The same path in Windows extended-length form (`\\?\C:\\...`).
+///
+/// Plain Win32 paths refuse reserved device names (`CON.md`) and
+/// strip trailing dots (`Work.`) before the filesystem is asked, so
+/// a note that arrived with such a name (a zip, another program)
+/// cannot even be read or renamed away through its plain path. The
+/// extended form skips that parsing and names the file itself.
+/// Only absolute paths can take the prefix; anything else, and
+/// every path off Windows, comes back unchanged.
+pub(crate) fn verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        // Only a path Win32 parsing would mangle needs the prefix;
+        // every other path stays exactly as it was, so path
+        // comparisons elsewhere never see two spellings of one file.
+        let mangled = path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name.ends_with('.')
+                || name.ends_with(' ')
+                || crate::model::names::is_reserved_device_name(
+                    name.split('.').next().unwrap_or(""),
+                )
+        });
+        if !mangled {
+            return path.to_path_buf();
+        }
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\?\") {
+            return path.to_path_buf();
+        }
+        if let Some(rest) = text.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() > 2 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            return PathBuf::from(format!(r"\\?\{}", text.replace('/', r"\")));
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -159,7 +159,7 @@ pub(crate) fn read_note_file(path: &Path) -> NoteRead {
         needs_transcode: false,
         size_bytes,
     };
-    let mut file = match fs::File::open(path) {
+    let mut file = match fs::File::open(crate::model::paths::verbatim(path)) {
         Ok(file) => file,
         Err(_) => return unreadable(0),
     };
@@ -211,7 +211,7 @@ pub(crate) fn name_taken_in_dir(dir: &Path, file_name: &str) -> bool {
         return true;
     }
     let wanted = name_identity(file_name);
-    if let Ok(entries) = fs::read_dir(dir) {
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(dir)) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
                 && name_identity(name) == wanted
@@ -283,10 +283,10 @@ pub(crate) fn note_from_path(
 /// by lowercase name, then exact name. Links are never followed.
 pub(crate) fn sorted_subfolders(notes_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut folders: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(notes_dir) {
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(notes_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && !is_symlink_path(&path) {
+            if crate::model::paths::verbatim(&path).is_dir() && !is_symlink_path(&path) {
                 folders.push((entry.file_name().to_string_lossy().into_owned(), path));
             }
         }
@@ -307,7 +307,7 @@ pub(crate) fn sorted_subfolders(notes_dir: &Path) -> Vec<(String, PathBuf)> {
 pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
     let mut root_files: Vec<(PathBuf, String, Option<fs::Metadata>)> = Vec::new();
-    let root_entries = fs::read_dir(notes_dir).map_err(|cause| {
+    let root_entries = fs::read_dir(crate::model::paths::verbatim(notes_dir)).map_err(|cause| {
         Error::caused(Kind::Io, "Could not read the Notes folder", cause).with_path(notes_dir)
     })?;
     for entry in root_entries.flatten() {
@@ -315,7 +315,7 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
         if is_symlink_path(&path) {
             continue;
         }
-        if path.is_file() && has_md_extension(&path) {
+        if crate::model::paths::verbatim(&path).is_file() && has_md_extension(&path) {
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -342,7 +342,7 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
         ));
     }
     for (folder_name, dir_path) in sorted_subfolders(notes_dir) {
-        let sub_entries = match fs::read_dir(&dir_path) {
+        let sub_entries = match fs::read_dir(crate::model::paths::verbatim(&dir_path)) {
             Ok(entries) => entries,
             Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => continue,
             Err(cause) => {
@@ -368,7 +368,7 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
             if is_symlink_path(&sub_path) {
                 continue;
             }
-            if sub_path.is_file()
+            if crate::model::paths::verbatim(&sub_path).is_file()
                 && has_md_extension(&sub_path)
                 && let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str())
             {
@@ -408,25 +408,25 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
 /// level of subfolders), without reading bodies.
 pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
-    if let Ok(entries) = fs::read_dir(notes_dir) {
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(notes_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if is_symlink_path(&path) {
                 continue;
             }
-            if path.is_file() && has_md_extension(&path) {
+            if crate::model::paths::verbatim(&path).is_file() && has_md_extension(&path) {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     names.insert(name_identity(name));
                 }
-            } else if path.is_dir()
-                && let Ok(subs) = fs::read_dir(&path)
+            } else if crate::model::paths::verbatim(&path).is_dir()
+                && let Ok(subs) = fs::read_dir(crate::model::paths::verbatim(&path))
             {
                 for sub in subs.flatten() {
                     let sub_path = sub.path();
                     if is_symlink_path(&sub_path) {
                         continue;
                     }
-                    if sub_path.is_file()
+                    if crate::model::paths::verbatim(&sub_path).is_file()
                         && has_md_extension(&sub_path)
                         && let Some(name) = sub_path.file_name().and_then(|n| n.to_str())
                     {
@@ -442,13 +442,13 @@ pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
 /// The identity keys of every `.md` file in Trash.
 pub(crate) fn list_trash_names(trash_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
-    if let Ok(entries) = fs::read_dir(trash_dir) {
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(trash_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if is_symlink_path(&path) {
                 continue;
             }
-            if path.is_file()
+            if crate::model::paths::verbatim(&path).is_file()
                 && has_md_extension(&path)
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
@@ -466,28 +466,28 @@ pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<
     let except_name = except_dir
         .file_name()
         .map(|n| name_identity(&n.to_string_lossy()));
-    if let Ok(entries) = fs::read_dir(notes_dir) {
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(notes_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if is_symlink_path(&path) {
                 continue;
             }
-            if path.is_file() && has_md_extension(&path) {
+            if crate::model::paths::verbatim(&path).is_file() && has_md_extension(&path) {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     names.insert(name_identity(name));
                 }
-            } else if path.is_dir() {
+            } else if crate::model::paths::verbatim(&path).is_dir() {
                 let dir_name = name_identity(&entry.file_name().to_string_lossy());
                 if Some(dir_name.as_str()) == except_name.as_deref() {
                     continue;
                 }
-                if let Ok(subs) = fs::read_dir(&path) {
+                if let Ok(subs) = fs::read_dir(crate::model::paths::verbatim(&path)) {
                     for sub in subs.flatten() {
                         let sub_path = sub.path();
                         if is_symlink_path(&sub_path) {
                             continue;
                         }
-                        if sub_path.is_file()
+                        if crate::model::paths::verbatim(&sub_path).is_file()
                             && has_md_extension(&sub_path)
                             && let Some(name) = sub_path.file_name().and_then(|n| n.to_str())
                         {
@@ -569,7 +569,7 @@ pub(crate) fn collect_note_metas(
             });
             let _ = path;
         };
-    let root_entries = fs::read_dir(notes_dir).map_err(|cause| {
+    let root_entries = fs::read_dir(crate::model::paths::verbatim(notes_dir)).map_err(|cause| {
         Error::caused(Kind::Io, "Could not read the Notes folder", cause).with_path(notes_dir)
     })?;
     let mut root_files: Vec<(PathBuf, String, Option<fs::Metadata>)> = Vec::new();
@@ -578,7 +578,7 @@ pub(crate) fn collect_note_metas(
         if is_symlink_path(&path) {
             continue;
         }
-        if path.is_file()
+        if crate::model::paths::verbatim(&path).is_file()
             && has_md_extension(&path)
             && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
         {
@@ -594,7 +594,7 @@ pub(crate) fn collect_note_metas(
         push(&path, &file_name, String::new(), metadata);
     }
     for (folder_name, dir_path) in sorted_subfolders(notes_dir) {
-        let Ok(sub_entries) = fs::read_dir(&dir_path) else {
+        let Ok(sub_entries) = fs::read_dir(crate::model::paths::verbatim(&dir_path)) else {
             continue;
         };
         let folder_label = folder_label_for(&folder_name);
@@ -611,7 +611,7 @@ pub(crate) fn collect_note_metas(
             if is_symlink_path(&sub_path) {
                 continue;
             }
-            if sub_path.is_file()
+            if crate::model::paths::verbatim(&sub_path).is_file()
                 && has_md_extension(&sub_path)
                 && let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str())
             {

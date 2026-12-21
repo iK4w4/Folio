@@ -97,7 +97,10 @@ pub(crate) fn rename_with_retry_budget(
     let mut delay = Duration::from_millis(10);
     let mut waited = Duration::ZERO;
     loop {
-        match fs::rename(src, dst) {
+        match fs::rename(
+            crate::model::paths::verbatim(src),
+            crate::model::paths::verbatim(dst),
+        ) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if !is_transient_rename_error(&error) || waited >= Duration::from_millis(budget_ms)
@@ -137,14 +140,20 @@ pub(crate) fn publish_over(temp: &Path, target: &Path, budget_ms: u64) -> std::i
 }
 
 fn remove_then_rename(temp: &Path, target: &Path) -> std::io::Result<()> {
+    // Extended form: the target may carry a name plain Win32 paths
+    // refuse (CON.md, a trailing dot), and it still has to go.
+    let temp = crate::model::paths::verbatim(temp);
+    let target = crate::model::paths::verbatim(target);
     if target.exists() {
-        match fs::remove_file(target) {
-            Ok(()) => fs::rename(temp, target),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(temp, target),
+        match fs::remove_file(&target) {
+            Ok(()) => fs::rename(&temp, &target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(&temp, &target)
+            }
             Err(cause) => Err(cause),
         }
     } else {
-        fs::rename(temp, target)
+        fs::rename(&temp, &target)
     }
 }
 
@@ -392,7 +401,7 @@ pub(crate) fn copy_atomic(src: &Path, dst: &Path, budget_ms: u64) -> Result<()> 
             Error::caused(Kind::Io, "cannot create the folder", cause).with_path(parent)
         })?;
     }
-    let mut input = File::open(src)
+    let mut input = File::open(crate::model::paths::verbatim(src))
         .map_err(|cause| Error::caused(Kind::Io, "cannot read the file", cause).with_path(src))?;
     let mut last_error = None;
     for _ in 0..16 {
