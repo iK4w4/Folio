@@ -20,7 +20,14 @@ pub struct Settings {
     pub editor_font_size: i32,
     pub view_mode: String,
     pub version: i32,
+    /// Keys this version does not know, kept verbatim (key and
+    /// compact JSON value) so saving never destroys a newer
+    /// version's settings. Written back after the known keys.
+    pub extra_keys: Vec<(String, String)>,
 }
+
+/// The settings format version this build writes.
+pub const SETTINGS_VERSION: i32 = 1;
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -35,7 +42,8 @@ impl Default for Settings {
             glassiness: 70,
             editor_font_size: 14,
             view_mode: "edit".to_string(),
-            version: 1,
+            version: SETTINGS_VERSION,
+            extra_keys: Vec::new(),
         }
     }
 }
@@ -69,7 +77,7 @@ impl Settings {
     /// The file content: eleven keys in 1.1.0's order, pretty
     /// printed with two-space indents.
     pub fn to_json(&self) -> String {
-        Value::Object(vec![
+        let mut pairs = vec![
             ("theme".into(), Value::String(self.theme.clone())),
             ("palette".into(), Value::String(self.palette.clone())),
             ("zoom".into(), Value::Number(f64::from(self.zoom))),
@@ -90,12 +98,24 @@ impl Settings {
             ),
             ("viewMode".into(), Value::String(self.view_mode.clone())),
             ("version".into(), Value::Number(f64::from(self.version))),
-        ])
-        .to_string_pretty()
+        ];
+        for (key, compact) in &self.extra_keys {
+            let value = json::parse(compact).unwrap_or(Value::String(compact.clone()));
+            pairs.push((key.clone(), value));
+        }
+        Value::Object(pairs).to_string_pretty()
+    }
+
+    /// Written by a newer Folio than this one. Its known keys
+    /// still load, its unknown keys are preserved, and its
+    /// version number is kept on save rather than downgraded.
+    pub fn is_from_newer_version(&self) -> bool {
+        self.version > SETTINGS_VERSION
     }
 
     /// Read a settings file's text. Missing keys take their
-    /// defaults and unknown keys are ignored, as in 1.1.0; a key
+    /// defaults and unknown keys are preserved verbatim for the
+    /// next save; a key
     /// with the wrong kind of value, a repeated key, or text that
     /// is not a settings object at all is refused, so the store can
     /// fall back to the previous copy. A file from before the
@@ -128,13 +148,16 @@ impl Settings {
                     | "viewMode"
                     | "version"
             );
-            if !known {
-                continue;
-            }
             if seen.contains(&key.as_str()) {
                 return None;
             }
             seen.push(key.as_str());
+            if !known {
+                settings
+                    .extra_keys
+                    .push((key.clone(), item.to_string_compact()));
+                continue;
+            }
             match key.as_str() {
                 "theme" => settings.theme = item.as_str()?.to_string(),
                 "palette" => settings.palette = item.as_str()?.to_string(),
@@ -226,10 +249,18 @@ mod tests {
             Settings::from_json("{\"theme\": \"dark\", \"theme\": \"light\"}"),
             None
         );
+        let with_unknown = Settings::from_json("{\"unknown\": [1, 2]}").unwrap();
         assert_eq!(
-            Settings::from_json("{\"unknown\": [1, 2]}"),
-            Some(Settings::default())
+            with_unknown.extra_keys,
+            vec![("unknown".to_string(), "[1,2]".to_string())]
         );
+        assert!(with_unknown.to_json().contains("\"unknown\": ["));
+        // A newer version loads, keeps its number and its keys.
+        let newer = Settings::from_json("{\"version\": 999, \"futureKey\": true}").unwrap();
+        assert!(newer.is_from_newer_version());
+        assert_eq!(newer.version, 999);
+        assert!(newer.to_json().contains("\"version\": 999"));
+        assert!(newer.to_json().contains("\"futureKey\": true"));
     }
 }
 

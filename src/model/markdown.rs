@@ -63,6 +63,9 @@ pub struct Image {
     pub title: String,
 }
 
+/// An image being collected with the styles around it.
+type ImageCollect = (Image, Vec<(Option<String>, InlineStyle)>);
+
 /// One run of inline text with its styles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -97,11 +100,23 @@ impl Span {
         }
     }
     fn same_style(&self, other: &Span) -> bool {
-        let mut a = self.clone();
-        let mut b = other.clone();
-        a.text.clear();
-        b.text.clear();
-        a == b
+        // Field by field: cloning both spans would copy the
+        // accumulated text on every merge (quadratic on a long
+        // run of same-styled text).
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.strike == other.strike
+            && self.code == other.code
+            && self.underline == other.underline
+            && self.sub == other.sub
+            && self.sup == other.sup
+            && self.kbd == other.kbd
+            && self.mark == other.mark
+            && self.hard_break == other.hard_break
+            && self.link == other.link
+            && self.link_title == other.link_title
+            && self.image == other.image
+            && self.class_name == other.class_name
     }
 }
 
@@ -247,10 +262,19 @@ pub fn strip_front_matter(content: &str) -> (&str, usize) {
 // URL policy
 // ---------------------------------------------------------------------------
 
-/// Decode numeric entities, strip control and zero-width characters,
-/// lowercase — the form the policy judges (1.1.0's decodeUrl).
+/// The judged form of a URL: entities decoded (named ones too —
+/// `&Tab;javascript:` and `javascript&colon;` are the classic
+/// smuggles), repeatedly so a double-encoded scheme cannot hide,
+/// control and zero-width characters stripped, lowercased.
 fn decode_url(value: &str) -> String {
-    let decoded = decode_entities(value, true);
+    let mut decoded = value.to_string();
+    for _ in 0..3 {
+        let next = decode_entities(&decoded, false);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
     decoded
         .trim()
         .chars()
@@ -259,6 +283,20 @@ fn decode_url(value: &str) -> String {
         })
         .collect::<String>()
         .to_lowercase()
+}
+
+/// The stored form of a kept URL: entities decoded once (the way
+/// a browser reads the attribute), control and zero-width
+/// characters stripped, case preserved. What is stored is what
+/// was judged, never the raw smuggled spelling.
+fn normalize_url(value: &str) -> String {
+    decode_entities(value, false)
+        .trim()
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{0}'..='\u{20}' | '\u{7f}'..='\u{9f}' | '\u{200b}'..='\u{200d}' | '\u{feff}')
+        })
+        .collect()
 }
 
 fn has_scheme(v: &str) -> bool {
@@ -278,22 +316,31 @@ fn has_scheme(v: &str) -> bool {
     false
 }
 
-/// Links: https, http, mailto, tel, `#…`, or a relative address.
-/// Everything else (javascript:, data:, vbscript:, …) is dropped.
-pub fn is_safe_href(value: &str) -> bool {
+/// Links: an allowlist, nothing else — `https://`, `http://`,
+/// `mailto:`, `#anchor`, or a relative address. Every other
+/// scheme (javascript:, data:, vbscript:, tel:, file:, …) and
+/// every protocol-relative spelling (`//host`, `/\host`,
+/// `\/host`, `\\host`) is dropped. Returns the normalised href
+/// to store when the link is kept.
+pub fn safe_href(value: &str) -> Option<String> {
     let v = decode_url(value);
     if v.is_empty() {
-        return false;
+        return None;
     }
-    if v.starts_with("https://")
+    let allowed = v.starts_with("https://")
         || v.starts_with("http://")
         || v.starts_with("mailto:")
-        || v.starts_with("tel:")
         || v.starts_with('#')
-    {
-        return true;
-    }
-    !has_scheme(&v) && !v.starts_with("//")
+        || (!has_scheme(&v)
+            && !v.starts_with('\\')
+            && !v.starts_with("//")
+            && !v.starts_with("/\\"));
+    allowed.then(|| normalize_url(value))
+}
+
+/// Whether [`safe_href`] would keep this href.
+pub fn is_safe_href(value: &str) -> bool {
+    safe_href(value).is_some()
 }
 
 /// Images: raster `data:` and local files only. Every remote image
@@ -362,6 +409,21 @@ fn is_relative_src(src: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 const NAMED_ENTITIES: &[(&str, &str)] = &[
+    // The URL-smuggling set first: these are what decode_url
+    // must see through.
+    ("Tab", "\t"),
+    ("NewLine", "\n"),
+    ("colon", ":"),
+    ("sol", "/"),
+    ("bsol", "\\"),
+    ("semi", ";"),
+    ("equals", "="),
+    ("quest", "?"),
+    ("commat", "@"),
+    ("period", "."),
+    ("lpar", "("),
+    ("rpar", ")"),
+    ("plus", "+"),
     ("amp", "&"),
     ("lt", "<"),
     ("gt", ">"),
@@ -723,9 +785,9 @@ enum InlineStyle {
     SpanClass(String),
 }
 
-fn span_from_styles(text: String, styles: &[InlineStyle]) -> Span {
+fn span_from_styles(text: String, styles: &[(Option<String>, InlineStyle)]) -> Span {
     let mut span = Span::plain(text);
-    for style in styles {
+    for (_, style) in styles {
         match style {
             InlineStyle::Bold => span.bold = true,
             InlineStyle::Italic => span.italic = true,
@@ -794,6 +856,12 @@ struct Builder {
     roots: Vec<Block>,
     stack: Vec<Frame>,
     styles: Vec<(Option<String>, InlineStyle)>,
+    /// Inline styles past the depth cap, by opening tag (`None`
+    /// for Markdown emphasis): counted so their closers pop the
+    /// right thing, never applied. Without the cap, `<strong>a `
+    /// repeated makes every text node walk a stack as deep as the
+    /// note is long — quadratic preview parses.
+    suppressed_styles: Vec<Option<String>>,
     /// Inside a dropped-with-contents tag: (name, depth).
     skipping: Option<(String, usize)>,
     /// Raw author `<input>` becomes a task only through
@@ -814,6 +882,7 @@ impl Builder {
             roots: Vec::new(),
             stack: Vec::new(),
             styles: Vec::new(),
+            suppressed_styles: Vec::new(),
             skipping: None,
             allow_task_inputs,
             task_count: 0,
@@ -831,6 +900,47 @@ impl Builder {
             tag,
             raw_html: String::new(),
         });
+    }
+
+    /// Push an inline style, capped: past 64 deep the style is
+    /// counted in `suppressed_styles` instead of applied (the
+    /// text is already as bold/italic/linked as it can get).
+    fn push_style(&mut self, tag: Option<String>, style: InlineStyle) {
+        if self.styles.len() >= 64 {
+            self.suppressed_styles.push(tag);
+        } else {
+            self.styles.push((tag, style));
+        }
+    }
+
+    /// Pop one Markdown inline style (emphasis/strong/strike/link
+    /// end), honouring the cap.
+    fn pop_style(&mut self) {
+        if self.suppressed_styles.last().is_some_and(|t| t.is_none()) {
+            self.suppressed_styles.pop();
+        } else {
+            self.styles.pop();
+        }
+    }
+
+    /// Close a raw-HTML inline tag: truncate the style stack to
+    /// its opener, honouring the cap.
+    fn close_html_style(&mut self, name: &str) {
+        if let Some(at) = self
+            .suppressed_styles
+            .iter()
+            .rposition(|t| t.as_deref() == Some(name))
+        {
+            self.suppressed_styles.truncate(at);
+            return;
+        }
+        if let Some(at) = self
+            .styles
+            .iter()
+            .rposition(|(t, _)| t.as_deref() == Some(name))
+        {
+            self.styles.truncate(at);
+        }
     }
 
     fn append_block(&mut self, block: Block) {
@@ -860,10 +970,6 @@ impl Builder {
             self.pop_block();
         }
         true
-    }
-
-    fn current_styles(&self) -> Vec<InlineStyle> {
-        self.styles.iter().map(|(_, s)| s.clone()).collect()
     }
 
     fn add_span(&mut self, span: Span, source_line: usize) {
@@ -901,7 +1007,7 @@ impl Builder {
         if self.skipping.is_some() || text.is_empty() {
             return;
         }
-        let span = span_from_styles(text.to_string(), &self.current_styles());
+        let span = span_from_styles(text.to_string(), &self.styles);
         self.add_span(span, source_line);
     }
 
@@ -911,7 +1017,7 @@ impl Builder {
         if self.skipping.is_some() {
             return;
         }
-        let mut span = span_from_styles("\n".to_string(), &self.current_styles());
+        let mut span = span_from_styles("\n".to_string(), &self.styles);
         span.hard_break = true;
         self.add_span(span, source_line);
     }
@@ -944,15 +1050,7 @@ impl Builder {
         if tag.closing {
             match name {
                 "strong" | "em" | "del" | "s" | "code" | "u" | "sub" | "sup" | "kbd" | "mark"
-                | "a" | "span" => {
-                    if let Some(at) = self
-                        .styles
-                        .iter()
-                        .rposition(|(t, _)| t.as_deref() == Some(name))
-                    {
-                        self.styles.truncate(at);
-                    }
-                }
+                | "a" | "span" => self.close_html_style(name),
                 "br" | "hr" | "img" | "input" => {}
                 _ => {
                     self.pop_until(|f| f.tag.as_deref() == Some(name));
@@ -970,9 +1068,9 @@ impl Builder {
                 if let Some(src) = tag.attr("src")
                     && is_safe_img_src(src)
                 {
-                    let mut span = span_from_styles(String::new(), &self.current_styles());
+                    let mut span = span_from_styles(String::new(), &self.styles);
                     span.image = Some(Image {
-                        src: src.to_string(),
+                        src: normalize_url(src),
                         alt: tag.attr("alt").unwrap_or("").to_string(),
                         title: tag.attr("title").unwrap_or("").to_string(),
                     });
@@ -1008,9 +1106,9 @@ impl Builder {
                     }
                 }
             }
-            "strong" => self.styles.push((Some(name.into()), InlineStyle::Bold)),
-            "em" => self.styles.push((Some(name.into()), InlineStyle::Italic)),
-            "del" | "s" => self.styles.push((Some(name.into()), InlineStyle::Strike)),
+            "strong" => self.push_style(Some(name.into()), InlineStyle::Bold),
+            "em" => self.push_style(Some(name.into()), InlineStyle::Italic),
+            "del" | "s" => self.push_style(Some(name.into()), InlineStyle::Strike),
             "code" => {
                 // Inside <pre>, the code class names the language.
                 let class = kept_class(tag);
@@ -1025,28 +1123,20 @@ impl Builder {
                 {
                     frame.block.code_lang = lang.to_string();
                 }
-                self.styles
-                    .push((Some(name.into()), InlineStyle::Code(class)));
+                self.push_style(Some(name.into()), InlineStyle::Code(class));
             }
-            "u" => self
-                .styles
-                .push((Some(name.into()), InlineStyle::Underline)),
-            "sub" => self.styles.push((Some(name.into()), InlineStyle::Sub)),
-            "sup" => self.styles.push((Some(name.into()), InlineStyle::Sup)),
-            "kbd" => self.styles.push((Some(name.into()), InlineStyle::Kbd)),
-            "mark" => self.styles.push((Some(name.into()), InlineStyle::Mark)),
-            "span" => self
-                .styles
-                .push((Some(name.into()), InlineStyle::SpanClass(kept_class(tag)))),
+            "u" => self.push_style(Some(name.into()), InlineStyle::Underline),
+            "sub" => self.push_style(Some(name.into()), InlineStyle::Sub),
+            "sup" => self.push_style(Some(name.into()), InlineStyle::Sup),
+            "kbd" => self.push_style(Some(name.into()), InlineStyle::Kbd),
+            "mark" => self.push_style(Some(name.into()), InlineStyle::Mark),
+            "span" => self.push_style(Some(name.into()), InlineStyle::SpanClass(kept_class(tag))),
             "a" => {
-                let href = tag
-                    .attr("href")
-                    .filter(|h| is_safe_href(h))
-                    .map(str::to_string);
-                self.styles.push((
+                let href = tag.attr("href").and_then(safe_href);
+                self.push_style(
                     Some(name.into()),
                     InlineStyle::Link(href, tag.attr("title").unwrap_or("").to_string()),
-                ));
+                );
             }
             // Table sections unwrap: rows sit directly under the
             // table, the shape the renderer and Markdown tables use.
@@ -1133,6 +1223,7 @@ impl Builder {
     fn clear_html_state(&mut self) {
         self.skipping = None;
         self.styles.retain(|(tag, _)| tag.is_none());
+        self.suppressed_styles.retain(|tag| tag.is_none());
     }
 
     fn close_paragraph(&mut self) {
@@ -1297,6 +1388,100 @@ pub fn parse(content: &str) -> Document {
 /// app resolves them against the note's folder; the sanitiser then
 /// judges the result, as in 1.1.0).
 pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String) -> Document {
+    // Iterative over segments: an unclosed dropped tag
+    // (`<script>` with no close) makes the Markdown parser
+    // swallow the rest of the note as one raw HTML block; the
+    // part after the first blank line is Markdown again and is
+    // queued as the next segment. This used to recurse once per
+    // unclosed tag — 5,000 of them (85 KB) overflowed the stack
+    // and aborted the process. Splits are also capped: past the
+    // cap the remainder is sanitised as one HTML fragment (tags
+    // dropped, text kept) instead of re-parsed, so a note built
+    // from nothing but unclosed scripts stays linear-ish.
+    const MAX_UNCLOSED_SPLITS: usize = 32;
+    let mut splits = 0usize;
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut front_matter_lines = 0usize;
+    // (segment text, line shift for its blocks)
+    let mut work: std::collections::VecDeque<(String, usize)> =
+        std::collections::VecDeque::from([(content.to_string(), 0)]);
+    let mut first = true;
+    while let Some((segment, shift)) = work.pop_front() {
+        let (mut seg_blocks, deferred, fm_lines) =
+            parse_segment(&segment, resolve_image, &mut splits, MAX_UNCLOSED_SPLITS);
+        if first {
+            front_matter_lines = fm_lines;
+            first = false;
+        }
+        if shift > 0 {
+            for block in &mut seg_blocks {
+                shift_source_lines(block, shift);
+            }
+        }
+        blocks.append(&mut seg_blocks);
+        if let Some((rest, rest_shift)) = deferred {
+            work.push_front((rest, shift + rest_shift));
+        }
+    }
+    assign_heading_ids(&mut blocks);
+    assign_task_indices(&mut blocks);
+    Document {
+        blocks,
+        front_matter_lines,
+    }
+}
+
+/// Whether `raw` opens a dropped-with-contents tag more often
+/// than it closes it. One pass, no lowercased copy of the block.
+fn has_unclosed_drop(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut counts: Vec<(&str, i64)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let closing = bytes.get(j) == Some(&b'/');
+        if closing {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+            j += 1;
+        }
+        if j > name_start {
+            let name = &raw[name_start..j];
+            if let Some(tag) = DROP_WITH_CONTENTS
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(name))
+            {
+                let entry = match counts.iter_mut().find(|(t, _)| t == tag) {
+                    Some(entry) => entry,
+                    None => {
+                        counts.push((tag, 0));
+                        counts.last_mut().expect("just pushed")
+                    }
+                };
+                entry.1 += if closing { -1 } else { 1 };
+            }
+        }
+        i = j.max(i + 1);
+    }
+    counts.iter().any(|(_, n)| *n > 0)
+}
+
+/// Parse one segment. Returns its blocks, an optional deferred
+/// remainder (text after an unclosed dropped tag's first blank
+/// line, with the line shift for its blocks), and the segment's
+/// front-matter line count.
+fn parse_segment(
+    content: &str,
+    resolve_image: &dyn Fn(&str) -> String,
+    splits: &mut usize,
+    max_splits: usize,
+) -> (Vec<Block>, Option<(String, usize)>, usize) {
     let (body, fm_lines) = strip_front_matter(content);
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(body.match_indices('\n').map(|(i, _)| i + 1))
@@ -1305,7 +1490,8 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
         |byte: usize| -> usize { fm_lines + line_starts.partition_point(|&start| start <= byte) };
 
     let mut builder = Builder::new(false);
-    let mut image_collect: Option<(Image, Vec<InlineStyle>)> = None;
+    let mut deferred: Option<(String, usize)> = None;
+    let mut image_collect: Option<ImageCollect> = None;
     let parser = Parser::new_ext(body, options()).into_offset_iter();
     for (event, range) in parser {
         let source_line = line_of(range.start);
@@ -1371,20 +1557,14 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                 Tag::TableCell => {
                     builder.push_block(Block::new(BlockKind::TableCell, source_line), None)
                 }
-                Tag::Emphasis => builder.styles.push((None, InlineStyle::Italic)),
-                Tag::Strong => builder.styles.push((None, InlineStyle::Bold)),
-                Tag::Strikethrough => builder.styles.push((None, InlineStyle::Strike)),
+                Tag::Emphasis => builder.push_style(None, InlineStyle::Italic),
+                Tag::Strong => builder.push_style(None, InlineStyle::Bold),
+                Tag::Strikethrough => builder.push_style(None, InlineStyle::Strike),
                 Tag::Link {
                     dest_url, title, ..
                 } => {
-                    let href = if is_safe_href(&dest_url) {
-                        Some(dest_url.to_string())
-                    } else {
-                        None
-                    };
-                    builder
-                        .styles
-                        .push((None, InlineStyle::Link(href, title.to_string())));
+                    let href = safe_href(&dest_url);
+                    builder.push_style(None, InlineStyle::Link(href, title.to_string()));
                 }
                 Tag::Image {
                     dest_url, title, ..
@@ -1400,7 +1580,7 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                             alt: String::new(),
                             title: title.to_string(),
                         },
-                        builder.current_styles(),
+                        builder.styles.clone(),
                     ));
                 }
                 _ => {}
@@ -1440,27 +1620,27 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                         // makes the Markdown parser swallow the
                         // rest of the note as raw HTML. The tag's
                         // block ends at the first blank line; what
-                        // follows is Markdown again.
+                        // follows is Markdown again, queued as the
+                        // next segment by the caller.
                         let raw = frame.raw_html;
-                        let lower = raw.to_lowercase();
-                        let unclosed = DROP_WITH_CONTENTS.iter().any(|tag| {
-                            lower.matches(&format!("<{tag}")).count()
-                                > lower.matches(&format!("</{tag}")).count()
-                        });
-                        let split = if unclosed {
+                        let split = if has_unclosed_drop(&raw) {
                             raw.find("\n\n").map(|at| at + 2)
                         } else {
                             None
                         };
                         match split {
-                            Some(at) if at < raw.len() => {
+                            Some(at) if at < raw.len() && deferred.is_none() => {
                                 sanitize_fragment(&raw[..at], base_line, false, &mut builder);
                                 builder.clear_html_state();
-                                let rest = parse_with_resolver(&raw[at..], resolve_image);
-                                let offset = base_line + raw[..at].matches('\n').count();
-                                for mut block in rest.blocks {
-                                    shift_source_lines(&mut block, offset);
-                                    builder.append_block(block);
+                                let rest_line = base_line + raw[..at].matches('\n').count();
+                                if *splits < max_splits {
+                                    *splits += 1;
+                                    deferred = Some((raw[at..].to_string(), rest_line));
+                                } else {
+                                    // Split cap reached: keep the
+                                    // text, drop the tags, no
+                                    // further Markdown re-parse.
+                                    sanitize_fragment(&raw[at..], rest_line, false, &mut builder);
                                 }
                             }
                             _ => {
@@ -1471,12 +1651,13 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                     builder.clear_html_state();
                 }
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
-                    builder.styles.pop();
+                    builder.pop_style();
                 }
                 TagEnd::Image => {
-                    if let Some((image, styles)) = image_collect.take()
+                    if let Some((mut image, styles)) = image_collect.take()
                         && is_safe_img_src(&image.src)
                     {
+                        image.src = normalize_url(&image.src);
                         let mut span = span_from_styles(String::new(), &styles);
                         span.image = Some(image);
                         builder.add_span(span, source_line);
@@ -1496,8 +1677,8 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
                 if let Some((image, _)) = &mut image_collect {
                     image.alt.push_str(&text);
                 } else if builder.skipping.is_none() {
-                    let mut styles = builder.current_styles();
-                    styles.push(InlineStyle::Code(String::new()));
+                    let mut styles = builder.styles.clone();
+                    styles.push((None, InlineStyle::Code(String::new())));
                     let span = span_from_styles(text.to_string(), &styles);
                     builder.add_span(span, source_line);
                 }
@@ -1549,13 +1730,7 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
             _ => {}
         }
     }
-    let mut blocks = builder.finish();
-    assign_heading_ids(&mut blocks);
-    assign_task_indices(&mut blocks);
-    Document {
-        blocks,
-        front_matter_lines: fm_lines,
-    }
+    (builder.finish(), deferred, fm_lines)
 }
 
 /// The byte offset of each task's state character (`[ ]` / `[x]`),
@@ -1724,14 +1899,22 @@ mod tests {
     fn sanitize_markdown_html_dompurify_policy_keeps_https_http_mailto_tel_and_anchor_hrefs_adding_rel()
      {
         // No rel in a tree — links open externally by construction.
+        // tel: is the one 1.1.0 scheme no longer kept: a note link
+        // must never hand the shell a scheme that launches programs,
+        // so a tel: href is dropped and only its text remains.
+        assert!(
+            spans_of(&sanitize_html("<a href=\"tel:+123\">call</a>"))
+                .iter()
+                .all(|s| s.link.is_none())
+        );
         for (html, href) in [
             (
                 "<a href=\"https://example.com\">x</a>",
                 "https://example.com",
             ),
             ("<a href=\"mailto:a@b.c\">m</a>", "mailto:a@b.c"),
-            ("<a href=\"tel:+123\">t</a>", "tel:+123"),
             ("<a href=\"#part\">a</a>", "#part"),
+            ("<a href=\"notes/other.md\">r</a>", "notes/other.md"),
         ] {
             let blocks = sanitize_html(html);
             assert!(
@@ -2288,5 +2471,91 @@ mod robustness_tests {
         let text = all_text(&doc.blocks);
         assert!(text.contains("[^1]"), "{text}");
         assert!(text.contains("the note"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    fn links(blocks: &[Block]) -> Vec<String> {
+        let mut out = Vec::new();
+        for block in blocks {
+            for span in &block.spans {
+                if let Some(link) = &span.link {
+                    out.push(link.clone());
+                }
+            }
+            out.extend(links(&block.children));
+        }
+        out
+    }
+
+    #[test]
+    fn href_allowlist_rejects_entity_and_backslash_smuggles() {
+        for href in [
+            "&Tab;javascript:alert(1)",
+            "javascript&colon;alert(1)",
+            "java&NewLine;script:alert(1)",
+            "&#106;avascript:alert(1)",
+            "&amp;#106;avascript:alert(1)",
+            "java\tscript:alert(1)",
+            " javascript:alert(1)",
+            "/\\evil.example/x",
+            "\\/evil.example/x",
+            "\\\\evil.example\\x",
+            "//evil.example/x",
+            "tel:+123",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "vbscript:x",
+        ] {
+            assert!(!is_safe_href(href), "{href:?}");
+            assert_eq!(safe_href(href), None, "{href:?}");
+        }
+        for href in [
+            "https://example.com/Path",
+            "http://example.com",
+            "mailto:a@b.c",
+            "#anchor",
+            "notes/other.md",
+            "../up.md",
+            "/absolute/path.md",
+        ] {
+            assert!(is_safe_href(href), "{href:?}");
+        }
+        // The stored form is the judged form, case preserved.
+        assert_eq!(
+            safe_href("  https://Example.com/A?x=1&amp;y=2 "),
+            Some("https://Example.com/A?x=1&y=2".to_string())
+        );
+        // End to end through raw HTML and Markdown links.
+        let blocks = sanitize_html("<a href=\"&Tab;javascript:alert(1)\">x</a>");
+        assert!(links(&blocks).is_empty());
+        let doc = parse("[x](/\\evil.example) [y](https://example.com)");
+        assert_eq!(links(&doc.blocks), ["https://example.com"]);
+    }
+
+    #[test]
+    fn many_unclosed_script_blocks_do_not_crash() {
+        let note = "<script>\n\nhello\n\n".repeat(20_000);
+        let doc = parse(&note);
+        let text: String = doc.blocks.iter().map(|b| b.text()).collect();
+        assert!(text.contains("hello"), "text kept past the cap");
+        assert!(!doc.blocks.is_empty());
+    }
+
+    #[test]
+    fn deep_inline_html_is_bounded_and_still_bold() {
+        let note = "<strong>a ".repeat(20_000);
+        let doc = parse(&note);
+        let text: String = doc.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(text.matches('a').count(), 20_000);
+        // Closing more tags than opened past the cap pops nothing
+        // it should not.
+        let note = format!("{}x{}", "<strong>".repeat(200), "</strong>".repeat(200));
+        let doc = parse(&note);
+        let text: String = doc.blocks.iter().map(|b| b.text()).collect();
+        assert!(text.contains('x'));
     }
 }

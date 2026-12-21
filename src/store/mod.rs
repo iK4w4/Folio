@@ -4,16 +4,25 @@
 //! worker threads. Notes are never rewritten on open, search or
 //! backup: only a save writes a note.
 
+mod archive;
 mod drafts;
 mod export;
 mod folders;
+mod html;
+mod import;
 mod notes;
 mod revisions;
+mod settings_io;
 mod trash;
 
-pub use drafts::Draft;
+pub use archive::NoteScope;
+pub use drafts::{Draft, DraftParkOutcome};
+pub use export::{BackupCopyReport, BackupCopySource, ExportFormat, ExportReport, ExportSkip};
+pub use html::render_note_html;
+pub use import::{ImportOptions, ImportReport, ImportSkip, ImportedNote};
 pub use notes::SaveOutcome;
 pub use revisions::Revision;
+pub use settings_io::SettingsImportReport;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -49,6 +58,16 @@ pub struct Store {
     /// Path to hash of what Folio itself last wrote there, so the
     /// watcher can tell its own writes from outside changes.
     own_writes: Mutex<HashMap<PathBuf, String>>,
+    /// Serialises export-all runs among themselves, so the
+    /// registry lock is not held for a whole export.
+    export_lock: Mutex<()>,
+    /// The last backup warning worth showing (a healed shrink,
+    /// notes left out), until a clean rewrite clears it.
+    backup_warning: Mutex<Option<String>>,
+    /// (size, modified) of the backup the guard baseline was
+    /// seeded from, so an unchanged backup is not re-read and
+    /// re-parsed whole on every rewrite.
+    seed_signature: Mutex<Option<(u64, Option<std::time::SystemTime>)>>,
 }
 
 // The app calls the store from worker threads.
@@ -56,6 +75,10 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Store>();
 };
+
+/// The folders inside the data folder that must be real
+/// folders, never links.
+pub(crate) const TOP_DIRS: [&str; 5] = ["Notes", "Trash", "Drafts", "History", "Exports"];
 
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(|taken| taken.into_inner())
@@ -65,6 +88,25 @@ impl Store {
     /// Open a data folder, creating `Notes/` and `Trash/` and
     /// sweeping leftover temp files and orphaned draft bodies.
     pub fn open(root: PathBuf, log: Arc<Log>) -> Result<Store> {
+        // A top-level data folder that is a link or junction
+        // would redirect every read and write outside the data
+        // folder. Refuse to open rather than write through it;
+        // the user removes the link or copies the real folder in.
+        for name in TOP_DIRS {
+            let dir = root.join(name);
+            if let Ok(meta) = dir.symlink_metadata()
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(Error::new(
+                    Kind::Io,
+                    format!(
+                        "The {name} folder is a link or a file, not a real folder, so Folio will not use it: {}. Remove it and let Folio create a real {name} folder.",
+                        dir.display()
+                    ),
+                )
+                .with_path(&dir));
+            }
+        }
         for name in ["Notes", "Trash"] {
             let dir = root.join(name);
             fs::create_dir_all(&dir).map_err(|cause| {
@@ -79,9 +121,83 @@ impl Store {
             backup_lock: Mutex::new(()),
             guard: Mutex::new(Guard::new()),
             own_writes: Mutex::new(HashMap::new()),
+            export_lock: Mutex::new(()),
+            backup_warning: Mutex::new(None),
+            seed_signature: Mutex::new(None),
         };
         store.sweep_temps(None);
         Ok(store)
+    }
+
+    /// Refuse a mutation when a top-level data folder has become
+    /// a link (or a file) since open: nothing may be written
+    /// through an escape from the data folder.
+    pub(crate) fn check_top_dirs(&self) -> Result<()> {
+        for name in TOP_DIRS {
+            let dir = self.root.join(name);
+            if let Ok(meta) = dir.symlink_metadata()
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(Error::new(
+                    Kind::Io,
+                    format!(
+                        "The {name} folder is a link or a file, not a real folder, so nothing was written: {}",
+                        dir.display()
+                    ),
+                )
+                .with_path(&dir));
+            }
+        }
+        Ok(())
+    }
+
+    /// The last backup warning (healed shrink, notes left out),
+    /// for a banner; cleared by a clean rewrite.
+    pub fn backup_warning(&self) -> Option<String> {
+        self.backup_warning
+            .lock()
+            .unwrap_or_else(|t| t.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_backup_warning(&self, warning: Option<String>) {
+        *self
+            .backup_warning
+            .lock()
+            .unwrap_or_else(|t| t.into_inner()) = warning;
+    }
+
+    /// Plain-words damage in the registry files, empty when all
+    /// parse. A damaged registry is preserved aside before its
+    /// next rewrite, never silently wiped.
+    pub fn registry_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let checks: [(&str, bool); 4] = [
+            (
+                "pins.json",
+                registries::read_pins_checked(&self.pins_path()).is_none(),
+            ),
+            (
+                "folders.json",
+                registries::read_folders_checked(&self.folders_path()).is_none(),
+            ),
+            (
+                "trash.json",
+                registries::read_trash_checked(&self.trash_registry_path()).is_none(),
+            ),
+            (
+                "drafts.json",
+                registries::read_drafts_checked(&self.drafts_registry_path()).is_none(),
+            ),
+        ];
+        for (name, damaged) in checks {
+            if damaged {
+                problems.push(format!(
+                    "{name} is damaged. What can be read from it is kept, and the damaged file is preserved beside it before it is rewritten."
+                ));
+            }
+        }
+        problems
     }
 
     #[cfg(test)]
@@ -116,7 +232,7 @@ impl Store {
 
     pub(crate) fn exports_dir(&self) -> PathBuf {
         let dir = self.root.join("Exports");
-        if !dir.exists() {
+        if dir.symlink_metadata().is_err() {
             let _ = fs::create_dir_all(&dir);
         }
         dir
@@ -387,6 +503,48 @@ impl Store {
         None
     }
 
+    /// The exact disk path of a note as scanned, including an
+    /// unsafe name or folder and a duplicate copy: root, then
+    /// the named folder directory as it is spelled on disk.
+    /// Links are never followed. For export/repair of notes the
+    /// safe-name lookups refuse.
+    pub(crate) fn note_disk_path(&self, folder: &str, file_name: &str) -> Option<PathBuf> {
+        if file_name.is_empty()
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name == "."
+            || file_name == ".."
+        {
+            return None;
+        }
+        let notes_dir = self.notes_dir();
+        if folder.is_empty() {
+            let root_path = notes_dir.join(file_name);
+            if root_path.is_file() && !is_symlink_path(&root_path) {
+                return Some(root_path);
+            }
+            // A root note may live in a hand-placed Notes/Root.
+            for (dir_name, dir_path) in sorted_subfolders(&notes_dir) {
+                if dir_name.eq_ignore_ascii_case("root") {
+                    let candidate = dir_path.join(file_name);
+                    if candidate.is_file() && !is_symlink_path(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            return None;
+        }
+        for (dir_name, dir_path) in sorted_subfolders(&notes_dir) {
+            if dir_name == folder || name_identity(&dir_name) == name_identity(folder) {
+                let candidate = dir_path.join(file_name);
+                if candidate.is_file() && !is_symlink_path(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
     /// Find a note for the app: the hinted folder first, then
     /// anywhere. Returns (folder, file name) as they are on disk.
     pub fn find_note(
@@ -464,8 +622,8 @@ impl Store {
             pins.insert(new_name.to_string());
             changed = true;
         }
-        if changed {
-            let _ = registries::write_pins(&self.pins_path(), &pins);
+        if changed && let Err(cause) = registries::write_pins(&self.pins_path(), &pins) {
+            self.log_line(&format!("could not update pins.json: {}", cause.message));
         }
     }
 
@@ -490,7 +648,9 @@ impl Store {
                 .unwrap_or(true)
         });
         pins.extend(rewritten);
-        let _ = registries::write_pins(&self.pins_path(), &pins);
+        if let Err(cause) = registries::write_pins(&self.pins_path(), &pins) {
+            self.log_line(&format!("could not update pins.json: {}", cause.message));
+        }
     }
 
     pub(crate) fn rename_trash_folder(&self, old_name: &str, new_name: &str) {
@@ -502,8 +662,10 @@ impl Store {
                 changed = true;
             }
         }
-        if changed {
-            let _ = registries::write_trash(&self.trash_registry_path(), &entries);
+        if changed
+            && let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries)
+        {
+            self.log_line(&format!("could not update trash.json: {}", cause.message));
         }
     }
 
@@ -521,8 +683,10 @@ impl Store {
                     .map(|(_, name)| !names.contains(name))
                     .unwrap_or(true)
         });
-        if pins.len() != before {
-            let _ = registries::write_pins(&self.pins_path(), &pins);
+        if pins.len() != before
+            && let Err(cause) = registries::write_pins(&self.pins_path(), &pins)
+        {
+            self.log_line(&format!("could not update pins.json: {}", cause.message));
         }
     }
 
@@ -541,7 +705,7 @@ impl Store {
         let main = self.root.join("settings.json");
         // An empty main file is a missing one, not a corrupt one:
         // nothing was ever written to it.
-        let main_data = registries::read_text_lossy(&main);
+        let main_data = registries::read_text_lossy_bounded(&main, 4 * 1024 * 1024);
         let main_exists = main_data
             .as_deref()
             .is_some_and(|data| !data.trim().is_empty());
@@ -553,7 +717,7 @@ impl Store {
         }
         let previous = self.root.join("settings.previous.json");
         if previous.exists()
-            && let Some(data) = registries::read_text_lossy(&previous)
+            && let Some(data) = registries::read_text_lossy_bounded(&previous, 4 * 1024 * 1024)
             && let Some(settings) = Settings::from_json(&data)
         {
             self.log_line(if main_exists {
@@ -579,8 +743,11 @@ impl Store {
         let mut settings = settings.clone();
         settings.sanitize();
         if settings.version == 0 {
-            settings.version = 1;
+            settings.version = crate::model::settings::SETTINGS_VERSION;
         }
+        // A newer version number and its unknown keys are kept
+        // as they are: saving from this build never downgrades
+        // a future settings file.
         let _guard = self.lock_registry();
         let path = self.root.join("settings.json");
         let staged = atomic::stage(
@@ -588,13 +755,16 @@ impl Store {
             settings.to_json().as_bytes(),
             atomic::RENAME_BUDGET_LOCKED_MS,
         )?;
-        if path.exists() {
-            let previous = self.root.join("settings.previous.json");
-            if let Err(cause) = atomic::rename_with_retry_locked(&path, &previous) {
-                self.log_line(&format!("could not rotate settings.json: {cause}"));
-            }
+        // Rotate and publish in one step: the previous settings
+        // are kept under their verified name before the new file
+        // is published, so there is never a moment with neither
+        // generation on disk.
+        let previous = self.root.join("settings.previous.json");
+        if let Err(cause) = staged.commit_rotating(&previous) {
+            self.log_line(&format!("could not finish saving settings.json: {cause}"));
+            return Err(cause);
         }
-        staged.commit()
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -610,23 +780,49 @@ impl Store {
         tally_at_scan: usize,
         documents: Option<&Path>,
     ) -> Result<usize> {
+        self.check_top_dirs()?;
         let backup_path = self.backup_path();
         {
-            // Seed from the backup on disk, or from the previous
-            // generation when the newest is missing or its header
-            // is unreadable: a rewrite that died after rotating
-            // the old file away must not drop the guard's floor.
-            let count = [backup_path.clone(), self.previous_backup_path()]
-                .iter()
-                .find_map(|path| {
-                    registries::read_text_lossy(path).and_then(|text| backup::total_notes(&text))
-                });
-            self.guard
-                .lock()
-                .unwrap_or_else(|t| t.into_inner())
-                .set_baseline(count);
+            // Seed from the backup on disk, authenticated: the
+            // header count alone is never trusted (editing it to
+            // 0 must not disable the floor). The previous
+            // generation seeds only when the newest holds no
+            // trustworthy count. An unchanged backup file is not
+            // re-read whole: its (size, modified) signature says
+            // the baseline already came from it.
+            let signature = fs::metadata(&backup_path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            let already_seeded = signature.is_some()
+                && *self
+                    .seed_signature
+                    .lock()
+                    .unwrap_or_else(|t| t.into_inner())
+                    == signature
+                && self
+                    .guard
+                    .lock()
+                    .unwrap_or_else(|t| t.into_inner())
+                    .baseline()
+                    .is_some();
+            if !already_seeded {
+                let count = [backup_path.clone(), self.previous_backup_path()]
+                    .iter()
+                    .find_map(|path| {
+                        registries::read_text_lossy(path)
+                            .and_then(|text| backup::authenticated_count(&text))
+                    });
+                self.guard
+                    .lock()
+                    .unwrap_or_else(|t| t.into_inner())
+                    .set_baseline(count);
+                *self
+                    .seed_signature
+                    .lock()
+                    .unwrap_or_else(|t| t.into_inner()) = signature;
+            }
         }
-        let (count, heal_log) = {
+        let (count, heal_log, healed) = {
             let mut guard = self.guard.lock().unwrap_or_else(|t| t.into_inner());
             match guard.check(notes) {
                 Ok(done) => done,
@@ -638,36 +834,116 @@ impl Store {
                 }
             }
         };
-        if let Some(line) = heal_log {
-            self.log_line(&line);
+        if let Some(line) = &heal_log {
+            self.log_line(line);
         }
+        let skipped = backup::skipped(notes);
         let output = backup::render(notes, &Moment::now().rfc3339());
-        // Write and flush the new file first, then rotate, then one
-        // rename: the gap with no All Notes.txt is a single rename
-        // Rotation is best effort.
+        if healed && backup_path.is_file() {
+            // A healed shrink keeps one extra generation of the
+            // larger backup, so accepting the smaller scan never
+            // leaves a single copy of what was there before.
+            let keep = self.root.join("All Notes.before-heal.txt");
+            if let Err(cause) =
+                atomic::copy_atomic(&backup_path, &keep, atomic::RENAME_BUDGET_FULL_MS)
+            {
+                self.log_line(&format!(
+                    "could not keep the pre-heal backup generation: {}",
+                    cause.message
+                ));
+            }
+        }
+        // Rotate and publish in one step: the new backup is
+        // staged and flushed, the old one is copied aside under
+        // its verified name, and the publish renames over the
+        // target. There is never a moment with neither the new
+        // All Notes.txt nor the old one, whatever the process
+        // survives in between.
         let staged = atomic::stage(
             &backup_path,
             output.as_bytes(),
             atomic::RENAME_BUDGET_FULL_MS,
         )?;
-        if backup_path.exists() {
-            let _ = atomic::rename_with_retry(&backup_path, &self.previous_backup_path());
-        }
-        staged.commit()?;
+        staged.commit_rotating(&self.previous_backup_path())?;
+        *self
+            .seed_signature
+            .lock()
+            .unwrap_or_else(|t| t.into_inner()) = fs::metadata(&backup_path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()));
         self.guard
             .lock()
             .unwrap_or_else(|t| t.into_inner())
             .note_written(count, tally_at_scan);
+        // Surface what the backup does not hold, and a healed
+        // shrink, as a standing warning until a clean rewrite.
+        let mut warnings: Vec<String> = Vec::new();
+        if healed {
+            warnings.push(
+                "The backup now holds fewer notes than before. The earlier, larger backup was kept as All Notes.before-heal.txt."
+                    .to_string(),
+            );
+        }
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped
+                .iter()
+                .take(5)
+                .map(|note| note.file_name.clone())
+                .collect();
+            warnings.push(format!(
+                "{} note(s) are not in the backup ({}). Repair or export them separately.",
+                skipped.len(),
+                names.join(", ")
+            ));
+            self.log_line(&format!(
+                "backup rewrite left out {} note(s): {}",
+                skipped.len(),
+                skipped
+                    .iter()
+                    .map(|note| note.file_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        self.set_backup_warning(if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" "))
+        });
         // The Documents copy is kept in step, best effort: it can
-        // never delay or fail the local backup.
-        if let Some(documents) = documents {
-            let dest = documents.join("Folio").join("All Notes.txt");
-            if let Err(cause) = atomic::write(&dest, output.as_bytes()) {
-                self.log_line(&format!(
-                    "could not update the Documents backup copy ({}): {}",
-                    dest.display(),
-                    cause.message
-                ));
+        // never delay or fail the local backup. A healed shrink
+        // does not touch it, so the mirror keeps the larger
+        // library until a normal rewrite. A linked Folio folder
+        // in Documents is never written through.
+        if let Some(documents) = documents
+            && !healed
+        {
+            let dir = documents.join("Folio");
+            if dir
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                self.log_line(
+                    "could not update the Documents backup copy: Documents/Folio is a link or a file",
+                );
+            } else {
+                let dest = dir.join("All Notes.txt");
+                // Never clobber a file that is not a Folio
+                // backup: the mirror only replaces its own kind.
+                let own_kind = !dest.exists()
+                    || registries::read_text_lossy_bounded(&dest, 4096)
+                        .is_some_and(|head| head.starts_with("# FOLIO BACKUP"));
+                if !own_kind {
+                    self.log_line(
+                        "could not update the Documents backup copy: Documents/Folio/All Notes.txt is not a Folio backup",
+                    );
+                } else if let Err(cause) = atomic::write(&dest, output.as_bytes()) {
+                    self.log_line(&format!(
+                        "could not update the Documents backup copy ({}): {}",
+                        dest.display(),
+                        cause.message
+                    ));
+                }
             }
         }
         Ok(count)
@@ -734,21 +1010,90 @@ impl Store {
                 ));
             }
         }
-        for (label, path) in [("Notes", self.notes_dir()), ("Trash", self.trash_dir())] {
-            if path.exists() && (!path.is_dir() || is_symlink_path(&path)) {
+        for name in TOP_DIRS {
+            let path = self.root.join(name);
+            if let Ok(meta) = path.symlink_metadata()
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
                 problems.push(format!(
-                    "{label} exists but is not a usable folder: {}",
+                    "{name} is a link or a file, not a real folder, so Folio will not write through it: {}",
                     path.display()
                 ));
             }
+        }
+        problems.extend(self.registry_problems());
+        if let Some(warning) = self.backup_warning() {
+            problems.push(warning);
+        }
+        // Notes Folio cannot show: names that are not valid
+        // text, and notes nested below one folder level. Counted
+        // and reported, never silently invisible.
+        let mut invisible = 0usize;
+        let mut nested = 0usize;
+        if let Ok(entries) = fs::read_dir(self.notes_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if is_symlink_path(&path) {
+                    continue;
+                }
+                if path.is_file() && has_md_extension(&path) {
+                    if entry.file_name().to_str().is_none() {
+                        invisible += 1;
+                    }
+                } else if path.is_dir()
+                    && let Ok(subs) = fs::read_dir(&path)
+                {
+                    for sub in subs.flatten() {
+                        let sub_path = sub.path();
+                        if is_symlink_path(&sub_path) {
+                            continue;
+                        }
+                        if sub_path.is_file() && has_md_extension(&sub_path) {
+                            if sub.file_name().to_str().is_none() {
+                                invisible += 1;
+                            }
+                        } else if sub_path.is_dir()
+                            && let Ok(deep) = fs::read_dir(&sub_path)
+                        {
+                            nested += deep
+                                .flatten()
+                                .filter(|deep| {
+                                    let deep_path = deep.path();
+                                    deep_path.is_file()
+                                        && !is_symlink_path(&deep_path)
+                                        && has_md_extension(&deep_path)
+                                })
+                                .count();
+                        }
+                    }
+                }
+            }
+        }
+        if invisible > 0 {
+            problems.push(format!(
+                "{invisible} note file(s) have names Folio cannot read and are not shown. Rename them outside Folio to bring them back."
+            ));
+        }
+        if nested > 0 {
+            problems.push(format!(
+                "{nested} note(s) sit in folders inside folders and are not shown or backed up. Move them up one level."
+            ));
+        }
+        if self.root.as_os_str().len() > 180 {
+            problems.push(
+                "The data folder path is very long; saving notes with long names may fail on Windows. Moving the Folio folder closer to the drive root helps."
+                    .to_string(),
+            );
         }
         problems
     }
 
     /// Delete leftover temp files from the data folders and
-    /// orphaned hashed draft bodies. A crash mid-write can leave a
-    /// temp behind; a file that merely starts with `.tmp-` is a
-    /// user file and is never swept.
+    /// adopt orphaned hashed draft bodies. A crash mid-write can
+    /// leave a temp behind; a file that merely starts with
+    /// `.tmp-` is a user file and is never swept. Another
+    /// instance's fresh temps are left alone (only this
+    /// process's, or ones over an hour old, are swept).
     pub fn sweep_temps(&self, documents: Option<&Path>) {
         let mut dirs = vec![
             self.root.clone(),
@@ -762,6 +1107,9 @@ impl Store {
             dirs.push(documents.join("Folio"));
         }
         for parent in [self.notes_dir(), self.history_dir()] {
+            if is_symlink_path(&parent) {
+                continue;
+            }
             if let Ok(entries) = fs::read_dir(&parent) {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -772,26 +1120,56 @@ impl Store {
             }
         }
         for dir in dirs {
+            if is_symlink_path(&dir) {
+                continue;
+            }
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if atomic::is_temp_name(&name) && entry.path().is_file() {
-                        let _ = fs::remove_file(entry.path());
+                        // Another live Folio's temp is a write in
+                        // flight (two copies, or two sessions of
+                        // one folder sharing Documents), never a
+                        // leftover, however old it looks.
+                        #[cfg(windows)]
+                        if crate::sys::single_instance::temp_belongs_to_live_other(&name) {
+                            continue;
+                        }
+                        let own = name
+                            .strip_prefix(".tmp-")
+                            .and_then(|rest| rest.split('-').next())
+                            .and_then(|pid| pid.parse::<u32>().ok())
+                            == Some(std::process::id());
+                        let old = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                            .and_then(|at| at.elapsed().ok())
+                            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+                        if own || old {
+                            let _ = fs::remove_file(entry.path());
+                        }
                     }
                 }
             }
         }
-        self.sweep_orphan_draft_bodies();
+        self.adopt_orphan_draft_bodies();
     }
 
-    pub(crate) fn sweep_orphan_draft_bodies(&self) {
-        // A corrupt registry claims nothing on paper; sweeping
-        // then would delete every parked draft body.
-        let Some(metas) = registries::read_drafts_checked(&self.drafts_registry_path()) else {
+    /// Adopt hashed draft bodies no registry record claims: the
+    /// crash-between-body-and-registry case. The body is renamed
+    /// to a recovered legacy name so the draft banner offers it
+    /// as a root draft; it is never deleted. A body that is the
+    /// legacy draft of a hex-named note stays where it is.
+    pub(crate) fn adopt_orphan_draft_bodies(&self) {
+        if is_symlink_path(&self.drafts_dir()) {
             return;
-        };
+        }
+        // A corrupt registry claims nothing on paper; adoption
+        // still preserves the text as a recovered draft.
+        let metas = registries::read_drafts(&self.drafts_registry_path());
         let mut claimed: HashSet<PathBuf> = HashSet::new();
-        for meta in metas {
+        for meta in &metas {
             claimed.insert(self.draft_body_path(&meta.folder, &meta.file_name));
             claimed.insert(self.legacy_draft_body_path(&meta.file_name));
         }
@@ -808,9 +1186,6 @@ impl Store {
                 if !drafts::is_hashed_draft_name(raw_name) {
                     continue;
                 }
-                // A legacy body for a note named with exactly 16 hex
-                // characters looks hashed. When such a note exists,
-                // live or trashed, the body is its legacy draft.
                 let stem = raw_name.strip_suffix(".draft").unwrap_or(raw_name);
                 let note_name = format!("{stem}.md");
                 let trashed =
@@ -820,9 +1195,36 @@ impl Store {
                 {
                     continue;
                 }
-                let _ = fs::remove_file(&path);
+                // Recovered name from the hash itself, unique
+                // against live notes, trash and other drafts.
+                let mut recovered = format!("recovered-{}.md", &stem[..8]);
+                let mut n = 2u32;
+                while self.find_note_path(&recovered).is_some()
+                    || trashed.contains(&name_identity(&recovered))
+                    || self.legacy_draft_body_path(&recovered).exists()
+                    || metas.iter().any(|meta| meta.file_name == recovered)
+                {
+                    recovered = format!("recovered-{}-{n}.md", &stem[..8]);
+                    n += 1;
+                }
+                let dest = self.legacy_draft_body_path(&recovered);
+                match atomic::rename_with_retry_locked(&path, &dest) {
+                    Ok(()) => self.log_line(&format!(
+                        "recovered an unregistered draft body as {recovered}"
+                    )),
+                    Err(cause) => self.log_line(&format!(
+                        "could not adopt orphan draft body {}: {cause}",
+                        path.display()
+                    )),
+                }
             }
         }
+    }
+
+    /// Back-compat name for the adoption sweep.
+    #[cfg(test)]
+    pub(crate) fn sweep_orphan_draft_bodies(&self) {
+        self.adopt_orphan_draft_bodies();
     }
 
     /// Drop the paths that are Folio's own writes: a path whose
@@ -985,7 +1387,14 @@ mod tests {
         );
         assert!(
             !orphan_body.is_file(),
-            "a hashed body naming no note is swept"
+            "a hashed body naming no note is adopted, not left hashed"
+        );
+        let drafts = store.drafts();
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.recovered_orphan && d.content == "true orphan"),
+            "the orphan body is offered as a recovered draft: {drafts:?}"
         );
     }
 
@@ -1019,5 +1428,52 @@ mod tests {
             "no probe file name ever appears: {names:?}"
         );
         assert!(!names.iter().any(|n| atomic::is_temp_name(n)), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod lane_a_tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_top_folder_refuses_open_and_writes() {
+        let scratch = Scratch::new("top-dir-link");
+        let outside = scratch.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let root = scratch.path().join("data");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Notes")).unwrap();
+        let log = Arc::new(Log::open(&root));
+        assert!(Store::open(root.clone(), log).is_err());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing written through the link"
+        );
+        // Swapped after open: mutations refuse, health reports.
+        let root2 = scratch.path().join("data2");
+        fs::create_dir_all(&root2).unwrap();
+        let store = Store::for_test(&root2);
+        let _ = fs::remove_dir_all(store.drafts_dir());
+        std::os::unix::fs::symlink(&outside, store.drafts_dir()).unwrap();
+        assert!(store.save_draft("", "x.md", "text", "").is_err());
+        assert!(store.health().iter().any(|p| p.contains("Drafts")));
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn registry_damage_is_surfaced_in_health() {
+        let scratch = Scratch::new("health-registry");
+        let store = Store::for_test(scratch.path());
+        fs::write(store.pins_path(), "{ not json").unwrap();
+        assert!(
+            store
+                .health()
+                .iter()
+                .any(|problem| problem.contains("pins.json")),
+            "{:?}",
+            store.health()
+        );
     }
 }

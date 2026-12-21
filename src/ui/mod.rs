@@ -2,6 +2,7 @@
 //! icons, and the motion settings.
 
 pub mod anim;
+pub mod core;
 pub mod geom;
 #[cfg(windows)]
 pub mod icons;

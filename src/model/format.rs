@@ -204,6 +204,179 @@ pub fn active_states(text: &str, anchor: usize, caret: usize) -> [bool; 18] {
     on
 }
 
+/// The same toolbar state without building the whole-note `Ctx`:
+/// line splitting and the caret's own line are all it needs for
+/// the common case. A caret move in a long note used to re-split
+/// and re-parse every line of the note for the toolbar's lit
+/// buttons. Anything the caret-line answer could get wrong — a
+/// selection crossing lines, a fence anywhere, a heading, list or
+/// quote line — falls back to the full path. Same answers, far
+/// less work on the typing path.
+pub fn active_states_at(text: &str, anchor: usize, caret: usize) -> [bool; 18] {
+    let anchor = snap(text, anchor);
+    let caret = snap(text, caret);
+    let (sel_start, sel_end) = (anchor.min(caret), anchor.max(caret));
+    if sel_end - sel_start > 64 * 1024 || text.contains("```") || text.contains("~~~") {
+        return active_states(text, anchor, caret);
+    }
+    let line_start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |i| line_start + i);
+    let line_content = &text[line_start..line_end];
+    let parsed = parse_line(line_content.trim_end_matches('\r'));
+    // Only a plain, unquoted, non-blank line the caret sits on
+    // can answer from this line alone. Everything else — any
+    // selection at all — takes the full path, whose
+    // paragraph-bounded inline parse and per-line logic this must
+    // not second-guess.
+    let content_start = line_start + parsed.content_start;
+    let content_end = line_start + parsed.content_end;
+    let single_plain_line = matches!(parsed.leaf, Leaf::Plain)
+        && parsed.quotes == 0
+        && !parsed.blank
+        && sel_start >= content_start
+        && sel_end <= content_end.max(content_start);
+    if !single_plain_line || sel_start != sel_end {
+        return active_states(text, anchor, caret);
+    }
+    let mut on = [false; 18];
+    if is_rule_line(line_content) {
+        on[17] = true;
+    }
+    // The caret-only answer needs the whole paragraph's spans, as
+    // the full path parses them: a caret inside `**bold**` sits
+    // between the markers, and parsing only the empty caret slice
+    // would find no span and leave the button dark. The full path
+    // skips the inline parse past 64 KB of paragraph, so this does
+    // too: same answer, same bound.
+    let (para_start, para_end) = paragraph_region(text, sel_start);
+    if para_end - para_start <= 64 * 1024 {
+        let spans = parse_spans(text, para_start, para_end);
+        inline_states_at(
+            &mut on,
+            &spans,
+            text,
+            sel_start,
+            sel_end,
+            content_start,
+            content_end,
+        );
+    }
+    on
+}
+
+/// The paragraph around `pos`, byte range: expand out to the
+/// blank lines on both sides, the same bound the full path's
+/// region uses, so an inline parse of the caret slice sees the
+/// same spans.
+fn paragraph_region(text: &str, pos: usize) -> (usize, usize) {
+    let pos = pos.min(text.len());
+    // Walk line by line with a byte scan in each direction: each
+    // step reads only the line it crosses, so the whole walk is
+    // linear in the paragraph. (An `rfind` from the start of the
+    // text per line would be quadratic in the paragraph's length.)
+    let mut line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let mut start = line_start;
+    while line_start > 0 {
+        let above_end = line_start - 1;
+        let above_start = line_start_before(text, above_end);
+        if text[above_start..above_end].trim().is_empty() {
+            break;
+        }
+        start = above_start;
+        line_start = above_start;
+    }
+    let mut line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+    let mut end = line_end;
+    while line_end < text.len() {
+        let below_start = line_end + 1;
+        let below_end = text[below_start..]
+            .find('\n')
+            .map_or(text.len(), |i| below_start + i);
+        if text[below_start..below_end].trim().is_empty() {
+            break;
+        }
+        end = below_end;
+        line_end = below_end;
+    }
+    (start, end)
+}
+
+/// The start of the line that ends at byte `end` (the byte index of
+/// its `\n`, or the end of the text). Scans backwards only as far as
+/// that line's own start.
+fn line_start_before(text: &str, end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'\n' {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// The inline toolbar bits (bold, italic, strike, code, link,
+/// image) from a span parse of the selection: the same rule the
+/// full path applies — a caret inside a span of the kind lights
+/// its button; a selection lights it when every unit of the
+/// selection carries it.
+fn inline_states_at(
+    on: &mut [bool; 18],
+    spans: &Spans,
+    text: &str,
+    sel_start: usize,
+    sel_end: usize,
+    content_start: usize,
+    content_end: usize,
+) {
+    let touches = |start: usize, end: usize| -> bool {
+        if sel_start == sel_end {
+            sel_start > start && sel_start < end
+        } else {
+            sel_start < end && sel_end > start
+        }
+    };
+    for (index, kind) in [
+        (0, Inline::Bold),
+        (1, Inline::Italic),
+        (2, Inline::Strike),
+        (3, Inline::Code),
+    ] {
+        on[index] = if sel_start == sel_end {
+            spans
+                .inline
+                .iter()
+                .any(|s| s.kind == kind && touches(s.start, s.end))
+        } else {
+            // The caller guarantees a single plain line, so the
+            // selection is one unit. The full path clips the
+            // selection to the line's own content span first, so
+            // the span is clipped there, then spaces stay outside
+            // the markers as `inline_units` does.
+            let mut s = sel_start.max(content_start);
+            let mut e = sel_end.min(content_end);
+            while s < e && matches!(text.as_bytes()[s], b' ' | b'\t') {
+                s += 1;
+            }
+            while e > s && matches!(text.as_bytes()[e - 1], b' ' | b'\t') {
+                e -= 1;
+            }
+            s < e && unit_formatted(&spans.inline, kind, text, (s, e))
+        };
+    }
+    on[15] = spans
+        .links
+        .iter()
+        .any(|l| !l.image && touches(l.start, l.end));
+    on[16] = spans
+        .links
+        .iter()
+        .any(|l| l.image && touches(l.start, l.end));
+}
+
 fn is_rule_line(content: &str) -> bool {
     let mut chars = content.trim().chars().filter(|c| !c.is_whitespace());
     let Some(first) = chars.next() else {
@@ -1060,6 +1233,12 @@ impl Span {
 #[derive(Clone, Copy, Debug)]
 struct LinkSpan {
     image: bool,
+    /// `[label](url)` form, where the address can be selected and
+    /// unwrapped. Reference links (`[label][ref]`, `[label][]`)
+    /// and autolinks (`<https://…>`) are links for active-state
+    /// and no-nesting purposes, but pressing Link in one selects
+    /// the reference/address instead of nesting a new link.
+    inline_dest: bool,
     start: usize,
     end: usize,
     label_start: usize,
@@ -1095,12 +1274,22 @@ fn parse_spans(text: &str, start: usize, end: usize) -> Spans {
                 end: e,
                 width: 1,
             }),
-            Event::Start(Tag::Strikethrough) => spans.inline.push(Span {
-                kind: Inline::Strike,
-                start: s,
-                end: e,
-                width: 2,
-            }),
+            Event::Start(Tag::Strikethrough) => {
+                // pulldown-cmark accepts single-tilde `~x~` too;
+                // assuming width 2 there deletes the content on
+                // toggle. Measure the marker run like code spans.
+                let width = text[s..e]
+                    .bytes()
+                    .take_while(|b| *b == b'~')
+                    .count()
+                    .clamp(1, 2);
+                spans.inline.push(Span {
+                    kind: Inline::Strike,
+                    start: s,
+                    end: e,
+                    width,
+                });
+            }
             Event::Code(_) => {
                 let width = text[s..e].bytes().take_while(|b| *b == b'`').count();
                 spans.inline.push(Span {
@@ -1123,27 +1312,23 @@ fn parse_spans(text: &str, start: usize, end: usize) -> Spans {
             _ => {}
         }
     }
+    scan_reference_links(text, start, end, &mut spans);
     spans
 }
 
-/// Split `[label](url)` (or `![label](url)`) into its parts. The
-/// parser already proved the shape; this finds the seams.
-fn parse_link_span(text: &str, start: usize, end: usize, image: bool) -> Option<LinkSpan> {
-    let inner = &text[start..end];
-    let label_start = start + if image { 2 } else { 1 };
-    // Find the matching `]` (labels may hold nested brackets).
-    let bytes = inner.as_bytes();
+/// The matching `]` for a label starting at `from` (labels may
+/// hold nested brackets), before `end`.
+fn label_close(text: &str, from: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut depth = 0i32;
-    let mut close = None;
-    let mut i = label_start - start;
-    while i < bytes.len() {
+    let mut i = from;
+    while i < end {
         match bytes[i] {
             b'\\' => i += 1,
             b'[' => depth += 1,
             b']' => {
                 if depth == 0 {
-                    close = Some(start + i);
-                    break;
+                    return Some(i);
                 }
                 depth -= 1;
             }
@@ -1151,7 +1336,66 @@ fn parse_link_span(text: &str, start: usize, end: usize, image: bool) -> Option<
         }
         i += 1;
     }
-    let label_end = close?;
+    None
+}
+
+/// Split a link into its parts: `[label](url)`, `![label](url)`,
+/// reference forms `[label][ref]` / `[label][]` / shortcut
+/// `[label]`, and autolinks `<https://…>` / `<a@b.c>`. The parser
+/// already proved the shape for the ones it reports; the
+/// reference/autolink fallback scan below proves its own.
+fn parse_link_span(text: &str, start: usize, end: usize, image: bool) -> Option<LinkSpan> {
+    let inner = &text[start..end];
+    // Autolink: the whole span is the address.
+    if !image && inner.starts_with('<') && inner.ends_with('>') && inner.len() > 2 {
+        let addr = &inner[1..inner.len() - 1];
+        if !addr.chars().any(|c| c.is_whitespace()) && (addr.contains(':') || addr.contains('@')) {
+            return Some(LinkSpan {
+                image,
+                inline_dest: false,
+                start,
+                end,
+                label_start: start + 1,
+                label_end: end - 1,
+                url_start: start + 1,
+                url_end: end - 1,
+            });
+        }
+        return None;
+    }
+    let label_start = start + if image { 2 } else { 1 };
+    if label_start > end {
+        return None;
+    }
+    let label_end = label_close(text, label_start, end)?;
+    // Reference form: `[label][ref]` or collapsed `[label][]`.
+    if text[label_end..end].starts_with("][") {
+        let ref_start = label_end + 2;
+        let ref_end = label_close(text, ref_start, end)?;
+        return Some(LinkSpan {
+            image,
+            inline_dest: false,
+            start,
+            end,
+            label_start,
+            label_end,
+            url_start: ref_start,
+            url_end: ref_end,
+        });
+    }
+    // Shortcut reference: `[label]` alone, parser-proved.
+    if label_end + 1 == end {
+        return Some(LinkSpan {
+            image,
+            inline_dest: false,
+            start,
+            end,
+            label_start,
+            label_end,
+            url_start: label_start,
+            url_end: label_end,
+        });
+    }
     // `](` then the address, maybe in <...>, maybe with a title.
     let mut url_start = label_end + 2;
     if url_start > end || !text[label_end..].starts_with("](") {
@@ -1185,6 +1429,7 @@ fn parse_link_span(text: &str, start: usize, end: usize, image: bool) -> Option<
     };
     Some(LinkSpan {
         image,
+        inline_dest: true,
         start,
         end,
         label_start,
@@ -1192,6 +1437,63 @@ fn parse_link_span(text: &str, start: usize, end: usize, image: bool) -> Option<
         url_start,
         url_end,
     })
+}
+
+/// Reference links and autolinks the paragraph parse cannot see:
+/// a reference definition may live in another paragraph, so
+/// `[label][ref]` here is plain text to pulldown-cmark, and
+/// pressing Link inside it used to nest a second link in the
+/// label. Scan for the shapes directly, skipping code spans,
+/// escapes, and spans the parser already reported.
+fn scan_reference_links(text: &str, start: usize, end: usize, spans: &mut Spans) {
+    let bytes = text.as_bytes();
+    let taken = |spans: &Spans, a: usize, b: usize| {
+        spans.links.iter().any(|l| a < l.end && b > l.start)
+            || spans
+                .inline
+                .iter()
+                .any(|s| s.kind == Inline::Code && a < s.end && b > s.start)
+    };
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'<' => {
+                // Autolink candidate: <scheme:…> or <a@b.c>.
+                if let Some(close) = text[i..end].find('>').map(|j| i + j)
+                    && let Some(link) = parse_link_span(text, i, close + 1, false)
+                    && !taken(spans, i, close + 1)
+                {
+                    spans.links.push(link);
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'[' | b'!' => {
+                let image = bytes[i] == b'!';
+                let open = if image { i + 1 } else { i };
+                if open < end && bytes[open] == b'[' {
+                    let label_start = open + 1;
+                    if let Some(label_end) = label_close(text, label_start, end)
+                        && text[label_end..end].starts_with("][")
+                        && let Some(ref_end) = label_close(text, label_end + 2, end)
+                    {
+                        let span_end = ref_end + 1;
+                        if !taken(spans, i, span_end)
+                            && let Some(link) = parse_link_span(text, i, span_end, image)
+                        {
+                            spans.links.push(link);
+                        }
+                        i = span_end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 /// A set of small replacements (delete `len` bytes at `pos`, insert
@@ -1602,6 +1904,10 @@ fn link(ctx: &Ctx, image: bool) -> Option<FormatEdit> {
         .find(|l| ctx.sel_start >= l.start && ctx.sel_end <= l.end && ctx.touches(l.start, l.end))
     {
         if found.image != image {
+            // An autolink has no label to flip into an image.
+            if !found.inline_dest && ctx.text[found.start..].starts_with('<') {
+                return None;
+            }
             let mut ops = Ops::default();
             if image {
                 ops.insert(found.start, "!");
@@ -2327,6 +2633,69 @@ mod tests {
         assert!(active_states("plain", 2, 2).iter().all(|b| !b));
     }
 
+    /// The caret-line fast path must answer exactly like the full
+    /// path, on every shape the toolbar can be asked about.
+    #[test]
+    fn active_states_at_matches_active_states_everywhere() {
+        let notes = [
+            "",
+            "plain line",
+            "# heading",
+            "## h2 ### h3",
+            "- bullet",
+            "* bullet",
+            "+ bullet",
+            "1. ordered",
+            "9) ordered",
+            "- [ ] task",
+            "- [x] done task",
+            "> quoted",
+            ">> double quote",
+            "---",
+            "***",
+            "___",
+            "a **bold** word",
+            "a *italic* word",
+            "a ~~strike~~ word",
+            "a `code` word",
+            "[link](https://e.com)",
+            "![image](i.png)",
+            "first line\nsecond line",
+            "# title\n\nbody text\n\n- item\n",
+            "```\nfenced\n```",
+            "~~~\nfenced tilde\n~~~",
+            "para one\n\npara two **bold**",
+            "  indented code",
+            "mixed # hash\nplain",
+            "trailing spaces   ",
+            "crlf line\r\nnext",
+            "سلام **دنیا**",
+            "text with a\u{200c}joiner **bold**",
+        ];
+        for text in notes {
+            let len = text.len();
+            let mut positions = vec![0, len];
+            // Every character boundary as a caret position, plus a
+            // few selections across the note.
+            for (i, _) in text.char_indices() {
+                positions.push(i);
+            }
+            if len > 4 {
+                positions.push(len / 2);
+                positions.push(1);
+            }
+            for anchor in &positions {
+                for caret in &positions {
+                    assert_eq!(
+                        active_states_at(text, *anchor, *caret),
+                        active_states(text, *anchor, *caret),
+                        "mismatch in {text:?} at {anchor}..{caret}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn persian_text_formats_in_logical_order() {
         let text = "سلام دنیا";
@@ -2397,5 +2766,65 @@ mod tests {
                 assert!(edit.caret <= new.len() && new.is_char_boundary(edit.caret));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    fn run(text: &str, anchor: usize, caret: usize, cmd: Command) -> (String, usize, usize) {
+        let edit = apply_command(text, anchor, caret, cmd).expect("an edit");
+        (edit.apply(text), edit.anchor, edit.caret)
+    }
+
+    #[test]
+    fn single_tilde_strike_toggles_without_deleting_text() {
+        // Selection on the content.
+        assert_eq!(run("~x~ rest", 1, 2, Command::Strike).0, "x rest");
+        // Caret inside.
+        assert_eq!(run("~hello~ rest", 3, 3, Command::Strike).0, "hello rest");
+        // Double tilde still toggles, and wrapping still uses ~~.
+        assert_eq!(run("~~hello~~", 2, 7, Command::Strike).0, "hello");
+        assert_eq!(run("hello", 0, 5, Command::Strike).0, "~~hello~~");
+        // Active state sees single-tilde strike.
+        assert!(active_states("~x~ rest", 1, 2)[2]);
+    }
+
+    #[test]
+    fn link_inside_reference_link_does_not_nest() {
+        // No definition in the paragraph: the fallback scan sees it.
+        let text = "see [label][ref] here";
+        let (t, a, c) = run(text, 6, 6, Command::Link);
+        assert_eq!(t, text, "no nesting, text unchanged");
+        assert_eq!(&t[a..c], "ref", "the reference is selected");
+        // Pressing again with the reference selected unwraps.
+        let (t, _, _) = run(&t, a, c, Command::Link);
+        assert_eq!(t, "see label here");
+        // Active state reports a link.
+        assert!(active_states(text, 6, 6)[15]);
+        // Collapsed and image reference forms.
+        let (t, a, c) = run("[label][] x", 2, 2, Command::Link);
+        assert_eq!(t, "[label][] x");
+        assert_eq!(a, c);
+        assert!(active_states("![cat][c] x", 3, 3)[16]);
+        // With the definition in the same paragraph too.
+        let text = "[label][ref]\n\n[ref]: https://example.com";
+        assert!(active_states(text, 2, 2)[15]);
+    }
+
+    #[test]
+    fn link_inside_autolink_does_not_nest() {
+        let text = "go <https://example.com> now";
+        let (t, a, c) = run(text, 10, 10, Command::Link);
+        assert_eq!(t, text);
+        assert_eq!(&t[a..c], "https://example.com");
+        assert!(active_states(text, 10, 10)[15]);
+        // Inline formatting inside an autolink does nothing.
+        assert!(apply_command(text, 10, 10, Command::Bold).is_none());
+        // A plain bracketed word is not a link.
+        assert!(!active_states("see [label] here", 6, 6)[15]);
+        // Reference shape inside a code span is not a link.
+        assert!(!active_states("`[label][ref]`", 3, 3)[15]);
     }
 }

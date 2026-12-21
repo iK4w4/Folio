@@ -179,8 +179,15 @@ fn damaged_files_are_survived_not_reset() {
     // Notes still scan; a corrupt backup restore reports, never panics.
     assert_eq!(store.scan_notes().unwrap().len(), 3);
     let _ = store.restore_backup();
-    // An oversized note is read-only flagged, not truncated.
-    let big = vec![b'a'; 4 * 1024 * 1024 + 1];
+    // A note past the old 4 MiB cap now opens whole (32 MiB cap);
+    // past the new cap it is read-only flagged, not truncated.
+    let ten_mb = vec![b'b'; 10 * 1024 * 1024];
+    write(&root.join("Notes/2026-01-05-060708-ten-jkl012.md"), &ten_mb);
+    let notes = store.scan_notes().unwrap();
+    let ten = notes.iter().find(|n| n.file_name.contains("ten")).unwrap();
+    assert!(ten.load_error.is_none(), "{:?}", ten.load_error);
+    assert_eq!(ten.content.len(), ten_mb.len());
+    let big = vec![b'a'; 32 * 1024 * 1024 + 1];
     write(&root.join("Notes/2026-01-05-060708-big-jkl012.md"), &big);
     let notes = store.scan_notes().unwrap();
     let big_note = notes.iter().find(|n| n.file_name.contains("big")).unwrap();
@@ -210,4 +217,88 @@ fn rtl_and_mixed_text_round_trips_byte_exact() {
         .find(|n| n.file_name == note.file_name)
         .unwrap();
     assert_eq!(found.content, corpus);
+}
+
+/// A folder as 2.0.4 leaves it (same envelopes as 1.1.0, pins
+/// v2), used with the new features, then re-read with
+/// 2.0.4-format expectations: every file the new code writes is
+/// a plain file 2.0.4 already understands.
+#[test]
+fn new_features_write_only_2_0_4_plain_files() {
+    let root = scratch("new-features");
+    fixture_1_1_0(&root);
+    let log = Arc::new(Log::open(&root));
+    let store = Store::open(root.clone(), log).unwrap();
+
+    // Archive is a plain folder of plain notes.
+    let notes = store.scan_notes().unwrap();
+    let hello = notes
+        .iter()
+        .find(|n| n.file_name.contains("hello"))
+        .unwrap();
+    assert_eq!(
+        store
+            .archive_notes(&[(hello.folder.clone(), hello.file_name.clone())])
+            .unwrap(),
+        1
+    );
+    assert!(
+        root.join("Notes/Archive").join(&hello.file_name).is_file(),
+        "archived note is a plain file in Notes/Archive"
+    );
+    // 2.0.4's scan (root + one folder level) still sees it.
+    assert_eq!(store.scan_notes().unwrap().len(), 3);
+    assert_eq!(store.scan_notes_excluding_archive().unwrap().len(), 2);
+
+    // Import writes plain .md notes.
+    let incoming = root.join("incoming");
+    write(&incoming.join("imported.txt"), b"imported plain text");
+    let report = store
+        .import_folder(&incoming, &folio::store::ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("Notes/imported.md")).unwrap(),
+        "imported plain text"
+    );
+
+    // Settings with unknown keys: known keys stay 2.0.4-shaped,
+    // unknown keys ride along for the newer version.
+    let incoming_settings = root.join("incoming-settings.json");
+    write(
+        &incoming_settings,
+        br#"{"theme":"light","version":1,"futureKey":true}"#,
+    );
+    store.import_settings(&incoming_settings).unwrap();
+    let saved = std::fs::read_to_string(root.join("settings.json")).unwrap();
+    for key in ["\"theme\"", "\"palette\"", "\"zoom\"", "\"version\""] {
+        assert!(saved.contains(key), "settings key {key} kept: {saved}");
+    }
+    assert!(saved.contains("\"futureKey\": true"), "{saved}");
+
+    // Backup still the exact 1.1.0/2.0.4 framing, archived and
+    // imported notes included, and restores without overwriting.
+    store.mark_changed();
+    assert!(store.flush_backup(None).unwrap());
+    let backup = std::fs::read_to_string(root.join("All Notes.txt")).unwrap();
+    assert!(backup.starts_with("# FOLIO BACKUP - ATOMIC ALL NOTES\n"));
+    assert!(backup.contains("FOLDER: Archive"), "{backup}");
+    assert!(backup.contains("imported plain text"), "{backup}");
+    let report = store.restore_backup().unwrap();
+    assert!(!report.is_empty());
+
+    // Registries keep their envelopes after all of the above.
+    for (file, key) in [
+        ("pins.json", "\"pins\""),
+        ("folders.json", "\"folders\""),
+        ("trash.json", "\"entries\""),
+        ("drafts.json", "\"entries\""),
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        if !text.is_empty() {
+            assert!(text.contains(key), "{file} envelope kept: {text}");
+        }
+    }
+    let folders = std::fs::read_to_string(root.join("folders.json")).unwrap();
+    assert!(folders.contains("Archive"), "{folders}");
 }

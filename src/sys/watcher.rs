@@ -87,6 +87,25 @@ impl Watcher {
         self.shutdown();
     }
 
+    /// Signal the thread to stop and leave without joining it.
+    /// For process exit, where the join's unbounded kernel drain
+    /// must not be able to keep a closed program alive. The stop
+    /// event handle is deliberately leaked (one handle, reclaimed
+    /// by the OS at exit) rather than closed under a thread that
+    /// may still be waiting on it.
+    pub fn detach(mut self) {
+        // SAFETY: the event is ours; setting it is the whole protocol.
+        unsafe {
+            let _ = SetEvent(self.stop);
+        }
+        // Forget the join handle: dropping it would not join, but
+        // being explicit keeps a future Drop change from doing so.
+        if let Some(thread) = self.thread.take() {
+            std::mem::forget(thread);
+        }
+        self.stop = HANDLE::default();
+    }
+
     fn shutdown(&mut self) {
         // SAFETY: the event is ours; setting it is the whole protocol.
         unsafe {

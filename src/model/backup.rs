@@ -46,6 +46,16 @@ pub fn writable(notes: &[Note]) -> Vec<&Note> {
         .collect()
 }
 
+/// The notes a backup write leaves out (unreadable, duplicate,
+/// invalid name, over the cap), so the caller can report them
+/// instead of the backup silently omitting them.
+pub fn skipped(notes: &[Note]) -> Vec<&Note> {
+    notes
+        .iter()
+        .filter(|note| note.load_error.is_some() || note.content.len() > MAX_CONTENT_BYTES)
+        .collect()
+}
+
 /// Render the whole backup file for these notes, exported at the
 /// given stamp. Notes are written in the order given; load-error
 /// and oversize notes are left out of the file and the count.
@@ -97,6 +107,29 @@ pub fn total_notes(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// The note count a backup on disk can be trusted to hold, for
+/// seeding the guard's floor. The header count alone is never
+/// trusted: a valid trailer authenticates the parsed entry
+/// count, and without one the larger of header and parsed
+/// counts wins, so editing the header to 0 cannot disable the
+/// floor and a truncated entries section cannot lower it.
+/// `None` when the text holds no count and no entries at all.
+pub fn authenticated_count(text: &str) -> Option<usize> {
+    let parsed = parse(text).len();
+    match integrity(text) {
+        Integrity::Valid => Some(parsed),
+        Integrity::NoTrailer | Integrity::Invalid => {
+            let count = total_notes(text).unwrap_or(0).max(parsed);
+            // No header and no entries: nothing trustworthy.
+            if count == 0 && total_notes(text).is_none() {
+                None
+            } else {
+                Some(count)
+            }
+        }
+    }
 }
 
 /// Byte offset where the entries section starts: right after the
@@ -461,9 +494,15 @@ impl Guard {
     }
 
     /// Judge a scan before a rewrite. On success, the writable
-    /// count and an optional log line (the guard healed). On
-    /// refusal, the backup must be left exactly as it is.
-    pub fn check(&mut self, notes: &[Note]) -> Result<(usize, Option<String>), Refusal> {
+    /// count, an optional log line, and whether the guard healed
+    /// (accepted a stable smaller scan): a healed rewrite must
+    /// keep an extra generation and must not refresh the
+    /// Documents mirror. On refusal, the backup must be left
+    /// exactly as it is. Healing never accepts an empty scan
+    /// over a non-empty floor: a gutted library stays refused
+    /// until a person restores or deletes through the app, so
+    /// the last good backup is never replaced by nothing.
+    pub fn check(&mut self, notes: &[Note]) -> Result<(usize, Option<String>, bool), Refusal> {
         // Only an unreadable note makes the scan untrustworthy.
         // A duplicate or oversize note is already left out of the
         // backup; refusing for it froze the backup forever.
@@ -501,12 +540,13 @@ impl Guard {
                 self.refusal_streak_count = Some(count);
                 self.refusal_streak = 1;
             }
-            if self.refusal_streak >= 3 {
+            if self.refusal_streak >= 3 && count > 0 {
                 return Ok((
                     count,
                     Some(format!(
                         "backup rewrite: the scan has held at {count} notes across repeated attempts ({floor} expected after known deletions); accepting it as the new baseline"
                     )),
+                    true,
                 ));
             }
             let log = (self.refusal_streak == 1).then(|| {
@@ -527,7 +567,7 @@ impl Guard {
         self.refusal_streak_count = None;
         self.refusal_streak = 0;
         self.load_error_refusal_logged = false;
-        Ok((count, None))
+        Ok((count, None, false))
     }
 
     /// Record a landed rewrite of `count` notes: the new baseline,

@@ -8,27 +8,155 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::model::atomic;
 use crate::model::json::{self, Value};
 use crate::model::names::{clean_folder_name, is_safe_bare_md_name};
+use crate::model::time::Moment;
 
-/// Read a registry file lossily: one invalid byte must not discard
-/// the whole file, or the next write would erase every entry.
+/// Largest registry/settings file read whole. Past this the file
+/// is treated as corrupt (and preserved aside before any rewrite)
+/// rather than read into memory on every scan.
+pub const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a file lossily: one invalid byte must not discard the
+/// whole file, or the next write would erase every entry.
 pub fn read_text_lossy(path: &Path) -> Option<String> {
     fs::read(path)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<bool> {
+/// [`read_text_lossy`] with a size cap: `None` when the file is
+/// missing, unreadable, or larger than `max_bytes`.
+pub fn read_text_lossy_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The aside path a damaged registry is preserved at:
+/// `<name>.corrupt-<stamp>`, suffixed until free.
+fn corrupt_aside_path(path: &Path) -> PathBuf {
+    let stamp = Moment::now().local().history_name();
+    let base = format!(
+        "{}.corrupt-{stamp}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let mut candidate = path.with_file_name(&base);
+    let mut n = 2u32;
+    while candidate.symlink_metadata().is_ok() {
+        candidate = path.with_file_name(format!("{base}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Preserve a damaged registry file beside itself before a
+/// rewrite replaces it, so salvageable entries are never
+/// destroyed by the next write. Returns where it went. A huge
+/// file is renamed aside (the caller rewrites the original
+/// straight after); a normal one is copied, leaving the
+/// original in place until the rewrite lands.
+pub fn preserve_corrupt_registry(path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let aside = corrupt_aside_path(path);
+    if meta.len() > MAX_REGISTRY_BYTES {
+        fs::rename(path, &aside).ok()?;
+    } else {
+        fs::copy(path, &aside).ok()?;
+    }
+    Some(aside)
+}
+
+/// Is the file at `path` a damaged registry of this shape:
+/// present with content, but unparseable, the wrong shape, or
+/// holding entries the salvage reader would drop? `entry_ok`
+/// judges one raw entry. A missing or empty file is not damaged.
+fn registry_is_damaged(path: &Path, key: &str, entry_ok: &dyn Fn(&Value) -> bool) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if meta.len() > MAX_REGISTRY_BYTES {
+        return true;
+    }
+    let Some(data) = read_text_lossy_bounded(path, MAX_REGISTRY_BYTES) else {
+        return true;
+    };
+    if data.trim().is_empty() {
+        return false;
+    }
+    let Some(value) = json::parse(&data) else {
+        return true;
+    };
+    match entries_of(&value, key) {
+        Some(entries) => entries.iter().any(|entry| !entry_ok(entry)),
+        None => true,
+    }
+}
+
+/// Write a registry envelope, preserving unknown envelope keys
+/// from the file already there (a newer version's keys survive
+/// this version rewriting the file) and preserving the whole
+/// file aside first when it is damaged.
+fn write_json_preserving(path: &Path, value: &Value, entries_key: &str) -> Result<bool> {
+    let mut value = value.clone();
+    if let Value::Object(pairs) = &mut value
+        && let Some(data) = read_text_lossy_bounded(path, MAX_REGISTRY_BYTES)
+        && let Some(Value::Object(existing)) = json::parse(&data)
+    {
+        for (key, item) in existing {
+            if key != "version"
+                && key != entries_key
+                && !pairs.iter().any(|(known, _)| *known == key)
+            {
+                pairs.push((key, item));
+            }
+        }
+    }
     atomic::write_if_changed_with_budget(
         path,
         value.to_string_pretty().as_bytes(),
         atomic::RENAME_BUDGET_LOCKED_MS,
     )
+}
+
+/// Checked-reader core: `None` when the file exists with content
+/// that is not this registry's shape at all; salvaged entries
+/// otherwise (a missing or empty file is an empty registry).
+fn read_entries_checked(path: &Path, key: &str) -> Option<Vec<Value>> {
+    let meta = fs::metadata(path).ok();
+    match meta {
+        None => return Some(Vec::new()),
+        Some(meta) if !meta.is_file() => return None,
+        Some(meta) if meta.len() > MAX_REGISTRY_BYTES => return None,
+        _ => {}
+    }
+    let data = read_text_lossy_bounded(path, MAX_REGISTRY_BYTES)?;
+    if data.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let value = json::parse(&data)?;
+    entries_of(&value, key).map(|entries| entries.to_vec())
 }
 
 /// The entries array of a registry file: the named key of an
@@ -77,29 +205,34 @@ pub fn pin_matches(pins: &HashSet<String>, folder: &str, file_name: &str) -> boo
 }
 
 pub fn read_pins(path: &Path) -> HashSet<String> {
-    let Some(data) = read_text_lossy(path) else {
-        return HashSet::new();
-    };
-    let Some(value) = json::parse(&data) else {
-        return HashSet::new();
-    };
-    let Some(entries) = entries_of(&value, "pins") else {
-        return HashSet::new();
-    };
-    entries
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|entry| is_valid_pin_entry(entry))
-        .map(str::to_string)
-        .collect()
+    read_pins_checked(path).unwrap_or_default()
+}
+
+/// Like [`read_pins`], but `None` when the file exists with
+/// content that is not a pins registry, so callers can surface
+/// the damage instead of treating it as no pins.
+pub fn read_pins_checked(path: &Path) -> Option<HashSet<String>> {
+    Some(
+        read_entries_checked(path, "pins")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|entry| is_valid_pin_entry(entry))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// Write the pins as the version 2 envelope, sorted. Returns
 /// whether the file changed.
 pub fn write_pins(path: &Path, pins: &HashSet<String>) -> Result<bool> {
+    if registry_is_damaged(path, "pins", &|entry| {
+        entry.as_str().is_some_and(is_valid_pin_entry)
+    }) {
+        preserve_corrupt_registry(path);
+    }
     let mut names: Vec<String> = pins.iter().cloned().collect();
     names.sort();
-    write_json(
+    write_json_preserving(
         path,
         &Value::Object(vec![
             ("version".into(), Value::Number(2.0)),
@@ -108,6 +241,7 @@ pub fn write_pins(path: &Path, pins: &HashSet<String>) -> Result<bool> {
                 Value::Array(names.into_iter().map(Value::String).collect()),
             ),
         ]),
+        "pins",
     )
 }
 
@@ -117,24 +251,25 @@ pub fn write_pins(path: &Path, pins: &HashSet<String>) -> Result<bool> {
 // ---------------------------------------------------------------------
 
 pub fn read_folders(path: &Path) -> Vec<String> {
-    let Some(data) = read_text_lossy(path) else {
-        return Vec::new();
-    };
-    let Some(value) = json::parse(&data) else {
-        return Vec::new();
-    };
-    let Some(entries) = entries_of(&value, "folders") else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
+    read_folders_checked(path).unwrap_or_default()
+}
+
+/// Like [`read_folders`], but `None` on a damaged file.
+pub fn read_folders_checked(path: &Path) -> Option<Vec<String>> {
+    Some(
+        read_entries_checked(path, "folders")?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 pub fn write_folders(path: &Path, names: &[String]) -> Result<bool> {
-    write_json(
+    if registry_is_damaged(path, "folders", &|entry| entry.as_str().is_some()) {
+        preserve_corrupt_registry(path);
+    }
+    write_json_preserving(
         path,
         &Value::Object(vec![
             ("version".into(), Value::Number(1.0)),
@@ -143,6 +278,7 @@ pub fn write_folders(path: &Path, names: &[String]) -> Result<bool> {
                 Value::Array(names.iter().cloned().map(Value::String).collect()),
             ),
         ]),
+        "folders",
     )
 }
 
@@ -157,14 +293,34 @@ pub struct TrashEntry {
     pub file_name: String,
     pub folder: String,
     pub trashed_at: String,
+    /// The name the note had before a Trash collision suffix;
+    /// empty when it kept its name. An extra key 2.0.4 ignores
+    /// (and drops on its own rewrite, losing only this hint).
+    pub original_name: String,
 }
 
 fn trash_entry_of(value: &Value) -> Option<TrashEntry> {
     if value.as_object().is_some() {
+        // Only the name is required: a record missing its folder
+        // or time still restores (to the root) instead of being
+        // dropped, which would lose the record for good.
         return Some(TrashEntry {
             file_name: value.get("fileName")?.as_str()?.to_string(),
-            folder: value.get("folder")?.as_str()?.to_string(),
-            trashed_at: value.get("trashedAt")?.as_str()?.to_string(),
+            folder: value
+                .get("folder")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            trashed_at: value
+                .get("trashedAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            original_name: value
+                .get("originalName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         });
     }
     let items = value.as_array()?;
@@ -175,24 +331,29 @@ fn trash_entry_of(value: &Value) -> Option<TrashEntry> {
         file_name: items[0].as_str()?.to_string(),
         folder: items[1].as_str()?.to_string(),
         trashed_at: items[2].as_str()?.to_string(),
+        original_name: String::new(),
     })
 }
 
 pub fn read_trash(path: &Path) -> Vec<TrashEntry> {
-    let Some(data) = read_text_lossy(path) else {
-        return Vec::new();
-    };
-    let Some(value) = json::parse(&data) else {
-        return Vec::new();
-    };
-    let Some(entries) = entries_of(&value, "entries") else {
-        return Vec::new();
-    };
-    entries.iter().filter_map(trash_entry_of).collect()
+    read_trash_checked(path).unwrap_or_default()
+}
+
+/// Like [`read_trash`], but `None` on a damaged file.
+pub fn read_trash_checked(path: &Path) -> Option<Vec<TrashEntry>> {
+    Some(
+        read_entries_checked(path, "entries")?
+            .iter()
+            .filter_map(trash_entry_of)
+            .collect(),
+    )
 }
 
 pub fn write_trash(path: &Path, entries: &[TrashEntry]) -> Result<bool> {
-    write_json(
+    if registry_is_damaged(path, "entries", &|entry| trash_entry_of(entry).is_some()) {
+        preserve_corrupt_registry(path);
+    }
+    write_json_preserving(
         path,
         &Value::Object(vec![
             ("version".into(), Value::Number(1.0)),
@@ -202,16 +363,26 @@ pub fn write_trash(path: &Path, entries: &[TrashEntry]) -> Result<bool> {
                     entries
                         .iter()
                         .map(|entry| {
-                            Value::Object(vec![
+                            let mut pairs = vec![
                                 ("fileName".into(), Value::String(entry.file_name.clone())),
                                 ("folder".into(), Value::String(entry.folder.clone())),
                                 ("trashedAt".into(), Value::String(entry.trashed_at.clone())),
-                            ])
+                            ];
+                            if !entry.original_name.is_empty()
+                                && entry.original_name != entry.file_name
+                            {
+                                pairs.push((
+                                    "originalName".into(),
+                                    Value::String(entry.original_name.clone()),
+                                ));
+                            }
+                            Value::Object(pairs)
                         })
                         .collect(),
                 ),
             ),
         ]),
+        "entries",
     )
 }
 
@@ -240,7 +411,11 @@ fn draft_entry_of(value: &Value) -> Option<DraftEntry> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        saved_at: value.get("savedAt")?.as_str()?.to_string(),
+        saved_at: value
+            .get("savedAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         base_hash: value
             .get("baseHash")
             .and_then(Value::as_str)
@@ -263,15 +438,19 @@ pub fn read_drafts(path: &Path) -> Vec<DraftEntry> {
 /// would delete or rewrite based on the list must not treat a
 /// corrupt registry as an empty one.
 pub fn read_drafts_checked(path: &Path) -> Option<Vec<DraftEntry>> {
-    let Some(data) = read_text_lossy(path) else {
-        // Missing (or unreadable): no registry to protect. A file
-        // that exists but cannot be read still counts as present.
-        return if path.exists() {
-            None
-        } else {
-            Some(Vec::new())
-        };
-    };
+    let meta = fs::metadata(path).ok();
+    match meta {
+        None => {
+            return if path.exists() {
+                None
+            } else {
+                Some(Vec::new())
+            };
+        }
+        Some(meta) if !meta.is_file() || meta.len() > MAX_REGISTRY_BYTES => return None,
+        _ => {}
+    }
+    let data = read_text_lossy_bounded(path, MAX_REGISTRY_BYTES)?;
     if data.trim().is_empty() {
         return Some(Vec::new());
     }
@@ -283,7 +462,10 @@ pub fn read_drafts_checked(path: &Path) -> Option<Vec<DraftEntry>> {
 }
 
 pub fn write_drafts(path: &Path, entries: &[DraftEntry]) -> Result<bool> {
-    write_json(
+    if registry_is_damaged(path, "entries", &|entry| draft_entry_of(entry).is_some()) {
+        preserve_corrupt_registry(path);
+    }
+    write_json_preserving(
         path,
         &Value::Object(vec![
             ("version".into(), Value::Number(1.0)),
@@ -308,6 +490,7 @@ pub fn write_drafts(path: &Path, entries: &[DraftEntry]) -> Result<bool> {
                 ),
             ),
         ]),
+        "entries",
     )
 }
 
@@ -427,9 +610,69 @@ mod tests {
         let entries = read_drafts(&drafts);
         assert_eq!(
             entries.len(),
-            1,
-            "salvage keeps the whole entries: {entries:?}"
+            2,
+            "salvage keeps entries missing optional fields: {entries:?}"
         );
         assert_eq!(entries[0].file_name, "a.md");
+        assert_eq!(entries[1].file_name, "b.md");
+    }
+}
+
+#[cfg(test)]
+mod lane_a_tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    fn aside_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn corrupt_registries_are_preserved_before_rewrite() {
+        let scratch = Scratch::new("registry-corrupt-preserve");
+        // Pins: one salvageable entry, one broken, damaged envelope.
+        let pins = scratch.path().join("pins.json");
+        fs::write(
+            &pins,
+            "{\"version\":2,\"pins\":[\"\\nkeep.md\",42],\"future\":[1]}",
+        )
+        .unwrap();
+        assert!(read_pins(&pins).contains("\nkeep.md"));
+        write_pins(&pins, &read_pins(&pins)).unwrap();
+        assert_eq!(aside_files(scratch.path()).len(), 1);
+        let written = fs::read_to_string(&pins).unwrap();
+        assert!(written.contains("keep.md"), "{written}");
+        assert!(
+            written.contains("\"future\""),
+            "unknown key kept: {written}"
+        );
+        // Fully corrupt trash: checked reader says so, write preserves.
+        let trash = scratch.path().join("trash.json");
+        fs::write(&trash, "{ not json").unwrap();
+        assert!(read_trash_checked(&trash).is_none());
+        write_trash(&trash, &[]).unwrap();
+        assert_eq!(aside_files(scratch.path()).len(), 2);
+        // Folders + drafts checked readers.
+        let folders = scratch.path().join("folders.json");
+        fs::write(&folders, "[42]").unwrap();
+        assert_eq!(read_folders_checked(&folders), Some(Vec::new()));
+        fs::write(&folders, "garbage").unwrap();
+        assert!(read_folders_checked(&folders).is_none());
+        write_folders(&folders, &["Work".to_string()]).unwrap();
+        assert_eq!(aside_files(scratch.path()).len(), 3);
+        // Trash entry missing folder/time salvages.
+        fs::write(
+            &trash,
+            "{\"version\":1,\"entries\":[{\"fileName\":\"gone.md\"}]}",
+        )
+        .unwrap();
+        let entries = read_trash(&trash);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name, "gone.md");
     }
 }

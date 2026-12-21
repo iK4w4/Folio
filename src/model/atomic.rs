@@ -5,7 +5,7 @@
 //! so editing a note does not re-date it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -112,8 +112,40 @@ pub(crate) fn rename_with_retry_budget(
     }
 }
 
-pub(crate) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    rename_with_retry_budget(src, dst, RENAME_BUDGET_FULL_MS)
+/// A staged write is committed by publishing the temp over the
+/// target. Windows will not rename onto an existing file, so the
+/// commit removes the target first — inside the retry loop, where
+/// a transient hold (another program's open handle) gets the same
+/// retry treatment as the rename itself.
+pub(crate) fn publish_over(temp: &Path, target: &Path, budget_ms: u64) -> std::io::Result<()> {
+    let mut delay = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    loop {
+        match remove_then_rename(temp, target) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !is_transient_rename_error(&error) || waited >= Duration::from_millis(budget_ms)
+                {
+                    return Err(error);
+                }
+                std::thread::sleep(delay);
+                waited += delay;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn remove_then_rename(temp: &Path, target: &Path) -> std::io::Result<()> {
+    if target.exists() {
+        match fs::remove_file(target) {
+            Ok(()) => fs::rename(temp, target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(temp, target),
+            Err(cause) => Err(cause),
+        }
+    } else {
+        fs::rename(temp, target)
+    }
 }
 
 pub(crate) fn rename_with_retry_locked(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -186,6 +218,39 @@ impl Staged {
         self.committed = true;
         Ok(())
     }
+
+    /// Commit and, when the target already exists, keep its exact
+    /// bytes at `keep` before the target is touched: the verified
+    /// copy lands at `keep` first, then the target is renamed over
+    /// it, then the staged file over the target. There is never a
+    /// moment with neither the old content (at `keep`, then at the
+    /// target) nor the new one. The keep copy is best effort: a
+    /// failed copy leaves the target exactly as it was and the
+    /// commit still proceeds over it.
+    pub(crate) fn commit_rotating(mut self, keep: &Path) -> Result<()> {
+        refuse_read_only_target(&self.target)?;
+        if self.target.is_file() {
+            // Copy the old generation to a side name, move the
+            // verified copy into `keep`, then clear the target so
+            // the staged publish lands on a free name. A failed
+            // copy leaves the target exactly as it was; the keep
+            // copy is best effort and never fails the save.
+            let aside = keep.with_extension("rot");
+            if copy_atomic(&self.target, &aside, self.budget_ms).is_ok()
+                && rename_with_retry_budget(&aside, keep, self.budget_ms).is_ok()
+            {
+                let _ = fs::remove_file(&self.target);
+            } else {
+                let _ = fs::remove_file(&aside);
+            }
+        }
+        publish_over(&self.temp, &self.target, self.budget_ms).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot finish saving the file", cause).with_path(&self.target)
+        })?;
+        sync_parent_dir(&self.target);
+        self.committed = true;
+        Ok(())
+    }
 }
 
 impl Drop for Staged {
@@ -199,7 +264,26 @@ impl Drop for Staged {
 /// Write `bytes` to a temp file beside `path`, flush and close it,
 /// and hand back the staged write. The parent folder is created
 /// when it is missing.
+/// A read-only target is never silently replaced: rename-over
+/// would succeed and hand back a writable file, destroying the
+/// protection the user set. Refuse in plain words instead; the
+/// caller parks a draft / reports, and the file stays as set.
+fn refuse_read_only_target(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.permissions().readonly()
+    {
+        return Err(Error::new(
+            Kind::Io,
+            "The file is read-only, so it was not overwritten. Clear its read-only setting to save.",
+        )
+        .with_path(path));
+    }
+    Ok(())
+}
+
 pub(crate) fn stage(path: &Path, bytes: &[u8], budget_ms: u64) -> Result<Staged> {
+    refuse_read_only_target(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -292,6 +376,76 @@ pub(crate) fn write_if_changed_with_budget(
     }
     write_with_budget(path, bytes, budget_ms)?;
     Ok(true)
+}
+
+/// Copy a file atomically, streaming: the bytes never sit whole
+/// in memory, so an over-cap note or a large backup copies
+/// safely. Same temp-flush-rename discipline as [`write`], and
+/// the same read-only refusal for the destination.
+pub(crate) fn copy_atomic(src: &Path, dst: &Path, budget_ms: u64) -> Result<()> {
+    refuse_read_only_target(dst)?;
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot create the folder", cause).with_path(parent)
+        })?;
+    }
+    let mut input = File::open(src)
+        .map_err(|cause| Error::caused(Kind::Io, "cannot read the file", cause).with_path(src))?;
+    let mut last_error = None;
+    for _ in 0..16 {
+        let mut temp = dst.to_path_buf();
+        temp.set_file_name(temp_name());
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut file) => {
+                let copied = (|| -> Result<()> {
+                    preserve_creation_time(dst, &file);
+                    let mut buffer = [0u8; 64 * 1024];
+                    loop {
+                        let read = input.read(&mut buffer).map_err(|cause| {
+                            Error::caused(Kind::Io, "cannot read the file", cause).with_path(src)
+                        })?;
+                        if read == 0 {
+                            break;
+                        }
+                        file.write_all(&buffer[..read]).map_err(|cause| {
+                            Error::caused(Kind::Io, "cannot write the file", cause).with_path(dst)
+                        })?;
+                    }
+                    file.sync_all().map_err(|cause| {
+                        Error::caused(Kind::Io, "cannot write the file", cause).with_path(dst)
+                    })?;
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(cause) = copied {
+                    let _ = fs::remove_file(&temp);
+                    return Err(cause);
+                }
+                let staged = Staged {
+                    temp,
+                    target: dst.to_path_buf(),
+                    budget_ms,
+                    committed: false,
+                };
+                return staged.commit();
+            }
+            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(cause);
+            }
+            Err(cause) => {
+                return Err(Error::caused(Kind::Io, "cannot write the file", cause).with_path(dst));
+            }
+        }
+    }
+    Err(Error::caused(
+        Kind::Io,
+        "cannot write the file",
+        last_error.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+    )
+    .with_path(dst))
 }
 
 #[cfg(test)]

@@ -3,6 +3,9 @@
 //! From 1.1.0 `src/lib/utils.ts` (calculateTextStats,
 //! extractNoteTags). Each Chinese or Japanese character counts as a
 //! word, where 1.1.0 counted a whole unspaced sentence as one.
+//!
+//! ZWNJ/ZWJ are word-internal joiners, not separators: «می‌خواهم»
+//! is one word and `#می‌خواهم` is one tag.
 
 /// Whether `c` is a Chinese or Japanese character that stands as its
 /// own word: Han ideographs, Hiragana, Katakana (including halfwidth
@@ -29,38 +32,63 @@ fn is_cjk_word_char(c: char) -> bool {
     )
 }
 
-/// Words: runs of letters and digits, with each CJK character its
-/// own word. Empty or all-whitespace text is 0, as in 1.1.0.
-pub fn words(text: &str) -> usize {
-    if text.trim().is_empty() {
-        return 0;
-    }
-    let mut count = 0;
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+/// One scan for words and characters together. `any_non_ws` tracks
+/// the 1.1.0 rule that empty or all-whitespace text counts as zero
+/// of both.
+fn count_words_chars(text: &str) -> (usize, usize) {
+    let mut words = 0usize;
+    let mut chars = 0usize;
     let mut in_run = false;
+    let mut any_non_ws = false;
     for c in text.chars() {
+        chars += 1;
+        // Fast paths first: the Unicode property tables are the
+        // cost on a large note, and ASCII plus Arabic-script
+        // letters are nearly all of this user's text.
+        let (is_ws, is_alnum) = if c.is_ascii() {
+            (c.is_ascii_whitespace(), c.is_ascii_alphanumeric())
+        } else if matches!(c, '\u{0621}'..='\u{064a}' | '\u{0660}'..='\u{06d3}' | '\u{06f0}'..='\u{06f9}')
+        {
+            (false, !is_joiner(c) && c != '\u{0640}')
+        } else {
+            (c.is_whitespace(), c.is_alphanumeric())
+        };
+        if !is_ws {
+            any_non_ws = true;
+        }
         if is_cjk_word_char(c) {
-            count += 1;
+            words += 1;
             in_run = false;
-        } else if c.is_alphanumeric() {
+        } else if is_alnum {
             if !in_run {
-                count += 1;
+                words += 1;
                 in_run = true;
             }
+        } else if is_joiner(c) || c == '\u{0640}' {
+            // Inside a word it joins («می‌خواهم»); standing alone
+            // it starts nothing.
         } else {
             in_run = false;
         }
     }
-    count
+    if any_non_ws { (words, chars) } else { (0, 0) }
+}
+
+/// Words: runs of letters and digits (ZWNJ/ZWJ join inside a run),
+/// with each CJK character its own word. Empty or all-whitespace
+/// text is 0, as in 1.1.0.
+pub fn words(text: &str) -> usize {
+    count_words_chars(text).0
 }
 
 /// Characters: Unicode scalar values. Empty or all-whitespace text
 /// is 0, as in 1.1.0's calculateTextStats.
 pub fn characters(text: &str) -> usize {
-    if text.trim().is_empty() {
-        0
-    } else {
-        text.chars().count()
-    }
+    count_words_chars(text).1
 }
 
 /// Reading time in minutes: words ÷ 200, rounded up; 0 when there
@@ -71,6 +99,7 @@ pub fn read_minutes(text: &str) -> usize {
 }
 
 /// All three at once, as 1.1.0's calculateTextStats returned them.
+/// One pass; reading time comes from the same word count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub words: usize,
@@ -79,65 +108,88 @@ pub struct Stats {
 }
 
 pub fn stats(text: &str) -> Stats {
+    let (words, characters) = count_words_chars(text);
     Stats {
-        words: words(text),
-        characters: characters(text),
-        reading_time_minutes: read_minutes(text),
+        words,
+        characters,
+        reading_time_minutes: if words == 0 { 0 } else { words.div_ceil(200) },
     }
 }
 
+/// The display cap on [`tags`]. Indexing (search `tag:` filters)
+/// uses [`tags_all`], which has no cap.
+pub const TAGS_DISPLAY_CAP: usize = 5;
+
 /// Hashtags in the text: `#` at a word start (after whitespace,
 /// a zero-width space/joiner, a quote, a bracket or `>`), followed
-/// by 1–29 letters, digits, `_` or `-` with at least one letter.
-/// The first five unique tags, in order. (1.1.0 measured the length
-/// in UTF-16 units; 2.0.0 counts characters.)
+/// by 1–29 letters, digits, `_`, `-` or internal ZWNJ/ZWJ with at
+/// least one letter. The first five unique tags, in order — the
+/// display form. (1.1.0 measured the length in UTF-16 units;
+/// 2.0.0 counts characters.)
 pub fn tags(text: &str) -> Vec<String> {
+    tags_up_to(text, Some(TAGS_DISPLAY_CAP))
+}
+
+/// Every unique hashtag, no cap: the indexing form, so a note's
+/// sixth tag is still findable by search's `tag:` filter even
+/// though cards only display five.
+pub fn tags_all(text: &str) -> Vec<String> {
+    tags_up_to(text, None)
+}
+
+fn tags_up_to(text: &str, cap: Option<usize>) -> Vec<String> {
+    // Jump from `#` to `#` with memchr instead of scanning every
+    // character: indexing calls this on every note body, and most
+    // bodies have no tags at all.
     let mut out: Vec<String> = Vec::new();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let (byte, c) = chars[i];
-        if c != '#' {
-            i += 1;
-            continue;
-        }
-        // The separator run before the '#': start of text, or one of
-        // the allowed separator characters immediately before it.
-        let at_word_start = i == 0
-            || matches!(
-                chars[i - 1].1,
-                c if c.is_whitespace()
-                    || matches!(c, '\u{200b}' | '\u{200d}' | '"' | '\'' | '(' | '>' | '[')
-            );
+    let mut from = 0usize;
+    while let Some(found) = text[from..].find('#') {
+        let byte = from + found;
+        let prev = text[..byte].chars().next_back();
+        let at_word_start = match prev {
+            None => true,
+            Some(p) => {
+                p.is_whitespace()
+                    || matches!(p, '\u{200b}' | '\u{200d}' | '"' | '\'' | '(' | '>' | '[')
+            }
+        };
         if !at_word_start {
-            i += 1;
+            from = byte + 1;
             continue;
         }
+        // Tag body; a trailing joiner is not part of the tag
+        // (`end` only advances past real tag characters).
         let start = byte + 1;
         let mut end = start;
-        let mut j = i + 1;
-        while j < chars.len() {
-            let (b, c) = chars[j];
-            if c.is_alphanumeric() || c == '_' || c == '-' {
-                end = b + c.len_utf8();
-                j += 1;
+        let mut body_chars = 0usize;
+        let mut has_letter = false;
+        for (b, tc) in text[start..].char_indices() {
+            if tc.is_alphanumeric() || tc == '_' || tc == '-' {
+                end = start + b + tc.len_utf8();
+                body_chars += 1;
+                has_letter |= tc.is_alphabetic();
+            } else if is_joiner(tc) && end > start {
+                body_chars += 1;
             } else {
                 break;
             }
+            if body_chars >= 30 {
+                break;
+            }
         }
-        if end > start {
+        if end > start && body_chars < 30 && has_letter {
             let tag = &text[start..end];
-            if tag.chars().count() < 30
-                && tag.chars().any(|c| c.is_alphabetic())
-                && !out.iter().any(|t| t == tag)
-            {
+            if !out.iter().any(|t| t == tag) {
                 out.push(tag.to_string());
-                if out.len() == 5 {
+                if cap.is_some_and(|cap| out.len() >= cap) {
                     return out;
                 }
             }
         }
-        i = j.max(i + 1);
+        // Resume after the body (or after the `#` when there was
+        // no body): a `#` inside the body is impossible, it is
+        // not a tag character.
+        from = end.max(byte + 1);
     }
     out
 }
@@ -159,6 +211,30 @@ mod tests {
         assert_eq!(read_minutes(""), 0);
         assert_eq!(read_minutes(&"word ".repeat(200)), 1);
         assert_eq!(read_minutes(&"word ".repeat(201)), 2);
+    }
+
+    #[test]
+    fn zwnj_joins_a_word_instead_of_splitting_it() {
+        assert_eq!(words("می‌خواهم کتاب بخوانم"), 3);
+        assert_eq!(words("می‌خواهم"), 1);
+        assert_eq!(words("نمی‌دانم و نمی‌خواهم"), 3);
+        assert_eq!(words("\u{200c} hello"), 1);
+        let text = "hello brave new world";
+        let s = stats(text);
+        assert_eq!(s.words, words(text));
+        assert_eq!(s.characters, characters(text));
+        assert_eq!(s.reading_time_minutes, read_minutes(text));
+    }
+
+    #[test]
+    fn tags_keep_zwnj_and_tags_all_has_no_cap() {
+        assert_eq!(tags("#می‌خواهم کتاب"), vec!["می‌خواهم"]);
+        assert_eq!(tags("#سلام\u{200c} دنیا"), vec!["سلام"]);
+        assert_eq!(
+            tags_all("#a #b #c #d #e #f #g"),
+            vec!["a", "b", "c", "d", "e", "f", "g"]
+        );
+        assert_eq!(tags("#a #b #c #d #e #f #g").len(), TAGS_DISPLAY_CAP);
     }
 
     #[test]

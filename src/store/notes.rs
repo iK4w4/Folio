@@ -4,7 +4,9 @@
 //! cannot resurrect a deleted note.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
@@ -14,7 +16,8 @@ use crate::model::names::{
     name_identity, sanitize_bare_md_name, stem_fitting,
 };
 use crate::model::notes::{
-    Note, collect_notes, moment_of, name_taken_in_dir, note_from_path, read_note_file,
+    Note, NoteMeta, collect_note_metas, collect_notes, moment_of, name_taken_in_dir,
+    note_from_path, read_note_file,
 };
 use crate::model::registries;
 use crate::model::time::Moment;
@@ -28,13 +31,25 @@ pub struct SaveOutcome {
     pub modified_at: String,
     pub modified: Moment,
     pub size_bytes: u64,
+    /// The previous version could not be kept in History, in
+    /// plain words, when that happened. The save itself landed.
+    pub revision_warning: Option<String>,
 }
 
 impl Store {
     /// The whole library, full bodies, newest created first.
     pub fn scan_notes(&self) -> Result<Vec<Note>> {
+        self.check_top_dirs()?;
         let pins = registries::read_pins(&self.pins_path());
         collect_notes(&self.notes_dir(), &pins)
+    }
+
+    /// Every note's listing facts without reading bodies: the
+    /// cheap scan for a large library.
+    pub fn scan_notes_metadata(&self) -> Result<Vec<NoteMeta>> {
+        self.check_top_dirs()?;
+        let pins = registries::read_pins(&self.pins_path());
+        collect_note_metas(&self.notes_dir(), &pins)
     }
 
     /// Create a note with a generated name in a folder (empty for
@@ -43,6 +58,7 @@ impl Store {
         if content.len() > MAX_CONTENT_BYTES {
             return Err(Error::new(Kind::TooLarge, "Note is too large to save."));
         }
+        self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let target_dir = self.resolve_folder_dir(folder)?;
         let canonical_folder = self.folder_label_of_dir(&target_dir);
@@ -86,7 +102,9 @@ impl Store {
     /// file no longer holds that content, the save is refused as a
     /// conflict unless `force` is set. The previous text is kept
     /// as a revision, a legacy-format original is kept byte for
-    /// byte, and the note's parked draft is cleared.
+    /// byte, and the note's parked draft is cleared only when
+    /// this save's text is the newest thing parked for the note
+    /// (a draft parked newer, from another window, survives).
     pub fn save_note(
         &self,
         folder: &str,
@@ -101,6 +119,7 @@ impl Store {
         if content.len() > MAX_CONTENT_BYTES {
             return Err(Error::new(Kind::TooLarge, "Note is too large to save."));
         }
+        self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let (path, folder_label) = self
             .locate_in_folder(folder, file_name)
@@ -124,10 +143,11 @@ impl Store {
                 format!("Could not read the current note ({error}); save cancelled."),
             ));
         }
+        let mut revision_warning = None;
         if current.needs_transcode
             && let Ok(raw_bytes) = fs::read(&path)
         {
-            self.snapshot_raw_bytes(&disk_name, &raw_bytes);
+            revision_warning = self.snapshot_raw_bytes(&disk_name, &raw_bytes);
         }
         if !force
             && let Some(expected) = base_hash
@@ -139,22 +159,54 @@ impl Store {
             ));
         }
         if current.content != content {
-            let force_snapshot = !self.history_has_entries(&disk_name);
-            self.snapshot_revision(&disk_name, &current.content, force_snapshot);
+            // Force past the merge window when there is no
+            // history yet, or when the text being overwritten is
+            // not the text the editor loaded (an outside change):
+            // that version exists nowhere else.
+            let outside_change =
+                base_hash.is_some_and(|expected| fnv1a_hex(current.content.as_bytes()) != expected);
+            let force_snapshot = !self.history_has_entries(&disk_name) || outside_change;
+            if let Some(warning) =
+                self.snapshot_revision(&disk_name, &current.content, force_snapshot)
+            {
+                revision_warning = Some(warning);
+            }
         }
         atomic::write_with_budget(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
         self.note_written(&path, content);
-        self.clear_draft_entry(&folder_label, &disk_name);
+        // The draft clear is hash-guarded: a draft parked newer
+        // than this save (another window typed after this one
+        // started) is the only copy of text this window never
+        // saw, and must survive the clear. The registry lock is
+        // already held by the save, so the guard reads the
+        // registry directly instead of through the public
+        // (locking) API, which would deadlock. Every draft for
+        // this note must hold exactly the saved text: equal hash
+        // means the draft-first park wrote these bytes, so
+        // clearing is safe; any other hash is newer or foreign
+        // text and stays.
+        let saved_hash = fnv1a_hex(content.as_bytes());
+        let drafts_for_note = registries::read_drafts(&self.drafts_registry_path());
+        let clearable = drafts_for_note
+            .iter()
+            .filter(|m| m.file_name == disk_name && m.folder == folder_label)
+            .all(|m| m.content_hash.is_empty() || m.content_hash == saved_hash);
+        if clearable {
+            self.clear_draft_entry(&folder_label, &disk_name);
+        } else {
+            self.log_line("a draft parked after this save was kept instead of cleared");
+        }
         self.mark_changed();
         let modified = fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .map(moment_of)
             .unwrap_or_else(|_| Moment::now());
         Ok(SaveOutcome {
-            content_hash: fnv1a_hex(content.as_bytes()),
+            content_hash: saved_hash,
             modified_at: modified.rfc3339(),
             modified,
             size_bytes: content.len() as u64,
+            revision_warning,
         })
     }
 
@@ -209,6 +261,7 @@ impl Store {
         if notes.len() > 500 {
             return Err(Error::internal("Too many notes in one batch."));
         }
+        self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let dest_dir = self.resolve_folder_dir(dest)?;
         if !dest_dir.exists() {
@@ -296,6 +349,7 @@ impl Store {
     /// Pin or unpin one note. Unpinning also drops a legacy bare
     /// entry, which would otherwise keep every copy pinned.
     pub fn toggle_pin(&self, folder: &str, file_name: &str, pinned: bool) -> Result<bool> {
+        self.check_top_dirs()?;
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
@@ -353,13 +407,27 @@ impl Store {
         {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
-        let dir = self.resolve_folder_dir(folder)?;
+        self.check_top_dirs()?;
         let _guard = self.lock_registry();
-        let path = dir.join(file_name);
+        // An unsafe folder cannot be resolved as a label; the
+        // note is found by its exact disk path and repaired into
+        // the root under a safe name, so it becomes saveable.
+        let (dir, path, folder_label) = match self.resolve_folder_dir(folder) {
+            Ok(dir) => {
+                let path = dir.join(file_name);
+                let label = self.folder_label_of_dir(&dir);
+                (dir, path, label)
+            }
+            Err(_) => {
+                let path = self
+                    .note_disk_path(folder, file_name)
+                    .ok_or_else(|| Error::new(Kind::NotFound, "Note not found."))?;
+                (self.notes_dir(), path, String::new())
+            }
+        };
         if !path.is_file() || crate::model::notes::is_symlink_path(&path) {
             return Err(Error::new(Kind::NotFound, "Note not found."));
         }
-        let folder_label = self.folder_label_of_dir(&dir);
         let pins = registries::read_pins(&self.pins_path());
         // Already safe and the copy a bare-name lookup resolves to:
         // nothing to repair. A safe duplicate still repairs.
@@ -373,6 +441,7 @@ impl Store {
             })
         });
         if is_safe_bare_md_name(file_name)
+            && crate::model::notes::is_safe_folder_label(folder)
             && !identity_twin
             && let Some((found, _)) = self.find_note_path(file_name)
             && found == path
@@ -391,7 +460,9 @@ impl Store {
         atomic::rename_with_retry_locked(&path, &dest).map_err(|cause| {
             Error::caused(Kind::Io, "cannot rename the note", cause).with_path(&path)
         })?;
+        self.transfer_pin(folder, file_name, &folder_label, &target_name);
         self.transfer_pin(&folder_label, file_name, &folder_label, &target_name);
+        self.retag_draft(folder, file_name, &folder_label, &target_name);
         self.retag_draft(&folder_label, file_name, &folder_label, &target_name);
         self.rename_history_dir(file_name, &target_name);
         self.note_removed(&path);
@@ -410,6 +481,7 @@ impl Store {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn export_path_for(dir: &Path, file_name: &str, content: &str) -> PathBuf {
         // A name is free only when nothing sits there; a file is
         // reused only when it is readable and holds exactly this
@@ -858,5 +930,67 @@ mod tests {
             moved[0].file_name
         );
         assert!(moved[0].load_error.is_none(), "{:?}", moved[0].load_error);
+    }
+}
+
+#[cfg(test)]
+mod lane_a_tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn unsafe_name_and_folder_are_read_only_with_repair() {
+        let scratch = Scratch::new("unsafe-read-only");
+        let store = Store::for_test(scratch.path());
+        fs::write(store.notes_dir().join("CON.md"), "reserved").unwrap();
+        fs::create_dir_all(store.notes_dir().join("Work.")).unwrap();
+        fs::write(
+            store.notes_dir().join("Work.").join("plan.md"),
+            "in bad folder",
+        )
+        .unwrap();
+        let notes = store.scan_notes().unwrap();
+        let con = notes.iter().find(|n| n.file_name == "CON.md").unwrap();
+        assert_eq!(con.load_error.as_deref(), Some("invalid_name"));
+        assert!(con.is_read_only() && con.repair_needed());
+        let plan = notes.iter().find(|n| n.file_name == "plan.md").unwrap();
+        assert_eq!(plan.load_error.as_deref(), Some("invalid_name"));
+        assert!(plan.is_read_only() && plan.repair_needed());
+        // Repair the name: saveable afterwards.
+        let repaired = store.repair_name("", "CON.md").unwrap();
+        assert!(repaired.load_error.is_none(), "{repaired:?}");
+        store
+            .save_note("", &repaired.file_name, "reserved edited", None, false)
+            .unwrap();
+        // Repair the folder: notes inside become saveable.
+        let new_folder = store.repair_folder("Work.").unwrap();
+        assert_ne!(new_folder, "Work.");
+        let notes = store.scan_notes().unwrap();
+        let plan = notes.iter().find(|n| n.file_name == "plan.md").unwrap();
+        assert!(plan.load_error.is_none(), "{plan:?}");
+        store
+            .save_note(&plan.folder, "plan.md", "edited", None, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_10mb_note_opens_edits_exports_and_backs_up() {
+        let scratch = Scratch::new("ten-mb-note");
+        let store = Store::for_test(scratch.path());
+        let body = "x".repeat(10 * 1024 * 1024);
+        fs::write(store.notes_dir().join("big.md"), &body).unwrap();
+        let notes = store.scan_notes().unwrap();
+        let big = notes.iter().find(|n| n.file_name == "big.md").unwrap();
+        assert!(big.load_error.is_none());
+        assert_eq!(big.content.len(), body.len());
+        let edited = format!("{body}y");
+        store.save_note("", "big.md", &edited, None, false).unwrap();
+        let exported = store.export_note("", "big.md").unwrap();
+        assert_eq!(fs::metadata(&exported).unwrap().len(), edited.len() as u64);
+        store.mark_changed();
+        assert!(store.flush_backup(None).unwrap());
+        let backup = fs::read_to_string(store.backup_path()).unwrap();
+        assert!(backup.contains("# Total Notes: 1"), "big note backed up");
+        assert!(store.backup_warning().is_none());
     }
 }

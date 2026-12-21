@@ -6,6 +6,9 @@
 //! same list. Backspace right after a marker deletes one markup
 //! level: checkbox first, then the list marker, then one quote level.
 //!
+//! Line endings: a CRLF note stays CRLF — breaks Enter inserts
+//! use the note's dominant ending, as the format engine does.
+//!
 //! The result is an [`Edit`] — replace `start..end` (byte offsets)
 //! with `insert`, caret at `caret` — instead of 1.1.0's whole new
 //! content. The edit is the exact common-prefix/suffix diff of the
@@ -205,6 +208,17 @@ fn clamp_boundary(text: &str, pos: usize) -> usize {
     pos
 }
 
+/// The note's dominant line ending, for breaks Enter inserts.
+fn dominant_eol(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.bytes().filter(|b| *b == b'\n').count();
+    if crlf > 0 && crlf * 2 >= lf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 /// Enter with the selection `start..end` (byte offsets). `None`
 /// means the plain newline should run.
 pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
@@ -218,7 +232,15 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
     if start < line_start {
         return None;
     }
-    let line = &text[line_start..line_end];
+    // The line's content without its break: a trailing \r belongs
+    // to the CRLF, never to the item text.
+    let content_end = if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let line = &text[line_start..content_end];
+    let eol = dominant_eol(text);
 
     if let Some(m) = match_list(line) {
         let indent = &line[..m.indent_end];
@@ -236,7 +258,7 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             && start >= line_start
         {
             let kept = format!("{indent}{quote}");
-            let new = format!("{}{kept}{}", &text[..line_start], &text[line_end..]);
+            let new = format!("{}{kept}{}", &text[..line_start], &text[content_end..]);
             return Some(edit_between(text, &new, line_start + kept.len()));
         }
         let ordered = parse_ordered(marker);
@@ -245,7 +267,7 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             None => marker.to_string(),
         };
         let continuation = format!(
-            "\n{indent}{quote}{next_marker} {}",
+            "{eol}{indent}{quote}{next_marker} {}",
             if m.checkbox { "[ ] " } else { "" }
         );
         let mut new = format!("{}{continuation}{}", &text[..start], &text[end..]);
@@ -326,10 +348,10 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             && caret >= line_start + full_end
             && start >= line_start
         {
-            let new = format!("{}{indent}{}", &text[..line_start], &text[line_end..]);
+            let new = format!("{}{indent}{}", &text[..line_start], &text[content_end..]);
             return Some(edit_between(text, &new, line_start + indent.len()));
         }
-        let continuation = format!("\n{indent}{}", "> ".repeat(levels));
+        let continuation = format!("{eol}{indent}{}", "> ".repeat(levels));
         let new = format!("{}{continuation}{}", &text[..start], &text[end..]);
         return Some(edit_between(text, &new, start + continuation.len()));
     }
@@ -552,5 +574,38 @@ mod tests {
         // A collapsed caret still exits.
         let text = "- ";
         assert!(enter(text, text.len(), text.len()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    fn entered(text: &str, caret: usize) -> (String, usize) {
+        let edit = enter(text, caret, caret).expect("continuation");
+        (edit.apply(text), edit.caret)
+    }
+
+    #[test]
+    fn crlf_notes_stay_crlf() {
+        let text = "- item one\r\n- item two\r\n";
+        let (out, _) = entered(text, 10);
+        assert_eq!(out, "- item one\r\n- \r\n- item two\r\n");
+        // Ordered renumbering in CRLF.
+        let text = "1. one\r\n2. two\r\n";
+        let (out, _) = entered(text, 6);
+        assert_eq!(out, "1. one\r\n2. \r\n3. two\r\n");
+        // Task continuation.
+        let (out, _) = entered("- [x] done\r\n", 10);
+        assert_eq!(out, "- [x] done\r\n- [ ] \r\n");
+        // Quote continuation.
+        let (out, _) = entered("> quoted\r\n", 8);
+        assert_eq!(out, "> quoted\r\n> \r\n");
+        // Exiting an empty item keeps the CRLF break.
+        let (out, _) = entered("- one\r\n- \r\n", 10);
+        assert_eq!(out, "- one\r\n\r\n");
+        // LF notes are unchanged.
+        let (out, _) = entered("- one\n- two\n", 5);
+        assert_eq!(out, "- one\n- \n- two\n");
     }
 }

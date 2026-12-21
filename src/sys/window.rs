@@ -76,6 +76,14 @@ pub trait Events {
 type Owner = Option<*mut dyn Events>;
 
 thread_local! {
+    /// The folder the window placement is remembered in, when this
+    /// exe is Folio.exe itself (see `sys::window_state`).
+    static PLACEMENT_FOLDER: RefCell<Option<std::path::PathBuf>> =
+        const { RefCell::new(None) };
+    /// The remembered placement was maximized: `show` honours it.
+    static PENDING_MAXIMIZED: Cell<bool> = const { Cell::new(false) };
+    /// When the placement was last written, for the move debounce.
+    static PLACEMENT_SAVED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static OWNER: Cell<Owner> = const { Cell::new(None) };
     /// Above zero while the owner is handling something.
     static BUSY: Cell<u32> = const { Cell::new(0) };
@@ -86,6 +94,13 @@ thread_local! {
     /// not shrink the minimum in points.
     static MIN_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static EXIT: Cell<i32> = const { Cell::new(0) };
+    /// The window has been destroyed: the loop ends after the
+    /// current dispatch, without waiting for WM_QUIT to be
+    /// retrieved. WM_QUIT is the lowest-priority message there
+    /// is; a queue that keeps receiving posted frame/timer/wake
+    /// messages can starve it, leaving a windowless process
+    /// spinning instead of exiting.
+    static DESTROYED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Keeps the owner attached for as long as it lives. On every way out, even
@@ -119,9 +134,25 @@ fn alone<R>(owner: *mut dyn Events, step: impl FnOnce(&mut dyn Events) -> R) -> 
     let events = unsafe { &mut *owner };
     BUSY.with(|busy| busy.set(1));
     let result = catch_unwind(AssertUnwindSafe(|| step(&mut *events))).ok();
+    // Parked delivery is bounded: a handler that keeps sending itself
+    // messages (a resize/frame/recovery cycle) must not turn this drain
+    // into the program's permanent loop. Once the window is destroyed,
+    // only WM_CLOSE is still delivered — it carries the final flush —
+    // and everything else parked behind it is dropped, because acting
+    // on a dead window (resize, focus, paint) is how a closed Folio
+    // kept working, and burning CPU, with no window on screen.
+    let mut delivered = 0usize;
     while let Some((hwnd, message, wparam, lparam)) =
         PARKED.with(|parked| parked.borrow_mut().pop_front())
     {
+        delivered += 1;
+        if delivered > 512 {
+            PARKED.with(|parked| parked.borrow_mut().clear());
+            break;
+        }
+        if DESTROYED.with(|destroyed| destroyed.get()) && message != WM_CLOSE {
+            continue;
+        }
         let _ = catch_unwind(AssertUnwindSafe(|| {
             events.message(Window(hwnd), message, wparam, lparam)
         }));
@@ -192,12 +223,42 @@ pub fn size(window: Window) -> PixelSize {
     }
 }
 
-/// Show the window without also bringing it to the front. Until this,
-/// nothing appears on screen.
+/// Show the window. Until this, nothing appears on screen.
 pub fn show(window: Window) {
+    crate::sys::timing::mark("window shown");
+    if PENDING_MAXIMIZED.with(|pending| pending.replace(false)) {
+        // The window was maximized when it last closed; reopen so.
+        // The normal rectangle it un-maximizes to is the remembered
+        // one, because the window was created at it.
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMAXIMIZED) };
+        return;
+    }
     // The way the person asked Folio to start (a shortcut set to open
     // maximized, say) is honoured, and the window takes the keyboard.
     let _ = unsafe { ShowWindow(window.0, SW_SHOWDEFAULT) };
+}
+
+/// Write the window's placement to the remembered folder, at most
+/// once per debounce unless `force` (closing). Best effort always:
+/// remembering where the window was must never fail the program.
+fn remember_placement(window: Window, force: bool) {
+    let folder = PLACEMENT_FOLDER.with(|folder| folder.borrow().clone());
+    let Some(folder) = folder else {
+        return;
+    };
+    if !force {
+        let now = std::time::Instant::now();
+        let recent = PLACEMENT_SAVED.with(|saved| {
+            saved
+                .get()
+                .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(5))
+        });
+        if recent {
+            return;
+        }
+        PLACEMENT_SAVED.with(|saved| saved.set(Some(now)));
+    }
+    crate::sys::window_state::capture_and_save(&folder, window);
 }
 
 /// Close the window for good. It says so to its owner, then goes away.
@@ -230,9 +291,16 @@ pub fn quit(code: i32) {
 
 /// Open the window and run the message loop until the window closes.
 pub fn run(options: &Options, events: &mut dyn Events) -> Result<i32> {
+    crate::sys::timing::mark("window run");
     register()?;
     EXIT.with(|exit| exit.set(0));
+    DESTROYED.with(|destroyed| destroyed.set(false));
     MIN_SIZE.with(|min| min.set((options.min_width, options.min_height)));
+    PLACEMENT_FOLDER.with(|folder| {
+        *folder.borrow_mut() = crate::sys::window_state::automatic_folder();
+    });
+    PENDING_MAXIMIZED.with(|pending| pending.set(false));
+    PLACEMENT_SAVED.with(|saved| saved.set(None));
     // The window opens on the screen the pointer is on, sized for
     // that screen's density — not the primary screen's.
     let units = dpi_of_cursor_screen();
@@ -257,6 +325,9 @@ pub fn run(options: &Options, events: &mut dyn Events) -> Result<i32> {
         }
         let _ = unsafe { TranslateMessage(&message) };
         unsafe { DispatchMessageW(&message) };
+        if DESTROYED.with(|destroyed| destroyed.get()) {
+            break;
+        }
         if HWND(message.hwnd.0) == window.0 || message.hwnd.0.is_null() {
             settle(window);
         }
@@ -298,7 +369,31 @@ fn register() -> Result<()> {
 
 fn open(options: &Options, dpi: u32) -> Result<Window> {
     let instance = unsafe { GetModuleHandleW(None) }?;
-    let place = first_place(scale(options.width, dpi), scale(options.height, dpi));
+    // The remembered place, validated against the screens that exist
+    // now, or the usual first place. The minimum size is in pixels
+    // at this screen's density.
+    let remembered = PLACEMENT_FOLDER
+        .with(|folder| folder.borrow().clone())
+        .and_then(|folder| {
+            crate::sys::window_state::load(
+                &folder,
+                dpi,
+                scale(options.min_width, dpi),
+                scale(options.min_height, dpi),
+            )
+        });
+    let place = match remembered {
+        Some(placement) => {
+            PENDING_MAXIMIZED.with(|pending| pending.set(placement.maximized));
+            RECT {
+                left: placement.left,
+                top: placement.top,
+                right: placement.left + placement.width,
+                bottom: placement.top + placement.height,
+            }
+        }
+        None => first_place(scale(options.width, dpi), scale(options.height, dpi)),
+    };
     let title = crate::sys::com::wide(options.title);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -563,7 +658,20 @@ unsafe extern "system" fn procedure(
             // The program paints everything itself; nothing is erased first.
             WM_ERASEBKGND => LRESULT(1),
             WM_NCACTIVATE => LRESULT(1),
+            WM_WINDOWPOSCHANGED => {
+                // Remember the new place, debounced, so a crash or a
+                // power cut still reopens near where the window was.
+                remember_placement(Window(hwnd), false);
+                match deliver(hwnd, message, wparam, lparam) {
+                    Some(answer) => answer,
+                    None => DefWindowProcW(hwnd, message, wparam, lparam),
+                }
+            }
             WM_DESTROY => {
+                DESTROYED.with(|destroyed| destroyed.set(true));
+                // The final place, written before the owner hears of
+                // the close and while the window still exists.
+                remember_placement(Window(hwnd), true);
                 deliver(hwnd, message, wparam, lparam);
                 let code = EXIT.with(|exit| exit.get());
                 PostQuitMessage(code);

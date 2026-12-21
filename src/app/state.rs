@@ -10,6 +10,7 @@ use crate::model::history::History;
 use crate::model::notes::{FolderInfo, Note};
 use crate::model::settings::Settings;
 use crate::textedit::buffer::Buffer;
+use crate::ui::core::{CardCache, FieldEdit, QuickCache};
 
 /// Which notes the list shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum Scope {
     NoFolder,
     Folder(String),
     Trash,
+    Archive,
 }
 
 impl Scope {
@@ -28,12 +30,18 @@ impl Scope {
             _ => None,
         }
     }
+    /// Trash and Archive are read-only places: notes there are opened
+    /// to look at, restored or unarchived, never edited in place.
+    pub fn read_only(&self) -> bool {
+        matches!(self, Scope::Trash | Scope::Archive)
+    }
     pub fn label(&self) -> String {
         match self {
             Scope::All => "All notes".into(),
             Scope::NoFolder => "No folder".into(),
             Scope::Folder(name) => name.clone(),
             Scope::Trash => "Trash".into(),
+            Scope::Archive => "Archive".into(),
         }
     }
 }
@@ -92,6 +100,9 @@ pub struct NoteSession {
     pub editor_scroll: f32,
     pub preview_scroll: f32,
     pub dirty_since: Option<Instant>,
+    /// When this note was last opened or edited: the eviction
+    /// order when clean sessions pass the cap.
+    pub last_used: Instant,
     pub needs_transcode: bool,
     pub load_error: Option<String>,
 }
@@ -107,6 +118,7 @@ impl NoteSession {
             editor_scroll: 0.0,
             preview_scroll: 0.0,
             dirty_since: None,
+            last_used: Instant::now(),
             needs_transcode: note.needs_transcode,
             load_error: note.load_error.clone(),
         }
@@ -116,6 +128,13 @@ impl NoteSession {
     }
     pub fn dirty(&self) -> bool {
         self.buffer.text() != self.saved_text
+    }
+}
+
+impl NoteSession {
+    /// Stamp the note as just used (opened, selected or typed in).
+    pub fn touch(&mut self) {
+        self.last_used = Instant::now();
     }
 }
 
@@ -151,6 +170,24 @@ pub enum ConfirmAction {
     RenameFolder { name: String },
     DraftConflict,
     RestoreBackup,
+    ResetSettings,
+}
+
+/// The exact words on a confirm dialog's confirm button: the act
+/// itself, never a bare CONFIRM that could mean anything. Type-to-
+/// confirm stays CONFIRM where the app asks for it; these buttons
+/// name what they do.
+pub fn confirm_button_label(action: &ConfirmAction) -> &'static str {
+    match action {
+        ConfirmAction::TrashNote { .. } => "Move to Trash",
+        ConfirmAction::DeleteForever { .. } => "Delete Forever",
+        ConfirmAction::EmptyTrash => "Empty Trash",
+        ConfirmAction::DeleteFolder { .. } => "Delete Folder",
+        ConfirmAction::RenameFolder { .. } => "Rename",
+        ConfirmAction::DraftConflict => "Restore",
+        ConfirmAction::RestoreBackup => "Restore",
+        ConfirmAction::ResetSettings => "Reset Settings",
+    }
 }
 
 /// A popup menu: where it stands, what it holds, what is highlighted.
@@ -197,6 +234,8 @@ pub enum MenuKind {
     EditorMore,
     EditorText,
     FolderPick,
+    /// Formatting tools that did not fit the toolbar row.
+    Toolbar,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,6 +266,15 @@ pub enum MenuAction {
     ReloadNote,
     OverwriteNote,
     SaveCopy,
+    ArchiveNote,
+    UnarchiveNote,
+    ExportHtml,
+    ImportFolder,
+    DailyNote,
+    Undo,
+    Redo,
+    Find,
+    ToolbarTool(usize),
 }
 
 /// A banner above the editor.
@@ -238,6 +286,9 @@ pub enum Banner {
         file_name: String,
         title: String,
         changed_on_disk: bool,
+        /// Recovered from an unregistered draft body: the note it
+        /// belonged to is unknown, so Restore makes a new note.
+        recovered_orphan: bool,
     },
     LoadFailed(String),
     SaveFailed {
@@ -248,11 +299,25 @@ pub enum Banner {
     },
 }
 
+/// An action a toast offers beside its words (Undo after trashing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToastAction {
+    UndoTrash { file_name: String },
+}
+
 /// The whole window's state.
 pub struct State {
     pub settings: Settings,
     pub notes: Vec<Note>,
     pub trash: Vec<Note>,
+    /// Archived notes (adapter-filled until the store archive API
+    /// lands; see `app::adapter`).
+    pub archive: Vec<Note>,
+    /// Bumped whenever the note pools change, so per-frame work keys
+    /// on one number instead of hashing every note.
+    pub notes_revision: u64,
+    /// Notes with no folder, counted on change, not per frame.
+    pub root_count: usize,
     pub folders: Vec<FolderInfo>,
     pub scope: Scope,
     pub sort: Sort,
@@ -275,6 +340,7 @@ pub struct State {
     pub replace_text: String,
     pub find_current: usize,
     pub toast: Option<(String, Instant)>,
+    pub toast_action: Option<ToastAction>,
     pub settings_dirty_since: Option<Instant>,
     pub list_error: Option<String>,
     pub versions_list: Vec<(String, String, String)>,
@@ -286,6 +352,20 @@ pub struct State {
     /// Cached visible-note order for its key: searching cloned
     /// every note body and re-ran the search on every frame.
     pub visible_cache: std::cell::RefCell<Option<(u64, Vec<usize>)>>,
+    /// Card title/preview/tags/snippet per note revision.
+    pub card_cache: std::cell::RefCell<CardCache>,
+    /// Quick-switcher ranking per (query, notes revision).
+    pub quick_cache: std::cell::RefCell<QuickCache>,
+    /// Caret/selection of each one-line field.
+    pub search_edit: FieldEdit,
+    pub find_edit: FieldEdit,
+    pub replace_edit: FieldEdit,
+    pub folder_edit: FieldEdit,
+    pub confirm_edit: FieldEdit,
+    pub quick_edit: FieldEdit,
+    /// Last selected-note index: (folder, name, index, in trash pool),
+    /// validated before use so a stale index can never pick wrong.
+    pub selected_index: std::cell::RefCell<Option<(String, String, usize, u8)>>,
 }
 
 impl State {
@@ -294,6 +374,9 @@ impl State {
             settings,
             notes: Vec::new(),
             trash: Vec::new(),
+            archive: Vec::new(),
+            notes_revision: 0,
+            root_count: 0,
             folders: Vec::new(),
             scope: Scope::All,
             sort: Sort::Created,
@@ -315,6 +398,7 @@ impl State {
             replace_text: String::new(),
             find_current: 0,
             toast: None,
+            toast_action: None,
             settings_dirty_since: None,
             list_error: None,
             versions_list: Vec::new(),
@@ -322,6 +406,15 @@ impl State {
             pending_draft: None,
             settings_corrupt: false,
             visible_cache: std::cell::RefCell::new(None),
+            card_cache: std::cell::RefCell::new(CardCache::default()),
+            quick_cache: std::cell::RefCell::new(QuickCache::default()),
+            search_edit: FieldEdit::default(),
+            find_edit: FieldEdit::default(),
+            replace_edit: FieldEdit::default(),
+            folder_edit: FieldEdit::default(),
+            confirm_edit: FieldEdit::default(),
+            quick_edit: FieldEdit::default(),
+            selected_index: std::cell::RefCell::new(None),
         }
     }
 
@@ -329,20 +422,56 @@ impl State {
         &self.settings.view_mode
     }
 
+    /// The pool the current scope lists.
+    pub fn pool(&self) -> &[Note] {
+        match self.scope {
+            Scope::Trash => &self.trash,
+            Scope::Archive => &self.archive,
+            _ => &self.notes,
+        }
+    }
+
+    /// The pools changed: bump the revision every cache keys on, and
+    /// recount what the drawer shows.
+    pub fn notes_changed(&mut self) {
+        self.notes_revision = self.notes_revision.wrapping_add(1);
+        self.root_count = self.notes.iter().filter(|n| n.folder.is_empty()).count();
+        *self.selected_index.borrow_mut() = None;
+    }
+
     pub fn selected_note(&self) -> Option<&Note> {
         let (folder, name) = self.selected.as_ref()?;
-        let pool = if self.scope == Scope::Trash {
-            &self.trash
-        } else {
-            &self.notes
+        let pool = self.pool();
+        let pool_id = match self.scope {
+            Scope::Trash => 1u8,
+            Scope::Archive => 2u8,
+            _ => 0u8,
         };
-        pool.iter()
-            .find(|n| &n.folder == folder && &n.file_name == name)
-            .or_else(|| {
-                self.notes
-                    .iter()
-                    .find(|n| &n.folder == folder && &n.file_name == name)
-            })
+        // The cached index is checked against the note itself before
+        // it is trusted; a miss falls back to the scan and re-caches.
+        if let Some((f, n, index, id)) = self.selected_index.borrow().as_ref()
+            && f == folder
+            && n == name
+            && *id == pool_id
+            && let Some(note) = pool.get(*index)
+            && &note.folder == folder
+            && &note.file_name == name
+        {
+            return Some(note);
+        }
+        let found = pool
+            .iter()
+            .position(|n| &n.folder == folder && &n.file_name == name)
+            .map(|index| {
+                *self.selected_index.borrow_mut() =
+                    Some((folder.clone(), name.clone(), index, pool_id));
+                &pool[index]
+            });
+        found.or_else(|| {
+            self.notes
+                .iter()
+                .find(|n| &n.folder == folder && &n.file_name == name)
+        })
     }
 
     /// The open note's editing session, read only.
@@ -358,6 +487,14 @@ impl State {
 
     pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
+        self.toast_action = None;
+    }
+
+    /// A toast with an Undo button beside its words. It stays longer
+    /// than a plain toast so there is time to reach it.
+    pub fn toast_undo_trash(&mut self, text: impl Into<String>, file_name: String) {
+        self.toast = Some((text.into(), Instant::now()));
+        self.toast_action = Some(ToastAction::UndoTrash { file_name });
     }
 }
 
@@ -377,7 +514,7 @@ pub const BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "Ctrl + O",
-        what: "Quick switcher — jump to a note",
+        what: "Quick switcher — jump to a note (type > for commands)",
         group: "EVERYWHERE",
     },
     Binding {
@@ -403,6 +540,21 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "Ctrl + Shift + T",
         what: "Restore the most recently trashed note",
+        group: "EVERYWHERE",
+    },
+    Binding {
+        keys: "Ctrl + ,",
+        what: "Preferences",
+        group: "EVERYWHERE",
+    },
+    Binding {
+        keys: "Ctrl + Shift + D",
+        what: "Daily note — today's note, named by its date",
+        group: "EVERYWHERE",
+    },
+    Binding {
+        keys: "Tab / Shift + Tab",
+        what: "Move through search, folders, scopes, list and command bar",
         group: "EVERYWHERE",
     },
     Binding {

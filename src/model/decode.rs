@@ -168,6 +168,26 @@ fn is_arabic_letter(c: char) -> bool {
             | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
+/// The bounded sample legacy scoring runs on: head, middle and
+/// tail, so a long ASCII header cannot hide the legacy body and
+/// a multi-megabyte file costs the same as a small one on every
+/// scan. 64 KiB total.
+const SCORE_SAMPLE_BYTES: usize = 64 * 1024;
+
+fn score_sample(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() <= SCORE_SAMPLE_BYTES {
+        return bytes.to_vec();
+    }
+    let head = SCORE_SAMPLE_BYTES / 2;
+    let quarter = SCORE_SAMPLE_BYTES / 4;
+    let mid = bytes.len() / 2 - quarter / 2;
+    let mut sample = Vec::with_capacity(SCORE_SAMPLE_BYTES);
+    sample.extend_from_slice(&bytes[..head]);
+    sample.extend_from_slice(&bytes[mid..mid + quarter]);
+    sample.extend_from_slice(&bytes[bytes.len() - quarter..]);
+    sample
+}
+
 /// Does this file hold a real share of Arabic-script text? Read as
 /// windows-1256, Arabic words are runs of high bytes that decode
 /// to Arabic letters. A Western accented letter also decodes to an
@@ -209,13 +229,17 @@ fn has_arabic_share(bytes: &[u8]) -> bool {
     }
     // The longest run of consecutive bytes that decode, under
     // 1256, to Arabic letters.
+    // One decode per byte value, not per byte of the file.
+    let mut arabic_byte = [false; 256];
+    for (value, slot) in arabic_byte.iter_mut().enumerate() {
+        let single = [value as u8];
+        let (decoded, _, errors) = encoding_rs::WINDOWS_1256.decode(&single);
+        *slot = !errors && decoded.chars().next().is_some_and(is_arabic_letter);
+    }
     let mut run = 0usize;
     let mut longest = 0usize;
     for &byte in bytes {
-        let single = [byte];
-        let (decoded, _, errors) = encoding_rs::WINDOWS_1256.decode(&single);
-        let arabic_byte = !errors && decoded.chars().next().is_some_and(is_arabic_letter);
-        if arabic_byte {
+        if arabic_byte[byte as usize] {
             run += 1;
             longest = longest.max(run);
         } else {
@@ -305,6 +329,32 @@ fn score(candidate: &Candidate, bytes: &[u8]) -> f64 {
 }
 
 fn choose_legacy_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    let sample = score_sample(bytes);
+    // Repeated scans of an unchanged legacy note reuse the
+    // choice: keyed by the sample's hash and length, capped so
+    // the cache itself cannot grow without bound.
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CHOICES: RefCell<HashMap<(u64, usize), &'static encoding_rs::Encoding>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (crate::model::fnv::fnv1a(&sample), bytes.len());
+    if let Some(known) = CHOICES.with(|cache| cache.borrow().get(&key).copied()) {
+        return known;
+    }
+    let chosen = choose_legacy_encoding_uncached(&sample);
+    CHOICES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, chosen);
+    });
+    chosen
+}
+
+fn choose_legacy_encoding_uncached(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     if has_arabic_share(bytes) {
         return encoding_rs::WINDOWS_1256;
     }
@@ -467,6 +517,31 @@ mod tests {
         round_trip(
             encoding_rs::WINDOWS_1257,
             "Labdien kā jums klājas Rīgā šodien ir saulains laiks un mēs ejam pastaigā",
+        );
+    }
+}
+
+#[cfg(test)]
+mod lane_a_tests {
+    use super::*;
+
+    #[test]
+    fn large_legacy_note_decodes_by_sample() {
+        // 4 MiB of legacy Persian: scoring is bounded to a
+        // sample, the decode itself is whole and exact.
+        let sentence = "سلام دنيا امروز هوا خوب است ";
+        let (unit, _, had_errors) = encoding_rs::WINDOWS_1256.encode(sentence);
+        assert!(!had_errors);
+        let mut bytes = Vec::new();
+        while bytes.len() < 4 * 1024 * 1024 {
+            bytes.extend_from_slice(&unit);
+        }
+        let (decoded, needs_transcode) = decode_note_bytes(&bytes);
+        assert!(needs_transcode);
+        assert!(decoded.starts_with(sentence));
+        assert_eq!(
+            decoded.chars().count(),
+            sentence.chars().count() * (bytes.len() / unit.len())
         );
     }
 }

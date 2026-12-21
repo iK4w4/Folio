@@ -1,5 +1,6 @@
 //! The resource file `build.rs` embeds in Folio.exe: the icon in every size
-//! the `.ico` holds, and the version block Explorer shows under Properties.
+//! the `.ico` holds, the version block Explorer shows under Properties, and
+//! the application manifest Windows reads before the program starts.
 //!
 //! Written here instead of with a resource compiler, so the build needs
 //! nothing but Cargo and a linker. Tested by `tests/resources.rs`.
@@ -32,6 +33,14 @@ pub fn resource_file(input: &Input<'_>) -> Result<Vec<u8>, String> {
         Kind::Version,
         1,
         &version_info(input.version, input.debug),
+    );
+    // Id 1 is CREATEPROCESS_MANIFEST_RESOURCE_ID, the one Windows
+    // looks for when the process starts.
+    push(
+        &mut out,
+        Kind::Manifest,
+        1,
+        manifest(input.version).as_bytes(),
     );
     pad(&mut out);
     Ok(out)
@@ -159,6 +168,64 @@ fn version_info(version: &str, debug: bool) -> Vec<u8> {
     )
 }
 
+/// `RT_MANIFEST`: what Windows must know before Folio's first line runs.
+///
+/// - `longPathAware`: paths past 260 characters work where the system
+///   allows them (the manifest opt-in is required as well as the
+///   system setting). Notes live in nested folders beside the exe, so
+///   a deep install plus a long title reaches the old limit.
+/// - `dpiAwareness` PerMonitorV2, with the older `dpiAware` spelling
+///   for the same thing: the manifest is the documented place, and it
+///   covers the moment before `SetProcessDpiAwarenessContext` runs.
+///   The runtime call asks for the same awareness and already treats
+///   "already set" as success, so the two never fight.
+/// - `supportedOS` for Windows 10 and 11 (one GUID covers both): no
+///   compatibility shims, and version answers tell the truth.
+/// - `asInvoker`: never ask for elevation; Folio writes beside itself.
+/// - Common-Controls 6: the system dialogs Folio does show (message
+///   boxes) get the current Windows look instead of the 1990s one.
+pub fn manifest(version: &str) -> String {
+    let [major, minor, build, revision] = version_numbers(version);
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n",
+            "  <assemblyIdentity version=\"{major}.{minor}.{build}.{revision}\" name=\"iK4w4.Folio\" />\n",
+            "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v2\">\n",
+            "    <security>\n",
+            "      <requestedPrivileges>\n",
+            "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\" />\n",
+            "      </requestedPrivileges>\n",
+            "    </security>\n",
+            "  </trustInfo>\n",
+            "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\n",
+            "    <application>\n",
+            "      <supportedOS Id=\"{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}\" />\n",
+            "    </application>\n",
+            "  </compatibility>\n",
+            "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n",
+            "    <windowsSettings>\n",
+            "      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n",
+            "      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n",
+            "      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n",
+            "    </windowsSettings>\n",
+            "  </application>\n",
+            "  <dependency>\n",
+            "    <dependentAssembly>\n",
+            "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" ",
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" ",
+            "publicKeyToken=\"6595b64144ccf1df\" language=\"*\" />\n",
+            "    </dependentAssembly>\n",
+            "  </dependency>\n",
+            "</assembly>\n",
+        ),
+        major = major,
+        minor = minor,
+        build = build,
+        revision = revision,
+    )
+}
+
 /// The four numbers of a version: `2.1.3-rc.1` is `2, 1, 3, 0`.
 fn version_numbers(version: &str) -> [u16; 4] {
     let plain = version.split(['-', '+']).next().unwrap_or(version);
@@ -224,12 +291,13 @@ fn pad(out: &mut Vec<u8>) {
     }
 }
 
-/// The three resource kinds Folio embeds, by their Windows numbers.
+/// The resource kinds Folio embeds, by their Windows numbers.
 #[derive(Clone, Copy)]
 enum Kind {
     Icon,
     GroupIcon,
     Version,
+    Manifest,
 }
 
 impl Kind {
@@ -238,6 +306,7 @@ impl Kind {
             Self::Icon => 3,
             Self::GroupIcon => 14,
             Self::Version => 16,
+            Self::Manifest => 24, // RT_MANIFEST
         }
     }
 
@@ -247,6 +316,7 @@ impl Kind {
             Self::Icon => 0x1010,      // movable, discardable
             Self::GroupIcon => 0x1030, // movable, pure, discardable
             Self::Version => 0x0030,   // pure
+            Self::Manifest => 0x1030,  // movable, pure, discardable
         }
     }
 }

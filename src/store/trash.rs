@@ -18,9 +18,28 @@ use crate::model::registries::{self, TrashEntry};
 use crate::model::time::Moment;
 use crate::store::Store;
 
+/// Delete a file even when it is read-only: clear the flag
+/// first (permanent delete is the one destroy the user asked
+/// for by name).
+fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if let Ok(meta) = fs::metadata(path) {
+                let mut permissions = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+            fs::remove_file(path).map_err(|_| first)
+        }
+    }
+}
+
 impl Store {
     /// Move one note to Trash. Returns false when it is not there.
     pub fn delete_note(&self, folder: &str, file_name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
@@ -87,9 +106,25 @@ impl Store {
                 .into_owned(),
             folder: folder.to_string(),
             trashed_at: Moment::now().rfc3339(),
+            original_name: if had_collision {
+                file_name.to_string()
+            } else {
+                String::new()
+            },
         });
         if let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries) {
-            let _ = atomic::rename_with_retry_locked(&dest, path);
+            if let Err(rollback) = atomic::rename_with_retry_locked(&dest, path) {
+                // Neither the file nor its record moved back: the
+                // note sits in Trash without a folder record.
+                // Said in the log, where it is at least findable.
+                self.log_line(&format!(
+                    "the note could not be moved back out of Trash ({}) after its Trash record failed ({}); it is in {} under the name {}",
+                    rollback,
+                    cause.message,
+                    trash_dir.display(),
+                    dest.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
             return Err(cause);
         }
         Ok(())
@@ -163,6 +198,7 @@ impl Store {
     /// Bring a trashed note back to the folder it came from. A
     /// live note of the same name anywhere refuses the restore.
     pub fn restore_note(&self, file_name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
@@ -172,10 +208,10 @@ impl Store {
             return Ok(false);
         }
         let mut entries = self.read_trash_entries();
-        let folder = entries
+        let (folder, original_name) = entries
             .iter()
             .find(|entry| entry.file_name == file_name)
-            .map(|entry| entry.folder.clone())
+            .map(|entry| (entry.folder.clone(), entry.original_name.clone()))
             .unwrap_or_default();
         // The recorded folder is hand-editable: an invalid one
         // lands the note in the root rather than losing it.
@@ -187,17 +223,36 @@ impl Store {
                 Error::caused(Kind::Io, "cannot create the folder", cause).with_path(&dest_dir)
             })?;
         }
-        if self.find_note_path(file_name).is_some() {
+        // A collision-suffixed trash name restores under its
+        // original name when that is free IN THE DESTINATION
+        // FOLDER, so history, drafts and pins keyed by the
+        // original reattach. The same name in a different
+        // folder is a different note and must not block this.
+        let restore_name = if !original_name.is_empty()
+            && original_name != file_name
+            && is_safe_bare_md_name(&original_name)
+            && !dest_dir.join(&original_name).exists()
+        {
+            original_name
+        } else {
+            file_name.to_string()
+        };
+        if dest_dir.join(&restore_name).exists() {
             return Err(Error::new(
                 Kind::NameExists,
                 "A note with that name already exists.",
             ));
         }
-        let dest = dest_dir.join(file_name);
+        let dest = dest_dir.join(&restore_name);
         atomic::rename_with_retry_locked(&src, &dest).map_err(|cause| {
             Error::caused(Kind::Io, "cannot restore the note", cause).with_path(&src)
         })?;
         self.note_written(&dest, &read_note_file(&dest).content);
+        if restore_name != file_name {
+            self.transfer_pin(&folder, file_name, &folder, &restore_name);
+            self.retag_draft(&folder, file_name, &folder, &restore_name);
+            self.rename_history_dir(file_name, &restore_name);
+        }
         entries.retain(|entry| entry.file_name != file_name);
         // The note is restored; a failed registry write must not
         // report it as failed. The stale entry is harmless.
@@ -214,13 +269,14 @@ impl Store {
     /// Destroy one trashed note for good. Its pin, history and
     /// drafts go too, unless a live note carries the same name.
     pub fn delete_permanent(&self, file_name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
         }
         let _guard = self.lock_registry();
         let path = self.trash_dir().join(file_name);
         if path.is_file() && !is_symlink_path(&path) {
-            fs::remove_file(&path).map_err(|cause| {
+            remove_file_force(&path).map_err(|cause| {
                 Error::caused(Kind::Io, "cannot delete the note", cause).with_path(&path)
             })?;
             let mut entries = self.read_trash_entries();
@@ -241,6 +297,7 @@ impl Store {
     /// Destroy every trashed note. Returns how many went; files
     /// that could not be deleted are reported after the rest.
     pub fn empty_trash(&self) -> Result<usize> {
+        self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let dir = self.trash_dir();
         let mut emptied: Vec<String> = Vec::new();
@@ -252,7 +309,7 @@ impl Store {
                     continue;
                 }
                 if path.is_file() && has_md_extension(&path) {
-                    if fs::remove_file(&path).is_ok() {
+                    if remove_file_force(&path).is_ok() {
                         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                             emptied.push(name.to_string());
                         }
@@ -320,6 +377,7 @@ mod tests {
             file_name: file_name.to_string(),
             folder: String::new(),
             trashed_at: Moment::now().rfc3339(),
+            original_name: String::new(),
         });
         registries::write_trash(&store.trash_registry_path(), &entries).unwrap();
         let src = store.notes_dir().join(file_name);
@@ -349,6 +407,7 @@ mod tests {
             file_name: file_name.to_string(),
             folder: folder.to_string(),
             trashed_at: Moment::now().rfc3339(),
+            original_name: String::new(),
         });
         registries::write_trash(&store.trash_registry_path(), &entries).unwrap();
         let src = store.notes_dir().join(file_name);

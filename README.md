@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-3.0_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-3.6_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -57,10 +57,16 @@ download.
 | **Undo** | Undo and redo survive autosave; saving never resets the stack |
 | **Folders** | Real subfolders under `Notes/`. Drag a note onto a folder to move it |
 | **Note actions** | Pin, move, duplicate, export, and trash from the note's right-click menu |
-| **Search and sort** | Search over title and body with phrases, exclusions, and typo tolerance; sort by Created, Newest, Oldest, or A–Z |
-| **Quick switcher** | Ctrl+O jumps to any note by part of its title or folder name |
+| **Search and sort** | Search over title and body with phrases, exclusions, and typo tolerance, plus `tag:`, `folder:`, `after:` and `before:` filters; sort by Created, Newest, Oldest, or A–Z. Persian and Arabic spelling variants match each other |
+| **Quick switcher and commands** | Ctrl+O jumps to any note by part of its title or folder name, or runs a command by name |
+| **Archive** | Archive a note to put it out of the list without deleting it. Archived notes are plain files in `Notes/Archive/` |
+| **Daily note** | One command opens today's note, named by its date, or creates it |
+| **Import** | Import a folder of `.md` and `.txt` files as notes. Duplicates are skipped and existing notes are never overwritten |
+| **Pictures** | Paste a screenshot or drop a picture file onto the window; it is kept in `Notes/assets/` and linked in the note. Drop a `.md` or `.txt` file to import it |
 | **Find and replace** | In the editor's find bar, with the same matching as search |
 | **Previous versions** | Every note keeps earlier versions of itself, restorable from the note's menu |
+| **HTML export** | Export one note or the whole collection as standalone HTML files in `Exports/` |
+| **Settings** | Export your settings to a file, import them on another copy, or reset them to the defaults. The previous settings are kept, so an import or reset can be undone |
 | **Crash recovery** | Work in progress is kept on disk as you type and offered back after a crash or power cut |
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
 | **Text encodings** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters and convert to UTF-8 when saved |
@@ -69,7 +75,7 @@ download.
 | **Motion** | Dialogs, menus, cards, and panes fade and slide in. Follows the Windows "Show animations" setting |
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Right-to-left text** | Persian, Arabic, and Hebrew notes shape and edit correctly, including mixed-direction lines |
-| **Single instance** | Opening Folio again focuses the running window instead of a second copy |
+| **One copy per folder** | Opening Folio again from the same folder focuses the running window. Two portable copies in different folders can run at the same time, each with its own notes |
 | **Offline** | No account, no cloud, no tracking, no network calls |
 
 ## Where your data lives
@@ -79,6 +85,8 @@ Everything sits next to the exe:
 ```
 Folio.exe
 Notes/            your notes, plain .md files (folders are subfolders)
+Notes/Archive/    archived notes, plain .md files like the rest
+Notes/assets/     pictures pasted or dropped into notes
 settings.json     theme, palette, zoom, font
 settings.previous.json  the previous settings, restored if a save is cut off
 pins.json         pinned notes
@@ -93,6 +101,7 @@ All Notes.txt     the whole collection, as one backup file
 All Notes.previous.txt  the previous backup, kept in case the newest is lost
 folio.log         written only when something goes wrong
 folio.log.old     the previous log, kept when a new one starts
+folio-window.txt  window size and position, restored on the next start
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
@@ -114,7 +123,7 @@ previous copy protect against a bad save or a deleted note, not
 against losing the folder or the disk. Keep a second copy somewhere
 else.
 
-Each note is capped at 4 MB of text.
+Each note is capped at 32 MB of text. A larger file is shown read-only and left untouched.
 
 ## Build from source
 

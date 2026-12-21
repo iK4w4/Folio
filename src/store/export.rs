@@ -14,13 +14,174 @@ use crate::model::notes::{list_note_names, list_trash_names, read_note_file};
 use crate::model::registries::read_text_lossy;
 use crate::store::Store;
 
-impl Store {
-    fn readable_note_content(&self, folder: &str, file_name: &str) -> Result<(String, String)> {
-        if !is_safe_bare_md_name(file_name) {
-            return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
+/// An export file format for one note or all notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Text,
+    Html,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "md",
+            ExportFormat::Text => "txt",
+            ExportFormat::Html => "html",
         }
-        let (path, _) = self
-            .locate_in_folder(folder, file_name)
+    }
+}
+
+/// One note an export-all run did not export, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSkip {
+    pub folder: String,
+    pub file_name: String,
+    pub reason: String,
+}
+
+/// The outcome of an export-all run: every note is either in
+/// `exported` or named in `skipped`, never silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportReport {
+    pub dir: PathBuf,
+    pub exported: Vec<PathBuf>,
+    pub skipped: Vec<ExportSkip>,
+}
+
+impl ExportReport {
+    pub fn summary(&self) -> String {
+        let mut message = format!(
+            "{} note{} exported to {}",
+            self.exported.len(),
+            if self.exported.len() == 1 { "" } else { "s" },
+            self.dir.display()
+        );
+        if !self.skipped.is_empty() {
+            let names: Vec<String> = self
+                .skipped
+                .iter()
+                .take(5)
+                .map(|skip| skip.file_name.clone())
+                .collect();
+            message.push_str(&format!(
+                " ({} skipped: {}{})",
+                self.skipped.len(),
+                names.join(", "),
+                if self.skipped.len() > 5 { ", …" } else { "" }
+            ));
+        }
+        message
+    }
+}
+
+/// Which backup a manual copy came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupCopySource {
+    /// Regenerated from the current library for this copy.
+    Regenerated,
+    /// The existing newest backup, verified.
+    Current,
+    /// The previous generation, because the newest was corrupt
+    /// or regeneration was refused.
+    Previous,
+}
+
+/// A manual backup copy and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupCopyReport {
+    pub path: PathBuf,
+    pub source: BackupCopySource,
+    pub message: String,
+}
+
+impl Store {
+    /// The export file name for a note in a format: sanitised
+    /// stem plus the format extension.
+    fn export_file_name(file_name: &str, format: ExportFormat) -> String {
+        let stem = crate::model::names::md_stem(file_name);
+        let safe = crate::model::names::sanitize_bare_md_name(&format!("{stem}.md"));
+        format!(
+            "{}.{}",
+            crate::model::names::md_stem(&safe),
+            format.extension()
+        )
+    }
+
+    /// The bytes an export of this content holds.
+    fn export_bytes(_file_name: &str, content: &str, format: ExportFormat) -> Vec<u8> {
+        match format {
+            ExportFormat::Markdown | ExportFormat::Text => content.as_bytes().to_vec(),
+            ExportFormat::Html => crate::store::html::render_note_html(
+                &crate::model::display::title(content),
+                content,
+            )
+            .into_bytes(),
+        }
+    }
+
+    /// A free export path in `dir` for this name and content: a
+    /// file already holding exactly these bytes is reused, a
+    /// different or read-only file is never overwritten.
+    fn free_export_path(dir: &Path, file_name: &str, bytes: &[u8]) -> PathBuf {
+        let reusable = |candidate: &Path| {
+            candidate.is_file()
+                && !crate::model::notes::is_symlink_path(candidate)
+                && fs::metadata(candidate).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+                && fs::read(candidate).is_ok_and(|existing| existing == bytes)
+        };
+        let candidate = dir.join(file_name);
+        if candidate.symlink_metadata().is_err() || reusable(&candidate) {
+            return candidate;
+        }
+        let (stem, extension) = match file_name.rsplit_once('.') {
+            Some((stem, extension)) => (stem, extension),
+            None => (file_name, ""),
+        };
+        let mut n = 1u32;
+        loop {
+            let name = if extension.is_empty() {
+                format!("{stem}_{n}")
+            } else {
+                format!("{stem}_{n}.{extension}")
+            };
+            let candidate = dir.join(name);
+            if candidate.symlink_metadata().is_err() || reusable(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn write_export(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let dest = Self::free_export_path(dir, file_name, bytes);
+        if dest.is_file()
+            && fs::metadata(&dest).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+            && fs::read(&dest).is_ok_and(|existing| existing == bytes)
+        {
+            return Ok(dest);
+        }
+        atomic::write(&dest, bytes)?;
+        Ok(dest)
+    }
+
+    /// Export one note in a format into a directory. An
+    /// over-cap note exports by streaming copy of its raw file
+    /// (Markdown/Text), so size never makes a note unexportable;
+    /// HTML needs the text, so an over-cap note refuses there.
+    fn export_one_to(
+        &self,
+        folder: &str,
+        file_name: &str,
+        dir: &Path,
+        format: ExportFormat,
+    ) -> Result<PathBuf> {
+        let path = self
+            .note_disk_path(folder, file_name)
+            .or_else(|| {
+                self.locate_in_folder(folder, file_name)
+                    .map(|(path, _)| path)
+            })
             .ok_or_else(|| Error::new(Kind::NotFound, "Note not found."))?;
         let disk_name = path
             .file_name()
@@ -29,7 +190,24 @@ impl Store {
             .to_string();
         let read = read_note_file(&path);
         if read.load_error.as_deref() == Some("too_large") {
-            return Err(Error::new(Kind::TooLarge, "Note is too large to export."));
+            if format == ExportFormat::Html {
+                return Err(Error::new(
+                    Kind::TooLarge,
+                    "This note is too large to export as HTML. Export it as Markdown instead.",
+                ));
+            }
+            let export_name = Self::export_file_name(&disk_name, format);
+            // Free name by existence: comparing bytes would mean
+            // reading the whole oversize file.
+            let mut dest = dir.join(&export_name);
+            let mut n = 1u32;
+            while dest.symlink_metadata().is_ok() {
+                let stem = crate::model::names::md_stem(&export_name);
+                dest = dir.join(format!("{stem}_{n}.{}", format.extension()));
+                n += 1;
+            }
+            atomic::copy_atomic(&path, &dest, atomic::RENAME_BUDGET_FULL_MS)?;
+            return Ok(dest);
         }
         if let Some(error) = &read.load_error {
             return Err(Error::new(
@@ -37,117 +215,207 @@ impl Store {
                 format!("Could not read the note ({error}); export cancelled."),
             ));
         }
-        Ok((disk_name, read.content))
+        let bytes = Self::export_bytes(&disk_name, &read.content, format);
+        Self::write_export(dir, &Self::export_file_name(&disk_name, format), &bytes)
     }
 
     /// Export one note into `Exports/` under a free name; a file
     /// already holding exactly this content is reused.
     pub fn export_note(&self, folder: &str, file_name: &str) -> Result<PathBuf> {
-        let _guard = self.lock_registry();
-        let (disk_name, content) = self.readable_note_content(folder, file_name)?;
-        let dest = Self::export_path_for(&self.exports_dir(), &disk_name, &content);
-        atomic::write(&dest, content.as_bytes())?;
-        Ok(dest)
+        self.export_note_as(folder, file_name, ExportFormat::Markdown)
     }
 
-    /// Write one note into the Downloads folder under a free name
-    /// Folio writes the file itself and says where.
+    /// Export one note in a format into `Exports/`.
+    pub fn export_note_as(
+        &self,
+        folder: &str,
+        file_name: &str,
+        format: ExportFormat,
+    ) -> Result<PathBuf> {
+        self.check_top_dirs()?;
+        let _guard = self.lock_registry();
+        let dir = self.exports_dir();
+        self.export_one_to(folder, file_name, &dir, format)
+    }
+
+    /// Write one note into the Downloads folder under a free
+    /// name. Folio writes the file itself and says where.
     pub fn download_note(
         &self,
         folder: &str,
         file_name: &str,
         downloads: &Path,
     ) -> Result<PathBuf> {
+        self.download_note_as(folder, file_name, downloads, ExportFormat::Markdown)
+    }
+
+    /// Write one note in a format into a folder under a free name.
+    pub fn download_note_as(
+        &self,
+        folder: &str,
+        file_name: &str,
+        downloads: &Path,
+        format: ExportFormat,
+    ) -> Result<PathBuf> {
+        if crate::model::notes::is_symlink_path(downloads) {
+            return Err(Error::new(
+                Kind::InvalidName,
+                "The download folder is a link. Choose the real folder instead.",
+            )
+            .with_path(downloads));
+        }
         let _guard = self.lock_registry();
-        let (disk_name, content) = self.readable_note_content(folder, file_name)?;
         if !downloads.exists() {
             fs::create_dir_all(downloads).map_err(|cause| {
                 Error::caused(Kind::Io, "cannot create the Downloads folder", cause)
                     .with_path(downloads)
             })?;
         }
-        let dest = Self::export_path_for(downloads, &disk_name, &content);
-        atomic::write(&dest, content.as_bytes())?;
-        Ok(dest)
+        self.export_one_to(folder, file_name, downloads, format)
     }
 
-    /// Export every readable note into `Exports/`.
-    pub fn export_all(&self) -> Result<String> {
-        // Scan first, then lock for the writes, so a large library
-        // does not park every other change behind the scan.
+    /// Export every note into `Exports/` in a format, with a
+    /// full report. Duplicate-name and invalid-name notes
+    /// export under disambiguated/sanitised names, over-cap
+    /// notes by raw copy (Markdown/Text); only unreadable
+    /// notes skip, and they are named in the report. The
+    /// registry lock is not held for the run: the scan is the
+    /// snapshot, and an export lock serialises export runs.
+    pub fn export_all_as(&self, format: ExportFormat) -> Result<ExportReport> {
+        self.check_top_dirs()?;
         let notes = self.scan_notes()?;
-        let _guard = self.lock_registry();
+        let _export = self
+            .export_lock
+            .lock()
+            .unwrap_or_else(|taken| taken.into_inner());
         let dir = self.exports_dir();
-        let mut count = 0usize;
-        let mut failures = 0usize;
+        let mut report = ExportReport {
+            dir: dir.clone(),
+            exported: Vec::new(),
+            skipped: Vec::new(),
+        };
         for note in &notes {
-            if note.load_error.is_some() || note.content.len() > MAX_CONTENT_BYTES {
-                failures += 1;
+            if note.load_error.as_deref() == Some("unreadable") {
+                report.skipped.push(ExportSkip {
+                    folder: note.folder.clone(),
+                    file_name: note.file_name.clone(),
+                    reason: "could not be read".to_string(),
+                });
                 continue;
             }
-            let dest = Self::export_path_for(&dir, &note.file_name, &note.content);
-            if atomic::write(&dest, note.content.as_bytes()).is_ok() {
-                count += 1;
+            let result = if note.load_error.as_deref() == Some("too_large") {
+                self.export_one_to(&note.folder, &note.file_name, &dir, format)
             } else {
-                failures += 1;
+                let bytes = Self::export_bytes(&note.file_name, &note.content, format);
+                Self::write_export(
+                    &dir,
+                    &Self::export_file_name(&note.file_name, format),
+                    &bytes,
+                )
+            };
+            match result {
+                Ok(dest) => report.exported.push(dest),
+                Err(cause) => report.skipped.push(ExportSkip {
+                    folder: note.folder.clone(),
+                    file_name: note.file_name.clone(),
+                    reason: cause.message,
+                }),
             }
         }
-        let suffix = if failures > 0 {
-            format!(" ({failures} failed)")
-        } else {
-            String::new()
-        };
-        Ok(format!(
-            "{} note{} exported to {}{}",
-            count,
-            if count == 1 { "" } else { "s" },
-            dir.display(),
-            suffix
-        ))
+        Ok(report)
     }
 
-    /// Where a backup copy goes: `Documents/Folio/All Notes.txt`
-    /// when a Documents folder is given and can be made, else
-    /// `Exports/`.
-    fn backup_copy_dest(&self, documents: Option<&Path>) -> PathBuf {
+    /// Export every readable note into `Exports/`, with the
+    /// summary message naming anything skipped.
+    pub fn export_all(&self) -> Result<String> {
+        Ok(self.export_all_as(ExportFormat::Markdown)?.summary())
+    }
+
+    /// Where a backup copy goes: `Documents/Folio/` when a
+    /// Documents folder is given and usable (never through a
+    /// link), else `Exports/`. The file name is freed against
+    /// different existing content, so a user's own file there
+    /// is never clobbered.
+    fn backup_copy_dir(&self, documents: Option<&Path>) -> PathBuf {
         if let Some(documents) = documents {
             let dir = documents.join("Folio");
-            if fs::create_dir_all(&dir).is_ok() {
-                return dir.join("All Notes.txt");
+            let usable = !crate::model::notes::is_symlink_path(&dir)
+                && (dir.is_dir() || fs::create_dir_all(&dir).is_ok());
+            if usable && !crate::model::notes::is_symlink_path(&dir) {
+                return dir;
             }
         }
-        self.exports_dir().join("All Notes.txt")
+        self.exports_dir()
     }
 
-    /// Save a copy of the backup outside the data folder. The
-    /// backup is regenerated first when missing; when regeneration
-    /// is refused, the previous generation is copied instead.
-    pub fn save_backup_copy(&self, documents: Option<&Path>) -> Result<PathBuf> {
+    /// Save a copy of the backup outside the data folder, with
+    /// a report of where it came from. The backup is
+    /// regenerated first so the copy is current; when
+    /// regeneration is refused, the verified current backup is
+    /// copied, or the previous generation when the newest is
+    /// corrupt. A corrupt backup is never copied as success.
+    pub fn save_backup_copy_report(&self, documents: Option<&Path>) -> Result<BackupCopyReport> {
+        self.check_top_dirs()?;
         let _backup = self.lock_backup();
         let src = self.backup_path();
-        if !src.is_file() {
-            let tally_at_scan = self.tally_snapshot();
-            let notes = self.scan_notes()?;
-            if let Err(cause) = self.rewrite_backup_locked(&notes, tally_at_scan, documents) {
-                let previous = self.previous_backup_path();
-                if !previous.is_file() {
+        let previous = self.previous_backup_path();
+        let tally_at_scan = self.tally_snapshot();
+        let notes = self.scan_notes()?;
+        let (chosen, source) = match self.rewrite_backup_locked(&notes, tally_at_scan, documents) {
+            Ok(_) => (src.clone(), BackupCopySource::Regenerated),
+            Err(cause) => {
+                let main_ok = src.is_file()
+                    && read_text_lossy(&src)
+                        .is_some_and(|text| backup::integrity(&text) != Integrity::Invalid);
+                if main_ok {
+                    self.log_line(
+                        "export_backup: regeneration was refused; copying the current verified backup",
+                    );
+                    (src.clone(), BackupCopySource::Current)
+                } else if previous.is_file()
+                    && read_text_lossy(&previous)
+                        .is_some_and(|text| backup::integrity(&text) != Integrity::Invalid)
+                {
+                    self.log_line(
+                        "export_backup: the newest backup is unusable; copying the previous generation",
+                    );
+                    (previous.clone(), BackupCopySource::Previous)
+                } else {
                     return Err(cause);
                 }
-                self.log_line(
-                    "export_backup: regeneration was refused; exporting the previous backup generation instead",
-                );
-                // Copied byte for byte: a lossy read would
-                // rewrite any byte that is not valid UTF-8.
-                let content = fs::read(&previous)?;
-                let dest = self.backup_copy_dest(documents);
-                atomic::write(&dest, &content)?;
-                return Ok(dest);
             }
+        };
+        let dir = self.backup_copy_dir(documents);
+        // Free name against different content; identical reused.
+        let chosen_bytes = fs::read(&chosen)?;
+        let dest = Self::free_export_path(&dir, "All Notes.txt", &chosen_bytes);
+        if !(dest.is_file() && fs::read(&dest).is_ok_and(|existing| existing == chosen_bytes)) {
+            atomic::copy_atomic(&chosen, &dest, atomic::RENAME_BUDGET_FULL_MS)?;
         }
-        let content = fs::read(&src)?;
-        let dest = self.backup_copy_dest(documents);
-        atomic::write(&dest, &content)?;
-        Ok(dest)
+        let message = match source {
+            BackupCopySource::Regenerated => {
+                format!("Backup saved to {}", dest.display())
+            }
+            BackupCopySource::Current => format!(
+                "The backup could not be regenerated, so the current verified backup was copied to {}",
+                dest.display()
+            ),
+            BackupCopySource::Previous => format!(
+                "The newest backup was unusable, so the previous backup was copied to {}",
+                dest.display()
+            ),
+        };
+        Ok(BackupCopyReport {
+            path: dest,
+            source,
+            message,
+        })
+    }
+
+    /// Save a copy of the backup outside the data folder. See
+    /// [`Store::save_backup_copy_report`].
+    pub fn save_backup_copy(&self, documents: Option<&Path>) -> Result<PathBuf> {
+        Ok(self.save_backup_copy_report(documents)?.path)
     }
 
     /// Restore missing notes from the backup, falling back to the
@@ -156,6 +424,7 @@ impl Store {
     /// overwritten and a trashed note is never resurrected. The
     /// message is 1.1.0's, word for word.
     pub fn restore_backup(&self) -> Result<String> {
+        self.check_top_dirs()?;
         let _registry = self.lock_registry();
         let _backup = self.lock_backup();
         let main_path = self.backup_path();
@@ -307,7 +576,7 @@ mod tests {
     use crate::model::scratch::Scratch;
     use crate::model::time::Moment;
 
-    fn make_note(file_name: &str, content: &str) -> Note {
+    pub(super) fn make_note(file_name: &str, content: &str) -> Note {
         Note {
             folder: String::new(),
             file_name: file_name.to_string(),
@@ -579,13 +848,23 @@ mod tests {
                 .rewrite_backup(&[], store.tally_snapshot(), None)
                 .is_err()
         );
-        store
-            .rewrite_backup(&[], store.tally_snapshot(), None)
-            .unwrap();
+        // Healing never accepts an empty scan over a non-empty
+        // floor, however often it repeats: the last good backup
+        // is never replaced by nothing.
+        for _ in 0..3 {
+            assert!(
+                store
+                    .rewrite_backup(&[], store.tally_snapshot(), None)
+                    .is_err()
+            );
+        }
         assert_eq!(
             backup::total_notes(&fs::read_to_string(store.backup_path()).unwrap()),
-            Some(0)
+            Some(1)
         );
+        // The healed shrink kept an extra generation and warned.
+        assert!(scratch.path().join("All Notes.before-heal.txt").is_file());
+        assert!(store.backup_warning().is_some());
     }
 
     #[test]
@@ -728,5 +1007,93 @@ mod tests {
             after_first,
             "the same backup must not tally its skipped entry twice"
         );
+    }
+}
+
+#[cfg(test)]
+mod lane_a_tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn tampered_header_count_cannot_disable_the_guard_floor() {
+        let scratch = Scratch::new("backup-tamper-count");
+        let store = Store::for_test(scratch.path());
+        let a = super::tests::make_note("tampera.md", "a body");
+        let b = super::tests::make_note("tamperb.md", "b body");
+        store
+            .rewrite_backup(&[a.clone(), b], store.tally_snapshot(), None)
+            .unwrap();
+        // Edit the header count to 0; entries and trailer intact.
+        let text = fs::read_to_string(store.backup_path()).unwrap();
+        let tampered = text.replacen("# Total Notes: 2", "# Total Notes: 0", 1);
+        assert_eq!(backup::authenticated_count(&tampered), Some(2));
+        fs::write(store.backup_path(), &tampered).unwrap();
+        // A one-note scan is still refused against the real floor.
+        assert!(
+            store
+                .rewrite_backup(std::slice::from_ref(&a), store.tally_snapshot(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn backup_copy_verifies_and_never_clobbers() {
+        let scratch = Scratch::new("backup-copy-verify");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "copy me").unwrap();
+        let documents = scratch.path().join("Documents");
+        let folio_dir = documents.join("Folio");
+        fs::create_dir_all(&folio_dir).unwrap();
+        // A user's own file at the destination name.
+        fs::write(folio_dir.join("All Notes.txt"), "my own file").unwrap();
+        let report = store.save_backup_copy_report(Some(&documents)).unwrap();
+        assert_eq!(report.source, BackupCopySource::Regenerated);
+        assert_ne!(report.path, folio_dir.join("All Notes.txt"));
+        assert_eq!(
+            fs::read_to_string(folio_dir.join("All Notes.txt")).unwrap(),
+            "my own file",
+            "destination never clobbered"
+        );
+        assert!(
+            fs::read_to_string(&report.path)
+                .unwrap()
+                .contains("copy me")
+        );
+        let _ = note;
+    }
+
+    #[test]
+    fn export_all_reports_duplicates_and_formats() {
+        let scratch = Scratch::new("export-all-report");
+        let store = Store::for_test(scratch.path());
+        fs::create_dir_all(store.notes_dir().join("Work")).unwrap();
+        fs::write(store.notes_dir().join("dup.md"), "root dup").unwrap();
+        fs::write(store.notes_dir().join("Work").join("dup.md"), "folder dup").unwrap();
+        fs::write(store.notes_dir().join("CON.md"), "reserved export").unwrap();
+        let report = store.export_all_as(ExportFormat::Markdown).unwrap();
+        assert_eq!(report.exported.len(), 3, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        let bodies: Vec<String> = report
+            .exported
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(bodies.iter().any(|b| b == "root dup"));
+        assert!(bodies.iter().any(|b| b == "folder dup"));
+        assert!(bodies.iter().any(|b| b == "reserved export"));
+        // HTML and text formats land with their extensions.
+        let html = store.export_all_as(ExportFormat::Html).unwrap();
+        assert_eq!(html.exported.len(), 3);
+        assert!(
+            html.exported
+                .iter()
+                .all(|path| path.extension().is_some_and(|e| e == "html"))
+        );
+        let one = store
+            .export_note_as("Work", "dup.md", ExportFormat::Text)
+            .unwrap();
+        assert_eq!(one.extension().unwrap(), "txt");
+        assert_eq!(fs::read_to_string(&one).unwrap(), "folder dup");
     }
 }

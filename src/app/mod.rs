@@ -3,6 +3,7 @@
 //! change to the data goes through `actions`.
 
 pub mod actions;
+pub mod adapter;
 pub mod dialogs;
 pub mod draw;
 pub mod editor;
@@ -40,9 +41,12 @@ use crate::model::theme::{self, Theme};
 use crate::store::Store;
 use crate::sys::blur::Frost;
 use crate::sys::gfx::{Gfx, Surface, SwapChain};
+use crate::sys::pure::{DropKind, RecoveryBudget};
 use crate::sys::text::Text;
 use crate::sys::window::{self, Events, Options, Window};
-use crate::sys::{clipboard, ime, pool, shell, single_instance, spell, watcher};
+use crate::sys::{
+    assets, clipboard, dialog, drop, gfx, ime, pool, shell, single_instance, spell, timing, watcher,
+};
 use crate::ui::geom::{Point, Rect};
 use crate::ui::icons::IconSet;
 use crate::ui::layout::{FocusVisible, Scroll, Slider, SliderKey};
@@ -89,7 +93,17 @@ impl Picture {
 pub fn load_preview_image(state: &State, src: &str) -> Option<Picture> {
     let bytes = if let Some(rest) = src.strip_prefix("data:") {
         let (_, encoded) = rest.split_once(',')?;
-        decode_base64(encoded)?
+        // Encoded-size cap before decoding: base64 grows bytes by
+        // a third, so a string past the cap scaled cannot decode
+        // to a picture Folio would keep.
+        if encoded.len() > crate::sys::pure::MAX_ENCODED_IMAGE_BYTES / 3 * 4 + 4 {
+            return None;
+        }
+        let decoded = decode_base64(encoded)?;
+        if !crate::sys::pure::encoded_image_within_cap(decoded.len()) {
+            return None;
+        }
+        decoded
     } else if src.contains("://") {
         return None;
     } else {
@@ -134,9 +148,22 @@ pub fn load_preview_image(state: &State, src: &str) -> Option<Picture> {
         if !canonical.starts_with(&notes_root) {
             return None;
         }
-        std::fs::read(&canonical).ok()?
+        // Encoded-size cap before the read, so a giant file in
+        // Notes/ is refused by its metadata, never read whole.
+        let size = std::fs::metadata(&canonical).ok()?.len();
+        if size > crate::sys::pure::MAX_ENCODED_IMAGE_BYTES as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&canonical).ok()?;
+        if !crate::sys::pure::encoded_image_within_cap(bytes.len()) {
+            return None;
+        }
+        bytes
     };
-    let (width, height, pixels) = crate::sys::image::decode(&bytes)?;
+    // Preview pictures are shown at most a pane wide: decode a
+    // thumbnail (longest side capped) instead of the full picture,
+    // so a 60-megapixel photo costs a thumbnail, not 240 MB.
+    let (width, height, pixels) = crate::sys::image::decode_thumbnail(&bytes)?;
     // The bitmap needs the drawing device; the app hands it over through a
     // thread-local set at frame start, because the preview cache lives
     // inside the draw.
@@ -200,17 +227,35 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| folder.to_path_buf());
-    // One Folio at a time: a second launch hands its note file to the first.
-    let _guard = match single_instance::claim() {
-        Some(guard) => Some(guard),
-        None => {
-            single_instance::send_to_first(&args, &cwd);
+    // One Folio per data folder: a second launch from this folder
+    // hands its note file to the first; a copy in another folder
+    // claims its own mutex and runs beside it.
+    let _guard = match single_instance::claim_for_folder(folder) {
+        single_instance::Claim::First(guard) => guard,
+        single_instance::Claim::AlreadyRunning => {
+            if !single_instance::send_to_first_in(folder, &args, &cwd) {
+                dialog::message(
+                    None,
+                    "Folio",
+                    &format!(
+                        "Folio is already open from this folder, but it did not answer:\n\n{}\n\nBring that Folio to the front, or close it and start Folio again. Nothing was opened.",
+                        folder.display()
+                    ),
+                    true,
+                );
+            }
             return Ok(());
+        }
+        single_instance::Claim::Failed(reason) => {
+            return Err(crate::error::Error::internal(format!(
+                "could not claim the single instance for this folder: {reason}"
+            )));
         }
     };
     crate::sys::com::init()?;
     window::sharp_on_every_screen()?;
     let store = Arc::new(Store::open(folder.to_path_buf(), log.clone())?);
+    timing::mark("store open");
     let (settings, recovered, settings_corrupt) = match store.load_settings() {
         Ok((settings, recovered)) => (settings, recovered, false),
         Err(_) => (crate::model::settings::Settings::default(), false, true),
@@ -234,9 +279,22 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
         };
         actions.refresh();
     }
+    timing::mark("notes scanned");
+    // Saved sort and scope, now that folders are known.
+    adapter::load_view_prefs(&mut state);
+    {
+        let mut actions = actions::Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+    }
     let problems = store.health();
     if !problems.is_empty() {
         state.banners.push(Banner::Health(problems));
+    }
+    if let Some(warning) = store.backup_warning() {
+        state.banners.push(Banner::Health(vec![warning]));
     }
     for draft in store.drafts() {
         let changed_on_disk = state
@@ -250,6 +308,7 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
             file_name: draft.file_name,
             title,
             changed_on_disk,
+            recovered_orphan: draft.recovered_orphan,
         });
     }
     let options = Options {
@@ -261,7 +320,18 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
     };
     let mut app = App::new(log.clone(), folder.to_path_buf(), store, state);
     app.launch_args = args.into_iter().map(|arg| (arg, cwd.clone())).collect();
-    window::run(&options, &mut app).map(|_code| ())
+    match window::run(&options, &mut app) {
+        Ok(_code) => {
+            // The loop ended without close() exiting first (a
+            // GetMessage error, say): flush once more, then end
+            // the process here rather than dropping the app, whose
+            // pool join waits unboundedly for a worker job. Close
+            // means gone, on every path out of the loop.
+            app.flush_current();
+            std::process::exit(0);
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What a background job handed back.
@@ -272,6 +342,10 @@ enum Done {
     /// Restoring from the backup: its message is a sentence, not a
     /// path, and the note list must be re-read when it lands.
     RestoreBackup(std::result::Result<String, String>),
+    /// A folder import: its toast sentence, and the list must be
+    /// re-read when it lands, success or failure alike (a failed
+    /// import may still have brought some notes in).
+    Import(std::result::Result<String, String>),
 }
 
 /// A slider being dragged: the act, and the track geometry captured at
@@ -493,7 +567,41 @@ struct App {
     backup_retry_at: Option<Instant>,
     backup_due: Instant,
     launch_args: Vec<(String, PathBuf)>,
-    closing: bool,
+    /// Closing has begun: no frame is asked for, drawn, or ticked
+    /// after this, so nothing keeps the process alive past the
+    /// window. A Cell because `ask_frame` only holds `&self`.
+    closing: std::cell::Cell<bool>,
+    /// The main-window Tab stop, when keyboard focus is on a control
+    /// (the ring hugs exactly this hit's rect).
+    tab_current: Option<Hit>,
+    /// A danger confirm just opened: focus Cancel on first frame,
+    /// so a bare Enter can never delete forever.
+    focus_cancel_pending: bool,
+    /// Tooltip hover timer and the hit it is timing.
+    tooltip_timer: crate::ui::core::TooltipTimer,
+    tooltip_hit: Option<Hit>,
+    tooltip_shown: bool,
+    tooltip_epoch: Instant,
+    /// Bounded graphics-device recovery (see `recover_device`).
+    recovery: RecoveryBudget,
+    /// Monotonic clock for the recovery budget.
+    recovery_epoch: Instant,
+    /// The device-loss message has been shown for this streak, so
+    /// a dead device does not stack message boxes frame by frame.
+    device_lost_told: bool,
+    /// The first frame has presented (timing mark, once).
+    first_frame_done: bool,
+    /// The last backup warning shown, so it is said once per
+    /// distinct warning, not after every backup.
+    shown_backup_warning: Option<String>,
+    /// A present failure has been logged for this streak. Logging
+    /// every failed frame writes folio.log inside the watched
+    /// folder, which wakes the watcher, which rescans and redraws,
+    /// which fails and logs again — a self-feeding CPU loop.
+    present_error_logged: bool,
+    /// When the watcher last caused a rescan, for coalescing a
+    /// burst of folder changes into at most one rescan per 250 ms.
+    last_reconcile: Option<Instant>,
 }
 
 impl App {
@@ -566,7 +674,20 @@ impl App {
             backup_retry_at: None,
             backup_due: Instant::now() + Duration::from_secs(5),
             launch_args: Vec::new(),
-            closing: false,
+            closing: std::cell::Cell::new(false),
+            tab_current: None,
+            focus_cancel_pending: false,
+            tooltip_timer: crate::ui::core::TooltipTimer::default(),
+            tooltip_hit: None,
+            tooltip_shown: false,
+            tooltip_epoch: Instant::now(),
+            recovery: RecoveryBudget::new(),
+            recovery_epoch: Instant::now(),
+            device_lost_told: false,
+            first_frame_done: false,
+            shown_backup_warning: None,
+            present_error_logged: false,
+            last_reconcile: None,
         }
     }
 
@@ -576,11 +697,19 @@ impl App {
 
     fn refresh_theme(&mut self) {
         self.theme = derive_theme(&self.state.settings);
+        // Run styles carry theme colours; cached preview layouts and
+        // labels would keep the old palette's link/muted colours.
+        self.cache.block_layouts.clear();
+        self.cache.labels.clear();
+        self.layouts.clear();
     }
 
     /// Ask for one frame. Asks that arrive before it is drawn share it, so
     /// a burst of pointer moves draws once, not once per move.
     fn ask_frame(&self) {
+        if self.closing.get() {
+            return;
+        }
         if let Some(window) = self.window {
             if !self.frame_pending.replace(true) {
                 window::post(window, window::FRAME);
@@ -607,12 +736,18 @@ impl App {
 
     fn mark_edited(&mut self) {
         self.last_edit = Some(Instant::now());
+        self.cache.last_edit = Some(Instant::now());
         self.spell_dirty_since = Some(Instant::now());
         // The text just changed, so the squiggles describe a revision
         // that no longer exists. Clear them now; the recheck 400 ms
         // later draws the new ones.
         self.spell_ranges.clear();
         self.caret_since = Instant::now();
+        if let Some((folder, name)) = &self.state.selected {
+            if let Some(session) = self.state.sessions.get_mut(&format!("{folder}\n{name}")) {
+                session.touch();
+            }
+        }
         self.ask_frame();
     }
 
@@ -622,6 +757,10 @@ impl App {
         if self.state.dialog.is_none() {
             self.focus_before_dialog = Some(self.state.focus);
         }
+        self.focus_cancel_pending = matches!(
+            &dialog,
+            Dialog::Confirm(confirm) if confirm.danger
+        );
         self.state.dialog = Some(dialog);
         self.state.dialog_scroll = 0.0;
         self.dlg_focus = None;
@@ -675,6 +814,7 @@ impl Events for App {
             );
         })
         .ok();
+        drop::accept_files(window);
         unsafe {
             SetTimer(Some(window.0), 1, 100, None);
         }
@@ -695,6 +835,16 @@ impl Events for App {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
+        // Closing has begun: nothing acts on the dying window any
+        // more. A parked WM_SIZE must not start device recovery, a
+        // parked WM_KILLFOCUS must not flush again, a late handover
+        // must not reopen notes — each of those is work (and CPU)
+        // after the person closed Folio. WM_CLOSE still runs, once,
+        // because it carries the final flush; close() itself guards
+        // against running twice.
+        if self.closing.get() && message != WM_CLOSE {
+            return Some(LRESULT(0));
+        }
         // Pointer and keyboard input can change hover, press or text
         // anywhere, so each asks for one frame (shared by the burst).
         if matches!(
@@ -715,13 +865,24 @@ impl Events for App {
             self.ask_frame();
         }
         match message {
+            message if message == drop::DROP_MESSAGE => {
+                let dropped = drop::parse(lparam);
+                self.handle_drop(dropped);
+                self.ask_frame();
+                Some(LRESULT(0))
+            }
             WM_SIZE => {
+                let mut lost = false;
                 if let (Some(gfx), Some(chain)) = (&self.gfx, &mut self.chain) {
                     if let Err(error) = chain.resize(gfx, window::size(window)) {
+                        lost = gfx::is_device_lost(&error) || gfx.is_lost();
                         self.log.error(&error.into());
                     }
                 }
                 self.surface = None;
+                if lost {
+                    self.recover_device(window);
+                }
                 self.ask_frame();
                 Some(LRESULT(0))
             }
@@ -898,7 +1059,7 @@ impl Events for App {
     /// Every message so far is handled: draw once if anything asked for a
     /// frame. An idle window (timer ticks, nothing changing) draws nothing.
     fn settled(&mut self, window: Window) {
-        if self.frame_pending.get() {
+        if !self.closing.get() && self.frame_pending.get() {
             self.draw_frame(window);
         }
     }
@@ -923,20 +1084,55 @@ impl App {
     }
 
     fn close(&mut self, window: Window) {
-        if self.closing {
+        if self.closing.get() {
             return;
         }
-        self.closing = true;
+        self.closing.set(true);
+        self.frame_pending.set(false);
+        // Both timers die first: no heartbeat or animation frame
+        // may land while the close flushes, or after the window
+        // is gone.
+        unsafe {
+            let _ = KillTimer(Some(window.0), 1);
+            let _ = KillTimer(Some(window.0), ANIMATION_TIMER);
+        }
+        self.animating = false;
         // Everything typed is saved before the window goes away.
         self.actions().flush_current();
-        if self.settings_dirty_since.is_some() && !self.state.settings_corrupt {
+        adapter::save_view_prefs(&mut self.state);
+        if !self.state.settings_corrupt {
             let _ = self.store.save_settings(&self.state.settings);
         }
-        let _ = self.store.flush_backup(shell::documents_dir().as_deref());
+        // A backup already writing on the pool holds the backup
+        // lock; waiting for it here would keep the window (and the
+        // process) alive for as long as that write takes. Its
+        // staged, atomic write is safe to leave to the exit below:
+        // it either renamed into place or left a temp the next
+        // start sweeps. Only flush here when no backup is in flight.
+        if self.backup_job.is_none() {
+            let _ = self.store.flush_backup(shell::documents_dir().as_deref());
+        }
         if let Some(watcher) = self.watcher.take() {
-            watcher.stop();
+            // Signal and detach, never join: joining waits on a
+            // kernel drain (GetOverlappedResult after CancelIoEx)
+            // with no timeout, and a watcher that cannot leave must
+            // not keep a closed Folio alive.
+            watcher.detach();
         }
         window::destroy(window);
+        window::quit(0);
+        // Exit outright. Everything the person typed, the settings
+        // and (when none was in flight) the backup are already
+        // flushed above, and every file write in Folio is staged
+        // and renamed atomically, so no torn file can result. What
+        // remains after this point in a normal return — joining
+        // the pool worker, releasing graphics COM objects, the
+        // message loop retrieving WM_QUIT behind parked messages —
+        // is exactly the teardown that left a windowless Folio
+        // burning CPU in Task Manager after close, twice, on a
+        // real machine. Close must mean the process ends, promptly
+        // and unconditionally; it must not depend on any of that.
+        std::process::exit(0);
     }
 
     fn flush_current(&mut self) {
@@ -946,35 +1142,65 @@ impl App {
     /// Files changed outside Folio: reload the list, keep unsaved text,
     /// adopt disk text where the editor is clean.
     fn reconcile(&mut self) {
-        let before: Vec<(String, String, String)> = self
+        // HashMap both sides: the old nested scan was O(n^2) in the
+        // library size on every external change.
+        let before: HashMap<(String, String), String> = self
             .state
             .notes
             .iter()
             .map(|n| {
                 (
-                    n.folder.clone(),
-                    n.file_name.clone(),
+                    (n.folder.clone(), n.file_name.clone()),
                     n.content_hash.clone(),
                 )
             })
             .collect();
         self.actions().refresh();
-        for (folder, name, hash) in before {
-            let changed = self
+        let after: HashMap<(&str, &str), &str> = self
+            .state
+            .notes
+            .iter()
+            .map(|n| {
+                (
+                    (n.folder.as_str(), n.file_name.as_str()),
+                    n.content_hash.as_str(),
+                )
+            })
+            .collect();
+        let changed: Vec<(String, String)> = before
+            .into_iter()
+            .filter(|((folder, name), hash)| {
+                after
+                    .get(&(folder.as_str(), name.as_str()))
+                    .is_some_and(|now| *now != hash)
+            })
+            .map(|((folder, name), _)| (folder, name))
+            .collect();
+        for (folder, name) in changed {
+            let key = format!("{folder}\n{name}");
+            let dirty = self.state.sessions.get(&key).is_some_and(|s| s.dirty());
+            if !dirty {
+                self.actions().adopt_disk_text(&folder, &name);
+            } else if self
                 .state
-                .notes
-                .iter()
-                .find(|n| n.folder == folder && n.file_name == name)
-                .is_some_and(|n| n.content_hash != hash);
-            if changed {
-                let dirty = self
-                    .state
-                    .sessions
-                    .get(&format!("{folder}\n{name}"))
-                    .is_some_and(|s| s.dirty());
-                if !dirty {
-                    self.actions().adopt_disk_text(&folder, &name);
-                }
+                .sessions
+                .get(&key)
+                .is_some_and(|s| s.save == SaveState::Conflict)
+            {
+                // The save already reported the conflict and the
+                // footer says "Not saved — file changed"; saying
+                // it again on every external change would nag.
+            } else if let Some(session) = self.state.sessions.get_mut(&key) {
+                // Unsaved text plus an outside change: the next
+                // save is refused as a conflict, so say it now,
+                // in plain words, instead of letting the person
+                // find out from a failure banner.
+                session.save = SaveState::Conflict;
+                let title = crate::model::display::title(&session.saved_text);
+                let message = format!(
+                    "“{title}” changed on disk while you had unsaved text in it. Your text is kept; Reload from Disk or Overwrite File decides what lands."
+                );
+                self.toast(message);
             }
         }
     }
@@ -982,6 +1208,9 @@ impl App {
     /// The 100 ms heartbeat: autosave, settings, search, spelling, backup,
     /// watcher, toast and the caret blink.
     fn tick(&mut self, _window: Window) {
+        if self.closing.get() {
+            return;
+        }
         let now = Instant::now();
         let mut redraw = false;
         if let Some(since) = self.last_edit {
@@ -994,6 +1223,7 @@ impl App {
         if let Some(since) = self.settings_dirty_since {
             if now.duration_since(since) >= Duration::from_millis(400) {
                 self.settings_dirty_since = None;
+                adapter::save_view_prefs(&mut self.state);
                 if self.state.settings_corrupt {
                     self.toast(
                         "Settings are not being saved: the settings file could not be read.",
@@ -1023,8 +1253,22 @@ impl App {
             .watch_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            self.reconcile();
-            redraw = true;
+            // Coalesce bursts: Folio's own writes (log, settings,
+            // backup, placement) land in the watched folder too, so
+            // a change storm must not become a rescan storm. A
+            // skipped burst re-arms the flag and lands on a later
+            // tick, at most 250 ms behind.
+            let due = self
+                .last_reconcile
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(250));
+            if due {
+                self.last_reconcile = Some(now);
+                self.reconcile();
+                redraw = true;
+            } else {
+                self.watch_dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         if now >= self.backup_due {
             self.backup_due = now + Duration::from_secs(1);
@@ -1062,6 +1306,15 @@ impl App {
             match message {
                 Done::Backup(Ok(_)) => {
                     self.backup_retry_at = None;
+                    // A backup that healed or left notes out says
+                    // so once per distinct warning.
+                    let warning = self.store.backup_warning();
+                    if warning.is_some() && warning != self.shown_backup_warning {
+                        self.shown_backup_warning = warning.clone();
+                        if let Some(warning) = warning {
+                            self.toast(warning);
+                        }
+                    }
                 }
                 Done::Backup(Err(error)) => {
                     // Said once per failure streak, not once a minute.
@@ -1080,15 +1333,29 @@ impl App {
                     });
                 }
                 Done::RestoreBackup(Err(error)) => self.toast(format!("Restore failed — {error}")),
+                Done::Import(Ok(message)) => {
+                    self.actions().refresh();
+                    self.toast(message);
+                }
+                Done::Import(Err(error)) => {
+                    self.actions().refresh();
+                    self.toast(format!("Import failed — {error}"));
+                }
             }
             redraw = true;
         }
         if let Some((_, since)) = &self.state.toast {
             let elapsed = since.elapsed().as_millis();
-            if elapsed >= TOAST_MS {
+            let toast_ms = if self.state.toast_action.is_some() {
+                TOAST_ACTION_MS
+            } else {
+                TOAST_MS
+            };
+            if elapsed >= toast_ms {
                 self.state.toast = None;
+                self.state.toast_action = None;
                 redraw = true;
-            } else if elapsed + TOAST_FADE_MS >= TOAST_MS {
+            } else if elapsed + TOAST_FADE_MS >= toast_ms {
                 // A frame inside the fade window, so the fade-out
                 // actually plays instead of vanishing from opaque.
                 redraw = true;
@@ -1106,6 +1373,14 @@ impl App {
             && self.state.menu.is_none()
             && self.caret_phase() != self.caret_shown
         {
+            redraw = true;
+        }
+        // A tooltip coming due, and a debounced preview re-parse,
+        // each need a frame even when nothing else moves.
+        if self.tooltip_hit.is_some() && !self.tooltip_shown {
+            redraw = true;
+        }
+        if self.preview_pending() {
             redraw = true;
         }
         if redraw {
@@ -1136,7 +1411,7 @@ impl App {
     }
 
     fn run_spell(&mut self) {
-        if !self.state.settings.spell_check || self.state.scope == Scope::Trash {
+        if !self.state.settings.spell_check || self.state.scope.read_only() {
             self.spell_ranges.clear();
             return;
         }
@@ -1179,10 +1454,38 @@ impl App {
         }
     }
 
+    /// Is a debounced preview re-parse waiting? The tick keeps
+    /// frames coming until it lands.
+    fn preview_pending(&self) -> bool {
+        if self.state.settings.view_mode == "edit" {
+            return false;
+        }
+        let Some(preview) = &self.cache.preview else {
+            return false;
+        };
+        let revision = self.cache.text_revision.unwrap_or(0);
+        preview.revision != revision && revision != 0
+    }
+
     /// One frame: the scene into the backdrop picture, then the picture and
     /// everything frosted over it onto the window.
     fn draw_frame(&mut self, window: Window) {
         self.frame_pending.set(false);
+        if self.closing.get() {
+            return;
+        }
+        // A minimized window draws nothing: presenting to it can
+        // fail as device-lost, and the recovery path asking for
+        // another frame would spin unthrottled while hidden.
+        if unsafe { IsIconic(window.0) }.as_bool() {
+            if self.animating {
+                self.animating = false;
+                unsafe {
+                    let _ = KillTimer(Some(window.0), ANIMATION_TIMER);
+                }
+            }
+            return;
+        }
         self.motion.begin();
         self.draw_scene_and_overlays(window);
         self.motion.end();
@@ -1193,7 +1496,10 @@ impl App {
         // The real icon, decoded once.
         if !self.logo_tried {
             self.logo_tried = true;
-            self.logo_src = crate::sys::image::decode(include_bytes!("../../assets/icon.png"));
+            // The icon already inside the exe (its largest frame),
+            // decoded scaled: no second copy of the picture is
+            // carried in the binary for the title bar and About.
+            self.logo_src = crate::sys::image::app_icon(256);
         }
         // A dialog opened outside this file (a notice from actions) or a
         // Preferences page change starts at the top with fresh focus.
@@ -1233,11 +1539,7 @@ impl App {
                 && let Some((folder, name)) = self.state.selected.clone()
             {
                 let visible = actions::visible_indices(&self.state);
-                let pool = if self.state.scope == Scope::Trash {
-                    &self.state.trash
-                } else {
-                    &self.state.notes
-                };
+                let pool = self.state.pool();
                 if let Some(pos) = visible
                     .iter()
                     .position(|&i| pool[i].folder == folder && pool[i].file_name == name)
@@ -1309,7 +1611,11 @@ impl App {
                     self.surface_size = pixels;
                 }
                 Err(error) => {
+                    let lost = gfx::is_device_lost(&error) || gfx.is_lost();
                     self.log.error(&error.into());
+                    if lost {
+                        self.recover_device(window);
+                    }
                     return;
                 }
             }
@@ -1379,6 +1685,7 @@ impl App {
                 motion: &mut self.motion,
                 logos: &self.logos,
                 pixel: k,
+                caret_on,
             };
             scene_regions = render::draw_scene(
                 &mut draw,
@@ -1401,16 +1708,24 @@ impl App {
             );
         });
         if let Err(error) = drawn {
+            let lost = gfx::is_device_lost(&error) || gfx.is_lost();
             self.log.error(&error.into());
+            if lost {
+                self.recover_device(window);
+            }
             return;
         }
-        // Frosted overlays over the scene picture.
-        if let Some(frost) = &mut self.frost {
-            let _ = frost.set_backdrop_scaled(
-                surface.bitmap(),
-                self.state.settings.glassiness as f32,
-                k,
-            );
+        // Frosted overlays over the scene picture. The backdrop
+        // pass runs only when something frosted is actually over
+        // the scene (a menu or a dialog); a plain frame skips it.
+        if self.state.menu.is_some() || self.state.dialog.is_some() {
+            if let Some(frost) = &mut self.frost {
+                let _ = frost.set_backdrop_scaled(
+                    surface.bitmap(),
+                    self.state.settings.glassiness as f32,
+                    k,
+                );
+            }
         }
         let backdrop = surface.bitmap().clone();
         let presented = chain.draw(gfx, window::dpi(window), |context| {
@@ -1446,6 +1761,7 @@ impl App {
                 motion: &mut self.motion,
                 logos: &self.logos,
                 pixel: k,
+                caret_on,
             };
             let mut glass = Glass {
                 frost: self.frost.as_mut(),
@@ -1463,9 +1779,11 @@ impl App {
                     menu_appear,
                 );
             }
+            let notes_folder = self.folder.join("Notes");
             dialog_view = dialogs::draw_dialog(
                 &mut draw,
                 &self.state,
+                &notes_folder,
                 window_rect,
                 &mut glass,
                 &mut hits.0,
@@ -1474,7 +1792,26 @@ impl App {
                     .filter(|_| self.dlg_focus_visible.is_visible()),
                 dialog_appear,
             );
-            draw_toast(&mut draw, &self.state, points, toast_appear);
+            draw_toast(&mut draw, &self.state, points, toast_appear, &mut hits.0);
+            draw_tab_ring(
+                &mut draw,
+                &hits,
+                self.tab_current.as_ref(),
+                self.state.dialog.is_some() || self.state.menu.is_some(),
+            );
+            let (hit, shown) = draw_tooltip(
+                &mut draw,
+                &hits,
+                points,
+                &self.state,
+                self.mouse,
+                self.mouse_down,
+                self.tab_current.as_ref(),
+                &mut self.tooltip_timer,
+                self.tooltip_epoch,
+            );
+            self.tooltip_hit = hit;
+            self.tooltip_shown = shown;
             draw_drag_ghost(
                 &mut draw,
                 &self.state,
@@ -1485,11 +1822,37 @@ impl App {
             );
         });
         match presented.and_then(|()| chain.present()) {
-            Ok(()) => {}
-            Err(error) => self.log.error(&error.into()),
+            Ok(()) => {
+                // A clean present: the device is healthy, so the
+                // recovery budget starts over.
+                self.recovery.recovered();
+                self.device_lost_told = false;
+                self.present_error_logged = false;
+                if !self.first_frame_done {
+                    self.first_frame_done = true;
+                    timing::mark("first frame");
+                }
+            }
+            Err(error) => {
+                let lost = gfx::is_device_lost(&error) || gfx.is_lost();
+                if !self.present_error_logged {
+                    self.present_error_logged = true;
+                    self.log.error(&error.into());
+                }
+                if lost {
+                    self.recover_device(window);
+                }
+            }
         }
         self.hits = hits;
         self.dlg_acts = dlg_acts;
+        if self.focus_cancel_pending {
+            self.focus_cancel_pending = false;
+            self.dlg_focus = self
+                .dlg_acts
+                .iter()
+                .position(|hit| hit.act == DlgAct::Cancel);
+        }
         self.scene_scroll_regions = scene_regions;
         self.menu_scroll_views = menu_views;
         self.dialog_scroll_view = dialog_view;
@@ -1573,6 +1936,8 @@ fn acts_on_release(hit: &Hit) -> bool {
             | Hit::EditorArea
             | Hit::PreviewArea
             | Hit::SearchField
+            | Hit::FindField
+            | Hit::ReplaceField
             | Hit::MenuItem(_)
             | Hit::MenuSubItem(_)
             | Hit::ScrollList
@@ -1591,17 +1956,30 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// How long a toast stays, and how long it takes to fade away at the end.
 const TOAST_MS: u128 = 2600;
+/// A toast with an Undo button stays long enough to reach it.
+const TOAST_ACTION_MS: u128 = 6000;
 const TOAST_FADE_MS: u128 = 320;
 
-fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
+fn draw_toast(
+    draw: &mut Draw,
+    state: &State,
+    points: Point,
+    appear: f32,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
     let Some((text, since)) = &state.toast else {
         return;
     };
     let t = draw.theme;
     let elapsed = since.elapsed().as_millis();
-    let leave = if elapsed + TOAST_FADE_MS >= TOAST_MS {
+    let toast_ms = if state.toast_action.is_some() {
+        TOAST_ACTION_MS
+    } else {
+        TOAST_MS
+    };
+    let leave = if elapsed + TOAST_FADE_MS >= toast_ms {
         draw.motion.hold();
-        (TOAST_MS.saturating_sub(elapsed)) as f32 / TOAST_FADE_MS as f32
+        (toast_ms.saturating_sub(elapsed)) as f32 / TOAST_FADE_MS as f32
     } else {
         1.0
     };
@@ -1617,7 +1995,15 @@ fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
     let icon_side = draw.z(16.0);
     // 16 padding, icon, 10 gap, text, 16 padding: the same clear
     // space at both ends of the pill.
-    let width = text_w + icon_side + draw.z(10.0) + draw.z(32.0);
+    let undo_w = if state.toast_action.is_some() {
+        draw.measure(
+            "Undo",
+            draw.font_weight(12.0, crate::sys::text::Weight::Semibold),
+        ) + draw.z(28.0)
+    } else {
+        0.0
+    };
+    let width = text_w + icon_side + draw.z(10.0) + draw.z(32.0) + undo_w;
     let rise = (1.0 - appear) * draw.z(18.0);
     let rect = Rect::new(
         (points.x - width) / 2.0,
@@ -1662,6 +2048,16 @@ fn draw_toast(draw: &mut Draw, state: &State, points: Point, appear: f32) {
         font,
         t.text,
     );
+    if state.toast_action.is_some() {
+        let undo = Rect::new(
+            rect.right() - draw.z(8.0) - undo_w,
+            rect.top() + draw.z(6.0),
+            undo_w,
+            rect.height - draw.z(12.0),
+        );
+        let _ = draw.button(undo, "Undo", draw::ButtonKind::Ghost, true);
+        hits.push((undo, Hit::ToastUndo));
+    }
     draw.painter.pop_layer();
 }
 
@@ -2037,11 +2433,70 @@ impl App {
         self.ask_frame();
     }
 
+    /// Click-to-place caret in a one-line field, from grapheme
+    /// prefix widths measured with the field's font.
+    fn field_click_caret(&mut self, which: Hit) {
+        let Some((rect, _)) = self
+            .hits
+            .0
+            .iter()
+            .rev()
+            .find(|(_, hit)| hit == &which)
+            .cloned()
+        else {
+            return;
+        };
+        let (text, inset) = match which {
+            Hit::SearchField => (self.state.search.clone(), 32.0 * self.zoom()),
+            _ => (
+                if which == Hit::FindField {
+                    self.state.find_query.clone()
+                } else {
+                    self.state.replace_text.clone()
+                },
+                10.0 * self.zoom(),
+            ),
+        };
+        let Some(text_engine) = &self.text else {
+            return;
+        };
+        let font = crate::sys::text::Font::new(crate::sys::text::Family::Sans, 12.0 * self.zoom());
+        let boundaries = crate::ui::core::grapheme_boundaries(&text);
+        let widths: Vec<f32> = boundaries
+            .iter()
+            .map(|at| {
+                text_engine
+                    .layout_styled(
+                        &text[..*at],
+                        font,
+                        100000.0,
+                        crate::sys::text::Wrap::Off,
+                        crate::sys::text::Direction::LeftToRight,
+                        None,
+                        &[],
+                    )
+                    .map_or(0.0, |layout| layout.size().0)
+            })
+            .collect();
+        let pos =
+            crate::ui::core::caret_at_x(&boundaries, &widths, self.mouse.x - rect.left() - inset);
+        match which {
+            Hit::SearchField => self.state.search_edit.set_caret(&text, pos),
+            Hit::FindField => self.state.find_edit.set_caret(&text, pos),
+            _ => self.state.replace_edit.set_caret(&text, pos),
+        }
+        self.caret_since = Instant::now();
+    }
+
     fn mouse_down(&mut self, window: Window, lparam: LPARAM, right: bool) {
         // Mouse use hides the keyboard focus ring until the keyboard
         // is used again. The focused control itself stays focused,
         // so arrow keys after a slider click still work — and show it.
         self.dlg_focus_visible.mouse();
+        self.tab_current = None;
+        self.tooltip_hit = None;
+        self.tooltip_shown = false;
+        self.tooltip_timer.clear();
         // A word still being composed is finished where it is before the
         // click moves the caret or opens another note.
         self.finish_composition(window);
@@ -2148,7 +2603,18 @@ impl App {
             Some(Hit::PreviewArea) => {
                 self.preview_click(self.mouse);
             }
-            Some(Hit::SearchField) => self.state.focus = Focus::Search,
+            Some(Hit::SearchField) => {
+                self.state.focus = Focus::Search;
+                self.field_click_caret(Hit::SearchField);
+            }
+            Some(Hit::FindField) => {
+                self.state.focus = Focus::Find;
+                self.field_click_caret(Hit::FindField);
+            }
+            Some(Hit::ReplaceField) => {
+                self.state.focus = Focus::Replace;
+                self.field_click_caret(Hit::ReplaceField);
+            }
             Some(Hit::MenuItem(index)) => self.menu_pick(index, false),
             Some(Hit::MenuSubItem(index)) => self.menu_pick(index, true),
             // Buttons act on release (see `mouse_up`).
@@ -2302,7 +2768,7 @@ impl App {
             if let Some(Dialog::QuickSwitcher { query, active }) = self.state.dialog.clone() {
                 // The switcher scrolls by its active row, so the
                 // wheel moves that row (a notch is one row).
-                let picks = dialogs::quick_results(&self.state, &query);
+                let picks = dialogs::quick_rows(&self.state, &query);
                 if !picks.is_empty() && delta != 0.0 {
                     let rows = delta.abs().ceil() as usize;
                     let next = if delta > 0.0 {
@@ -2401,7 +2867,539 @@ impl App {
     }
 }
 
+/// Tab order rank of a hit, or None when it is not a Tab stop.
+/// Groups that act as one stop (scopes, view modes, toolbar tools,
+/// the note list) share a rank; arrows move inside the group.
+fn tab_rank(hit: &Hit) -> Option<usize> {
+    Some(match hit {
+        Hit::NewNote => 0,
+        Hit::Shortcuts => 1,
+        Hit::Preferences => 2,
+        Hit::About => 3,
+        Hit::SearchField => 4,
+        Hit::FoldersToggle => 5,
+        Hit::NewFolder => 6,
+        Hit::SortMenu => 7,
+        Hit::ScopeAll
+        | Hit::ScopeNoFolder
+        | Hit::ScopeFolder(_)
+        | Hit::ScopeArchive
+        | Hit::ScopeTrash => 8,
+        Hit::EmptyTrash => 9,
+        Hit::NoteCard(..) => 10,
+        Hit::FolderPick => 11,
+        Hit::PinToggle => 12,
+        Hit::ViewMode(_) => 13,
+        Hit::FocusMode => 14,
+        Hit::Undo => 15,
+        Hit::Redo => 16,
+        Hit::FindOpen => 17,
+        Hit::Versions => 18,
+        Hit::ExportNote => 19,
+        Hit::TrashNote => 20,
+        Hit::MoreMenu => 21,
+        Hit::ToolbarOverflow => 22,
+        Hit::Toolbar(_) => 23,
+        Hit::EditorArea => 24,
+        _ => return None,
+    })
+}
+
+/// Plain-words tooltip for an icon button, with its shortcut.
+fn tooltip_text(hit: &Hit, state: &State) -> Option<String> {
+    let text = match hit {
+        Hit::NewNote => "New note (Ctrl+N)",
+        Hit::Shortcuts => "Keyboard shortcuts (Ctrl+/)",
+        Hit::Preferences => "Preferences (Ctrl+,)",
+        Hit::About => "About Folio",
+        Hit::ClearSearch => "Clear search",
+        Hit::SearchField => {
+            "Search — tag:work  folder:Name  after:2026-01-01  before:2026-02-01  -word  \"exact phrase\""
+        }
+        Hit::FoldersToggle => "Folders",
+        Hit::NewFolder => "New folder",
+        Hit::SortMenu => "Sort notes",
+        Hit::EmptyTrash => "Delete everything in Trash forever",
+        Hit::FolderPick => "Move to folder",
+        Hit::PinToggle => {
+            let pinned = state.selected_note().is_some_and(|n| n.pinned);
+            if pinned {
+                "Unpin note (Ctrl+Shift+P)"
+            } else {
+                "Pin note (Ctrl+Shift+P)"
+            }
+        }
+        Hit::ViewMode(mode) => match *mode {
+            "edit" => "Edit only",
+            "split" => "Edit and preview",
+            _ => "Preview only",
+        },
+        Hit::FocusMode => "Focus mode (Ctrl+Shift+F)",
+        Hit::Undo => "Undo (Ctrl+Z)",
+        Hit::Redo => "Redo (Ctrl+Y)",
+        Hit::FindOpen => "Find in note (Ctrl+F)",
+        Hit::Versions => "Previous versions",
+        Hit::ExportNote => "Export note",
+        Hit::TrashNote => {
+            if state.scope == Scope::Trash {
+                "Delete forever"
+            } else if state.scope == Scope::Archive {
+                "Unarchive note"
+            } else {
+                "Move to Trash (Delete)"
+            }
+        }
+        Hit::MoreMenu => "More actions",
+        Hit::ToolbarOverflow => "More formatting tools",
+        Hit::Toolbar(index) => {
+            let (label, hint) = editor::TOOL_LABELS.get(*index).copied().flatten()?;
+            return Some(if hint.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} ({hint})")
+            });
+        }
+        Hit::FindClose => "Close find (Esc)",
+        Hit::FindPrev => "Previous match (Shift+Enter)",
+        Hit::FindNext => "Next match (Enter)",
+        Hit::ReplaceOne => "Replace",
+        Hit::ReplaceAll => "Replace all",
+        Hit::Tag(tag) => return Some(format!("Show notes tagged #{tag}")),
+        Hit::ToastUndo => "Undo",
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
 impl App {
+    /// The Tab stops of the last frame, in order, one per group.
+    /// The list stop is the selected card when it is on screen.
+    fn tab_stops(&self) -> Vec<(Rect, Hit)> {
+        let mut stops: Vec<(usize, Rect, Hit)> = Vec::new();
+        for (rect, hit) in &self.hits.0 {
+            let Some(rank) = tab_rank(hit) else {
+                continue;
+            };
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            match stops.iter_mut().find(|(r, _, _)| *r == rank) {
+                Some(slot) => {
+                    // Prefer the current member of a group.
+                    let better = match (&slot.2, hit) {
+                        (Hit::NoteCard(f, n), Hit::NoteCard(f2, n2)) => {
+                            self.state.selected.as_ref().is_some_and(|(sf, sn)| {
+                                f2 == sf && n2 == sn && !(f == sf && n == sn)
+                            })
+                        }
+                        (Hit::ViewMode(_), Hit::ViewMode(mode)) => {
+                            *mode == self.state.settings.view_mode
+                        }
+                        (Hit::ScopeFolder(_), Hit::ScopeFolder(name)) => {
+                            self.state.scope == Scope::Folder(name.clone())
+                        }
+                        _ => false,
+                    };
+                    if better {
+                        slot.1 = *rect;
+                        slot.2 = hit.clone();
+                    }
+                }
+                None => stops.push((rank, *rect, hit.clone())),
+            }
+        }
+        stops.sort_by_key(|(rank, _, _)| *rank);
+        stops
+            .into_iter()
+            .map(|(_, rect, hit)| (rect, hit))
+            .collect()
+    }
+
+    /// Move the Tab ring. From the editor, Ctrl+Tab is the way out
+    /// (plain Tab indents there, the standard editor exception).
+    fn tab_move(&mut self, shift: bool) {
+        let stops = self.tab_stops();
+        if stops.is_empty() {
+            return;
+        }
+        let current = self.tab_current.as_ref().and_then(|current| {
+            stops
+                .iter()
+                .position(|(_, hit)| tab_rank(hit) == tab_rank(current))
+        });
+        let next = crate::ui::core::ring_next(current, stops.len(), shift).unwrap_or(0);
+        let hit = stops[next].1.clone();
+        self.tab_current = Some(hit.clone());
+        match hit {
+            Hit::SearchField => {
+                self.state.focus = Focus::Search;
+                self.state.search_edit =
+                    crate::ui::core::FieldEdit::at_end(&self.state.search.clone());
+            }
+            Hit::NoteCard(..) => self.state.focus = Focus::List,
+            Hit::EditorArea => self.state.focus = Focus::Editor,
+            _ => {
+                if self.state.focus == Focus::Editor {
+                    self.state.focus = Focus::List;
+                }
+            }
+        }
+        self.caret_since = Instant::now();
+        self.ask_frame();
+    }
+}
+
+/// The focus ring: exactly the Tab stop's rect, nothing wider.
+fn draw_tab_ring(draw: &mut Draw, hits: &Hits, current: Option<&Hit>, overlay: bool) {
+    if overlay {
+        return;
+    }
+    let Some(current) = current else {
+        return;
+    };
+    let Some((rect, _)) = hits
+        .0
+        .iter()
+        .rev()
+        .find(|(_, hit)| tab_rank(hit) == tab_rank(current) && hit == current)
+        .or_else(|| {
+            hits.0
+                .iter()
+                .rev()
+                .find(|(_, hit)| tab_rank(hit) == tab_rank(current))
+        })
+    else {
+        return;
+    };
+    let ring = crate::ui::layout::focus_ring(*rect, draw.zoom);
+    let _ = draw.painter.stroke_rounded(
+        ring,
+        draw.z(8.0),
+        (1.5 * draw.zoom).max(1.0),
+        color(draw.theme.ring),
+    );
+}
+
+/// Tooltip for the hovered (or Tab-focused) icon button, after
+/// the standard half-second delay.
+#[allow(clippy::too_many_arguments)]
+fn draw_tooltip(
+    draw: &mut Draw,
+    hits: &Hits,
+    points: Point,
+    state: &State,
+    mouse: Point,
+    mouse_down: bool,
+    tab_current: Option<&Hit>,
+    timer: &mut crate::ui::core::TooltipTimer,
+    epoch: Instant,
+) -> (Option<Hit>, bool) {
+    if state.dialog.is_some() || state.menu.is_some() || mouse_down {
+        timer.clear();
+        return (None, false);
+    }
+    // Hover wins; otherwise the Tab stop explains itself.
+    let hovered = hits
+        .0
+        .iter()
+        .rev()
+        .find(|(rect, hit)| rect.contains(mouse) && tooltip_text(hit, state).is_some())
+        .map(|(rect, hit)| (*rect, hit.clone()));
+    let candidate = hovered.or_else(|| {
+        let current = tab_current.cloned()?;
+        hits.0
+            .iter()
+            .rev()
+            .find(|(_, hit)| hit == &current)
+            .map(|(rect, hit)| (*rect, hit.clone()))
+    });
+    let Some((rect, hit)) = candidate else {
+        timer.clear();
+        return (None, false);
+    };
+    let Some(text) = tooltip_text(&hit, state) else {
+        return (None, false);
+    };
+    let key = crate::model::fnv::fnv1a(format!("{hit:?}").as_bytes());
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    let shown = timer.update(Some(key), now_ms);
+    if !shown {
+        draw.motion.hold();
+        return (Some(hit), false);
+    }
+    let t = draw.theme;
+    let font = draw.font(11.0);
+    let text_w = draw.measure(&text, font);
+    let tip_w = text_w + draw.z(20.0);
+    let tip_h = draw.z(26.0);
+    let window = Rect::new(0.0, 0.0, points.x, points.y);
+    let tip = crate::ui::core::tooltip_rect(rect, tip_w, tip_h, window, draw.z(6.0));
+    draw.surface(
+        tip,
+        &crate::ui::paint::Style::card_raised(
+            color(t.glass_strong),
+            color(t.glass_border),
+            color(t.glass_highlight),
+            color(t.shadow),
+        )
+        .scaled(draw.zoom),
+    );
+    draw.label(
+        Rect::new(tip.left() + draw.z(10.0), tip.top(), text_w, tip.height),
+        &text,
+        font,
+        t.text,
+    );
+    (Some(hit), true)
+}
+
+impl App {
+    /// Trash is instant, with Undo on the toast (the standard
+    /// pattern); only delete-forever asks first.
+    fn trash_instant(&mut self, folder: &str, name: &str) {
+        if let Some(trash_name) = self.actions().trash_note(folder, name) {
+            self.state.toast_undo_trash("Moved to Trash", trash_name);
+        } else if self.state.dialog.is_none() {
+            self.toast("Could not move the note to Trash");
+        }
+        self.ask_frame();
+    }
+
+    fn delete_forever_confirm(&mut self, name: String) {
+        let title = self
+            .state
+            .trash
+            .iter()
+            .find(|n| n.file_name == name)
+            .map(|n| actions::cached_title(&self.state, n))
+            .unwrap_or_else(|| "Untitled".into());
+        self.open_dialog(Dialog::Confirm(Confirm {
+            title: "Delete Forever?".into(),
+            message: format!(
+                "\u{201c}{title}\u{201d} will be deleted forever. This cannot be undone."
+            ),
+            danger: true,
+            action: ConfirmAction::DeleteForever { file_name: name },
+            input: None,
+        }));
+    }
+
+    fn show_adapter(&mut self, answer: adapter::AdapterAnswer) {
+        match answer {
+            adapter::AdapterAnswer::Toast(text) => self.toast(text),
+            adapter::AdapterAnswer::Notice(title, message) => {
+                self.open_dialog(Dialog::Notice { title, message });
+            }
+            adapter::AdapterAnswer::SettingsImported(text) => {
+                // Apply the imported settings whole: theme, caches
+                // that carry colours or font metrics, spelling,
+                // and the saved sort/scope already in the state.
+                self.settings_dirty_since = None;
+                self.refresh_theme();
+                self.cache.lines.clear();
+                self.spell_key.clear();
+                self.spell_dirty_since = Some(Instant::now());
+                self.actions().ensure_selection();
+                self.toast(text);
+            }
+        }
+        self.ask_frame();
+    }
+
+    /// Import a folder of notes: pick it here (the dialog needs
+    /// the window thread), run the import on the worker pool, and
+    /// refresh + toast the report summary when it lands
+    /// (`Done::Import` in the tick). A cancel does nothing.
+    fn start_import_folder(&mut self) {
+        let Some(path) = adapter::pick_import_folder() else {
+            return;
+        };
+        self.toast("Importing notes…");
+        let store = self.store.clone();
+        let receiver = self
+            .pool
+            .run(move || Done::Import(adapter::run_import_folder(&store, &path)));
+        self.jobs.push(receiver);
+        self.ask_frame();
+    }
+
+    /// The graphics device was lost (driver reset, dock change,
+    /// RDP switch): keep the text first, then rebuild everything
+    /// device-bound within the recovery budget. Budget spent:
+    /// one plain message, and the process, window and drafts all
+    /// stay — closing and restarting is the person's call.
+    fn recover_device(&mut self, window: Window) {
+        // Drafts first: every dirty session is parked on disk
+        // before anything graphical is touched, and the open
+        // note gets its normal flush too.
+        let dirty: Vec<(String, String, String, String)> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.dirty() && !session.read_only())
+            .filter_map(|(key, session)| {
+                let (folder, name) = key.split_once('\n')?;
+                Some((
+                    folder.to_string(),
+                    name.to_string(),
+                    session.buffer.text().to_string(),
+                    session.base_hash.clone(),
+                ))
+            })
+            .collect();
+        for (folder, name, text, base) in &dirty {
+            let _ = self.store.save_draft(folder, name, text, base);
+        }
+        self.flush_current();
+        let now_ms = self.recovery_epoch.elapsed().as_millis() as u64;
+        if !self.recovery.try_recover(now_ms) {
+            if !self.device_lost_told {
+                self.device_lost_told = true;
+                dialog::device_lost(Some(window));
+            }
+            return;
+        }
+        // Drop the old device's whole set before making the new
+        // one: chain, surface, frost, icons, logo bitmaps and
+        // cached preview pictures all belong to the dead device.
+        self.chain = None;
+        self.surface = None;
+        self.frost = None;
+        self.icons = None;
+        self.logos.clear();
+        self.cache.images.clear();
+        self.cache.image_failures = crate::ui::core::NegativeCache::default();
+        self.layouts.clear();
+        self.cache.lines.clear();
+        self.cache.labels.clear();
+        self.cache.block_layouts.clear();
+        GFX.with(|slot| *slot.borrow_mut() = None);
+        self.gfx = None;
+        let rebuilt = (|| -> Result<()> {
+            let gfx = Gfx::new()?;
+            let chain = gfx.swap_chain(window, window::size(window))?;
+            let icons = {
+                let context = gfx.context2();
+                let painter = crate::sys::draw::Painter::new(context);
+                IconSet::new(&painter)?
+            };
+            let frost = Frost::new(gfx.context2())?;
+            self.chain = Some(chain);
+            self.icons = Some(icons);
+            self.frost = Some(frost);
+            GFX.with(|slot| *slot.borrow_mut() = Some(gfx.clone()));
+            self.gfx = Some(gfx);
+            Ok(())
+        })();
+        match rebuilt {
+            Ok(()) => {
+                self.log.write("graphics device recovered; window rebuilt");
+                self.ask_frame();
+            }
+            Err(error) => {
+                self.log.error(&error);
+                // Try again on the next frame; the budget bounds
+                // the attempts and ends in the plain message.
+                self.ask_frame();
+            }
+        }
+    }
+
+    /// Files dropped on the window: pictures are copied into
+    /// `Notes/assets/` and linked at the caret, note files are
+    /// imported into the current folder duplicate-safe, and
+    /// anything else is refused by name.
+    fn handle_drop(&mut self, dropped: Vec<drop::Dropped>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let notes_dir = self.folder.join("Notes");
+        let current_folder = match &self.state.scope {
+            Scope::Folder(name) => name.clone(),
+            _ => String::new(),
+        };
+        let mut messages: Vec<String> = Vec::new();
+        let mut text_files: Vec<PathBuf> = Vec::new();
+        for file in dropped {
+            match file.kind {
+                DropKind::Image => {
+                    if !self.can_edit_open_note() {
+                        messages.push(
+                            "Open a note you can edit first, then drop the picture again."
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                    match assets::copy_dropped_image(&notes_dir, &file.path) {
+                        Ok(saved) => self.insert_picture_link(&saved),
+                        Err(error) => messages.push(format!(
+                            "Could not keep {}: {error}",
+                            file.path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| file.path.display().to_string())
+                        )),
+                    }
+                }
+                DropKind::Text => text_files.push(file.path),
+                DropKind::Other => messages.push(format!(
+                    "Folio cannot use {} — drop a picture or a note file (.md or .txt).",
+                    file.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.path.display().to_string())
+                )),
+            }
+        }
+        if !text_files.is_empty() {
+            match adapter::import_dropped_files(&self.store, &text_files, &current_folder) {
+                Ok(summary) => {
+                    self.actions().refresh();
+                    messages.push(summary);
+                }
+                Err(error) => messages.push(format!("Import failed — {error}")),
+            }
+        }
+        if !messages.is_empty() {
+            self.toast(messages.join(" "));
+        }
+        self.ask_frame();
+    }
+
+    /// Whether the open note can take an edit right now.
+    fn can_edit_open_note(&mut self) -> bool {
+        !self.state.scope.read_only()
+            && self
+                .state
+                .session()
+                .is_some_and(|session| !session.read_only())
+    }
+
+    /// Insert `![](assets/…)` for a picture kept in
+    /// `Notes/assets/`, at the caret, as its own undo step. The
+    /// target climbs out of the note's folder first when the
+    /// note sits in one.
+    fn insert_picture_link(&mut self, saved: &assets::Saved) {
+        let depth = usize::from(
+            self.state
+                .selected
+                .as_ref()
+                .is_some_and(|(folder, _)| !folder.is_empty()),
+        );
+        let link = format!("![]({})", saved.markdown_target(depth));
+        self.edit_kind(crate::model::history::Kind::Other, true, |session| {
+            session.buffer.insert(&link);
+        });
+        self.state.focus = Focus::Editor;
+    }
+
+    /// Scope changes persist (saved sort/scope) like other settings.
+    fn change_scope(&mut self, scope: Scope) {
+        self.actions().set_scope(scope);
+        adapter::save_view_prefs(&mut self.state);
+        self.mark_settings_dirty();
+    }
+
     fn activate(&mut self, hit: Hit, window: Window) {
         match hit {
             Hit::TitleDrag => {}
@@ -2440,6 +3438,7 @@ impl App {
             Hit::ClearSearch => {
                 self.state.search.clear();
                 self.state.search_applied.clear();
+                self.state.search_edit = crate::ui::core::FieldEdit::default();
                 self.state.focus = Focus::Search;
             }
             Hit::FoldersToggle => {
@@ -2447,14 +3446,48 @@ impl App {
             }
             Hit::NewFolder => {
                 self.state.folder_name.clear();
+                self.state.folder_edit = crate::ui::core::FieldEdit::default();
                 self.open_dialog(Dialog::FolderForm { error: None });
                 self.state.focus = Focus::FolderName;
             }
             Hit::SortMenu => self.open_sort_menu(),
-            Hit::ScopeAll => self.actions().set_scope(Scope::All),
-            Hit::ScopeNoFolder => self.actions().set_scope(Scope::NoFolder),
-            Hit::ScopeFolder(name) => self.actions().set_scope(Scope::Folder(name)),
-            Hit::ScopeTrash => self.actions().set_scope(Scope::Trash),
+            Hit::ScopeAll => self.change_scope(Scope::All),
+            Hit::ScopeNoFolder => self.change_scope(Scope::NoFolder),
+            Hit::ScopeFolder(name) => self.change_scope(Scope::Folder(name)),
+            Hit::ScopeArchive => self.change_scope(Scope::Archive),
+            Hit::ScopeTrash => self.change_scope(Scope::Trash),
+            Hit::EmptyTrash => {
+                let count = self.state.trash.len();
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Empty Trash?".into(),
+                    message: format!(
+                        "All {count} {} in Trash will be deleted forever. This cannot be undone.",
+                        if count == 1 { "note" } else { "notes" }
+                    ),
+                    danger: true,
+                    action: ConfirmAction::EmptyTrash,
+                    input: None,
+                }));
+            }
+            Hit::Tag(tag) => {
+                self.state.search =
+                    crate::ui::core::with_tag_query(&self.state.search.clone(), &tag);
+                self.state.search_edit =
+                    crate::ui::core::FieldEdit::at_end(&self.state.search.clone());
+                self.state.focus = Focus::Search;
+                self.search_changed();
+            }
+            Hit::ToastUndo => {
+                if let Some(ToastAction::UndoTrash { file_name }) = self.state.toast_action.take() {
+                    self.state.toast = None;
+                    if self.actions().restore_note_quiet(&file_name) {
+                        self.toast("Note restored");
+                    } else {
+                        self.toast("Could not restore the note");
+                    }
+                }
+            }
+            Hit::ToolbarOverflow => self.open_toolbar_menu(),
             Hit::Repair(folder, name) => self.actions().repair_name(&folder, &name),
             Hit::FolderPick => self.open_folder_pick_menu(),
             Hit::PinToggle => {
@@ -2492,16 +3525,12 @@ impl App {
             Hit::TrashNote => {
                 if let Some((folder, name)) = self.state.selected.clone() {
                     if self.state.scope == Scope::Trash {
-                        self.open_dialog(Dialog::Confirm(Confirm {
-                            title: "Delete Forever?".into(),
-                            message: "This note will be deleted forever. This cannot be undone."
-                                .into(),
-                            danger: true,
-                            action: ConfirmAction::DeleteForever { file_name: name },
-                            input: None,
-                        }));
+                        self.delete_forever_confirm(name);
+                    } else if self.state.scope == Scope::Archive {
+                        let answer = self.actions().unarchive_note(&name);
+                        self.show_adapter(answer);
                     } else {
-                        self.confirm_trash(folder, name);
+                        self.trash_instant(&folder, &name);
                     }
                 }
             }
@@ -2523,6 +3552,8 @@ impl App {
                 self.state.find_query = selected.to_string();
             }
         }
+        self.state.find_edit = crate::ui::core::FieldEdit::at_end(&self.state.find_query.clone());
+        self.caret_since = Instant::now();
         self.ask_frame();
     }
 
@@ -2579,9 +3610,28 @@ impl App {
         else {
             return false;
         };
+        if draft.recovered_orphan {
+            // The note it belonged to is unknown: keep the text
+            // as a new note instead of dropping it into a note
+            // that may not be its own.
+            return match self.store.create_note("", &draft.content) {
+                Ok(note) => {
+                    if self.state.scope.read_only() {
+                        self.state.scope = Scope::All;
+                    }
+                    let id = note.id();
+                    self.actions().insert_note(note);
+                    self.state.selected = Some(id);
+                    self.actions().open_selected(true);
+                    let _ = self.store.clear_draft(folder, name, "");
+                    true
+                }
+                Err(_) => false,
+            };
+        }
         self.actions()
             .select(folder.to_string(), name.to_string(), true);
-        if self.state.scope == Scope::Trash || self.state.session().is_none_or(|s| s.read_only()) {
+        if self.state.scope.read_only() || self.state.session().is_none_or(|s| s.read_only()) {
             // Keep the draft: clearing it here would destroy the
             // recovery text without applying it anywhere.
             return false;
@@ -2602,9 +3652,22 @@ impl App {
         icon: Option<crate::ui::icons::Icon>,
         action: MenuAction,
     ) -> MenuItem {
+        Self::menu_item_hint(label, icon, action, "")
+    }
+
+    fn menu_item_hint(
+        label: &str,
+        icon: Option<crate::ui::icons::Icon>,
+        action: MenuAction,
+        hint: &str,
+    ) -> MenuItem {
         MenuItem {
             label: label.to_string(),
-            hint: None,
+            hint: if hint.is_empty() {
+                None
+            } else {
+                Some(hint.to_string())
+            },
             icon,
             danger: false,
             disabled: false,
@@ -2620,29 +3683,54 @@ impl App {
             .notes
             .iter()
             .any(|n| n.folder == folder && n.file_name == name && n.pinned);
+        let archived = self.state.scope == Scope::Archive;
         let items = if trash {
             vec![
-                Self::menu_item("Restore", Some(Icon::RotateCcw), MenuAction::RestoreNote),
+                Self::menu_item_hint(
+                    "Restore",
+                    Some(Icon::RotateCcw),
+                    MenuAction::RestoreNote,
+                    "Ctrl+Shift+T",
+                ),
                 Self::menu_item("-", None, MenuAction::None),
                 MenuItem {
                     danger: true,
-                    ..Self::menu_item(
+                    ..Self::menu_item_hint(
                         "Delete Forever",
                         Some(Icon::Trash2),
                         MenuAction::DeleteForever,
+                        "Delete",
+                    )
+                },
+            ]
+        } else if archived {
+            vec![
+                Self::menu_item("Unarchive", Some(Icon::Archive), MenuAction::UnarchiveNote),
+                Self::menu_item("Export as HTML", Some(Icon::Upload), MenuAction::ExportHtml),
+                Self::menu_item("-", None, MenuAction::None),
+                MenuItem {
+                    danger: true,
+                    ..Self::menu_item_hint(
+                        "Move to Trash",
+                        Some(Icon::Trash2),
+                        MenuAction::TrashNote,
+                        "Delete",
                     )
                 },
             ]
         } else {
             vec![
-                Self::menu_item(
+                Self::menu_item_hint(
                     if pinned { "Unpin" } else { "Pin" },
-                    Some(Icon::Pin),
+                    Some(if pinned { Icon::PinOff } else { Icon::Pin }),
                     MenuAction::Pin,
+                    "Ctrl+Shift+P",
                 ),
-                Self::menu_item("Duplicate", Some(Icon::Copy), MenuAction::Duplicate),
+                Self::menu_item("Archive", Some(Icon::Archive), MenuAction::ArchiveNote),
+                Self::menu_item("Duplicate", Some(Icon::Files), MenuAction::Duplicate),
                 Self::menu_item("Copy Markdown", Some(Icon::Copy), MenuAction::CopyMarkdown),
-                Self::menu_item("Export Note…", Some(Icon::Download), MenuAction::ExportNote),
+                Self::menu_item("Export Note…", Some(Icon::Upload), MenuAction::ExportNote),
+                Self::menu_item("Export as HTML", Some(Icon::Upload), MenuAction::ExportHtml),
                 Self::menu_item(
                     "Download Note",
                     Some(Icon::Download),
@@ -2656,14 +3744,19 @@ impl App {
                 Self::menu_item("-", None, MenuAction::None),
                 MenuItem {
                     danger: true,
-                    ..Self::menu_item("Move to Trash", Some(Icon::Trash2), MenuAction::TrashNote)
+                    ..Self::menu_item_hint(
+                        "Move to Trash",
+                        Some(Icon::Trash2),
+                        MenuAction::TrashNote,
+                        "Delete",
+                    )
                 },
             ]
         };
         self.state.menu = Some(Menu {
             x: self.mouse.x,
             y: self.mouse.y,
-            width: 230.0 * self.zoom(),
+            width: 250.0 * self.zoom(),
             items,
             active: None,
             submenu: None,
@@ -2684,7 +3777,12 @@ impl App {
             y: self.mouse.y,
             width: 200.0 * self.zoom(),
             items: vec![
-                Self::menu_item("Rename Folder", Some(Icon::Edit2), MenuAction::RenameFolder),
+                Self::menu_item_hint(
+                    "Rename Folder",
+                    Some(Icon::Edit2),
+                    MenuAction::RenameFolder,
+                    "F2",
+                ),
                 MenuItem {
                     danger: true,
                     ..Self::menu_item(
@@ -2729,18 +3827,75 @@ impl App {
             return;
         };
         let trash = self.state.scope == Scope::Trash;
-        let mut items = vec![
-            MenuItem {
-                checked: self.state.focus_mode,
-                ..Self::menu_item("Focus Mode", Some(Icon::Maximize), MenuAction::FocusMode)
-            },
-            Self::menu_item(
-                "Previous Versions",
-                Some(Icon::History),
-                MenuAction::PreviousVersions,
-            ),
-            Self::menu_item("-", None, MenuAction::None),
-        ];
+        let archived = self.state.scope == Scope::Archive;
+        let collapsed = self.cache.collapsed;
+        let mut items: Vec<MenuItem> = Vec::new();
+        // Whatever the command bar could not fit comes first, so a
+        // collapsed action always has a menu home.
+        if collapsed.undo {
+            items.push(Self::menu_item_hint(
+                "Undo",
+                Some(Icon::Undo2),
+                MenuAction::Undo,
+                "Ctrl+Z",
+            ));
+        }
+        if collapsed.redo {
+            items.push(Self::menu_item_hint(
+                "Redo",
+                Some(Icon::Redo2),
+                MenuAction::Redo,
+                "Ctrl+Y",
+            ));
+        }
+        if collapsed.find {
+            items.push(Self::menu_item_hint(
+                "Find in Note",
+                Some(Icon::Search),
+                MenuAction::Find,
+                "Ctrl+F",
+            ));
+        }
+        if collapsed.pin && !trash && !archived {
+            let pinned = self.state.selected_note().is_some_and(|n| n.pinned);
+            items.push(Self::menu_item_hint(
+                if pinned { "Unpin" } else { "Pin" },
+                Some(if pinned { Icon::PinOff } else { Icon::Pin }),
+                MenuAction::Pin,
+                "Ctrl+Shift+P",
+            ));
+        }
+        if collapsed.folder_pick && !trash && !archived {
+            items.push(Self::menu_item(
+                "Move to Folder",
+                Some(Icon::FolderInput),
+                MenuAction::Submenu,
+            ));
+        }
+        if !items.is_empty() {
+            items.push(Self::menu_item("-", None, MenuAction::None));
+        }
+        items.push(MenuItem {
+            checked: self.state.focus_mode,
+            ..Self::menu_item_hint(
+                "Focus Mode",
+                Some(Icon::Maximize),
+                MenuAction::FocusMode,
+                "Ctrl+Shift+F",
+            )
+        });
+        items.push(Self::menu_item(
+            "Previous Versions",
+            Some(Icon::History),
+            MenuAction::PreviousVersions,
+        ));
+        items.push(Self::menu_item_hint(
+            "Daily Note",
+            Some(Icon::FileText),
+            MenuAction::DailyNote,
+            "Ctrl+Shift+D",
+        ));
+        items.push(Self::menu_item("-", None, MenuAction::None));
         let troubled = self.state.session().is_some_and(|s| {
             matches!(
                 s.save,
@@ -2760,29 +3915,57 @@ impl App {
             ));
             items.push(Self::menu_item(
                 "Save a Copy",
-                Some(Icon::Copy),
+                Some(Icon::Files),
                 MenuAction::SaveCopy,
             ));
             items.push(Self::menu_item("-", None, MenuAction::None));
         }
         if trash {
-            items.push(Self::menu_item(
+            items.push(Self::menu_item_hint(
                 "Restore",
                 Some(Icon::RotateCcw),
                 MenuAction::RestoreNote,
+                "Ctrl+Shift+T",
             ));
             items.push(MenuItem {
                 danger: true,
-                ..Self::menu_item(
+                ..Self::menu_item_hint(
                     "Delete Forever",
                     Some(Icon::Trash2),
                     MenuAction::DeleteForever,
+                    "Delete",
+                )
+            });
+        } else if archived {
+            items.push(Self::menu_item(
+                "Unarchive",
+                Some(Icon::Archive),
+                MenuAction::UnarchiveNote,
+            ));
+            items.push(Self::menu_item(
+                "Export as HTML",
+                Some(Icon::Upload),
+                MenuAction::ExportHtml,
+            ));
+            items.push(Self::menu_item("-", None, MenuAction::None));
+            items.push(MenuItem {
+                danger: true,
+                ..Self::menu_item_hint(
+                    "Move to Trash",
+                    Some(Icon::Trash2),
+                    MenuAction::TrashNote,
+                    "Delete",
                 )
             });
         } else {
             items.push(Self::menu_item(
+                "Archive",
+                Some(Icon::Archive),
+                MenuAction::ArchiveNote,
+            ));
+            items.push(Self::menu_item(
                 "Duplicate",
-                Some(Icon::Copy),
+                Some(Icon::Files),
                 MenuAction::Duplicate,
             ));
             items.push(Self::menu_item(
@@ -2792,24 +3975,39 @@ impl App {
             ));
             items.push(Self::menu_item(
                 "Export Note…",
-                Some(Icon::Download),
+                Some(Icon::Upload),
                 MenuAction::ExportNote,
+            ));
+            items.push(Self::menu_item(
+                "Export as HTML",
+                Some(Icon::Upload),
+                MenuAction::ExportHtml,
             ));
             items.push(Self::menu_item(
                 "Download Note",
                 Some(Icon::Download),
                 MenuAction::DownloadNote,
             ));
+            items.push(Self::menu_item(
+                "Import Folder…",
+                Some(Icon::FolderInput),
+                MenuAction::ImportFolder,
+            ));
             items.push(Self::menu_item("-", None, MenuAction::None));
             items.push(MenuItem {
                 danger: true,
-                ..Self::menu_item("Move to Trash", Some(Icon::Trash2), MenuAction::TrashNote)
+                ..Self::menu_item_hint(
+                    "Move to Trash",
+                    Some(Icon::Trash2),
+                    MenuAction::TrashNote,
+                    "Delete",
+                )
             });
         }
         self.state.menu = Some(Menu {
-            x: (self.mouse.x - 230.0 * self.zoom()).max(8.0),
+            x: (self.mouse.x - 250.0 * self.zoom()).max(8.0),
             y: self.mouse.y,
-            width: 230.0 * self.zoom(),
+            width: 250.0 * self.zoom(),
             items,
             active: None,
             submenu: None,
@@ -2823,9 +4021,41 @@ impl App {
         });
     }
 
+    /// Formatting tools that did not fit the toolbar rows.
+    fn open_toolbar_menu(&mut self) {
+        let items: Vec<MenuItem> = self
+            .cache
+            .toolbar_hidden
+            .iter()
+            .filter_map(|&index| {
+                let (label, hint) = editor::TOOL_LABELS.get(index).copied().flatten()?;
+                Some(Self::menu_item_hint(
+                    label,
+                    None,
+                    MenuAction::ToolbarTool(index),
+                    hint,
+                ))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.state.menu = Some(Menu {
+            x: (self.mouse.x - 220.0 * self.zoom()).max(8.0),
+            y: self.mouse.y,
+            width: 220.0 * self.zoom(),
+            items,
+            active: None,
+            submenu: None,
+            kind: MenuKind::Toolbar,
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
     fn open_folder_pick_menu(&mut self) {
         use crate::ui::icons::Icon;
-        if self.state.scope == Scope::Trash {
+        if self.state.scope.read_only() {
             return;
         }
         let Some((folder, name)) = self.state.selected.clone() else {
@@ -2872,21 +4102,26 @@ impl App {
             .session()
             .is_some_and(|s| s.buffer.has_selection());
         let read_only =
-            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope == Scope::Trash;
+            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope.read_only();
         let mut items = vec![
             MenuItem {
                 disabled: !has_selection || read_only,
-                ..Self::menu_item("Cut", Some(Icon::Scissors), MenuAction::Cut)
+                ..Self::menu_item_hint("Cut", Some(Icon::Scissors), MenuAction::Cut, "Ctrl+X")
             },
             MenuItem {
                 disabled: !has_selection,
-                ..Self::menu_item("Copy", Some(Icon::Copy), MenuAction::Copy)
+                ..Self::menu_item_hint("Copy", Some(Icon::Copy), MenuAction::Copy, "Ctrl+C")
             },
             MenuItem {
                 disabled: read_only,
-                ..Self::menu_item("Paste", Some(Icon::ClipboardPaste), MenuAction::Paste)
+                ..Self::menu_item_hint(
+                    "Paste",
+                    Some(Icon::ClipboardPaste),
+                    MenuAction::Paste,
+                    "Ctrl+V",
+                )
             },
-            Self::menu_item("Select All", None, MenuAction::SelectAll),
+            Self::menu_item_hint("Select All", None, MenuAction::SelectAll, "Ctrl+A"),
         ];
         // Spelling suggestions for the word under the caret.
         if self.state.settings.spell_check && !read_only {
@@ -3067,7 +4302,40 @@ impl App {
                     folder, file_name, ..
                 },
                 MenuAction::TrashNote,
-            ) => self.confirm_trash(folder.clone(), file_name.clone()),
+            ) => self.trash_instant(folder, file_name),
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::ArchiveNote,
+            ) => {
+                let answer = self.actions().archive_note(folder, file_name);
+                self.show_adapter(answer);
+            }
+            (MenuKind::Note { file_name, .. }, MenuAction::UnarchiveNote) => {
+                let answer = self.actions().unarchive_note(file_name);
+                self.show_adapter(answer);
+            }
+            (
+                MenuKind::Note {
+                    folder, file_name, ..
+                },
+                MenuAction::ExportHtml,
+            ) => {
+                let answer = adapter::export_html(&self.store, folder, file_name);
+                self.show_adapter(answer);
+            }
+            (_, MenuAction::ImportFolder) => {
+                self.start_import_folder();
+            }
+            (_, MenuAction::DailyNote) => {
+                self.actions().daily_note();
+                self.state.focus = Focus::Editor;
+            }
+            (_, MenuAction::Undo) => self.undo(),
+            (_, MenuAction::Redo) => self.redo(),
+            (_, MenuAction::Find) => self.open_find(),
+            (_, MenuAction::ToolbarTool(index)) => self.toolbar(index),
             (
                 MenuKind::Note {
                     folder, file_name, ..
@@ -3093,15 +4361,7 @@ impl App {
                 }
             }
             (MenuKind::Note { file_name, .. }, MenuAction::DeleteForever) => {
-                self.open_dialog(Dialog::Confirm(Confirm {
-                    title: "Delete Forever?".into(),
-                    message: "This note will be deleted forever. This cannot be undone.".into(),
-                    danger: true,
-                    action: ConfirmAction::DeleteForever {
-                        file_name: file_name.clone(),
-                    },
-                    input: None,
-                }));
+                self.delete_forever_confirm(file_name.clone());
             }
             (MenuKind::MoveTo { folder, file_name }, MenuAction::MoveToFolder(dest)) => {
                 if &dest != folder {
@@ -3109,6 +4369,7 @@ impl App {
                 }
             }
             (MenuKind::Folder { name }, MenuAction::RenameFolder) => {
+                self.state.confirm_edit = crate::ui::core::FieldEdit::all(&name.clone());
                 self.open_dialog(Dialog::Confirm(Confirm {
                     title: "Rename Folder".into(),
                     message: "The notes inside stay where they are.".into(),
@@ -3132,6 +4393,8 @@ impl App {
             (_, MenuAction::Sort(sort)) => {
                 self.state.sort = sort;
                 self.actions().ensure_selection();
+                adapter::save_view_prefs(&mut self.state);
+                self.mark_settings_dirty();
             }
             (_, MenuAction::FocusMode) => {
                 self.state.focus_mode = !self.state.focus_mode;
@@ -3167,26 +4430,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    fn confirm_trash(&mut self, folder: String, name: String) {
-        let title = self
-            .state
-            .notes
-            .iter()
-            .find(|n| n.folder == folder && n.file_name == name)
-            .map(|n| crate::model::display::title(&n.content))
-            .unwrap_or_else(|| "Untitled".into());
-        self.open_dialog(Dialog::Confirm(Confirm {
-            title: "Move to Trash?".into(),
-            message: format!("“{title}” will move to Trash. You can restore it from there."),
-            danger: false,
-            action: ConfirmAction::TrashNote {
-                folder,
-                file_name: name,
-            },
-            input: None,
-        }));
     }
 
     fn open_versions(&mut self, folder: String, name: String) {
@@ -3227,6 +4470,109 @@ impl App {
 }
 
 impl App {
+    /// Run a command-palette command by id (see ui::core::COMMANDS).
+    fn run_command(&mut self, id: &str) {
+        match id {
+            "new-note" => {
+                self.actions().new_note();
+                self.state.focus = Focus::Editor;
+            }
+            "daily-note" => {
+                self.actions().daily_note();
+                self.state.focus = Focus::Editor;
+            }
+            "preferences" => self.open_dialog(Dialog::Preferences { page: 0 }),
+            "shortcuts" => self.open_dialog(Dialog::Shortcuts),
+            "about" => self.open_dialog(Dialog::About),
+            "focus-mode" => self.state.focus_mode = !self.state.focus_mode,
+            "cycle-view" => {
+                let next = match self.state.settings.view_mode.as_str() {
+                    "edit" => "split",
+                    "split" => "preview",
+                    _ => "edit",
+                };
+                self.state.settings.view_mode = next.into();
+                self.mark_settings_dirty();
+            }
+            "pin" => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    if !self.state.scope.read_only() {
+                        self.actions().toggle_pin(&folder, &name);
+                    }
+                }
+            }
+            "archive" => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    let answer = if self.state.scope == Scope::Archive {
+                        self.actions().unarchive_note(&name)
+                    } else if self.state.scope == Scope::Trash {
+                        adapter::AdapterAnswer::Toast(
+                            "Restore the note first, then archive it.".to_string(),
+                        )
+                    } else {
+                        self.actions().archive_note(&folder, &name)
+                    };
+                    self.show_adapter(answer);
+                }
+            }
+            "trash" => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    if self.state.scope == Scope::Trash {
+                        self.delete_forever_confirm(name);
+                    } else {
+                        self.trash_instant(&folder, &name);
+                    }
+                }
+            }
+            "restore-last" => {
+                if let Some(note) = self.state.trash.first() {
+                    let name = note.file_name.clone();
+                    self.actions().restore_note(&name);
+                    if self.state.dialog.is_none() {
+                        self.toast("Note restored");
+                    }
+                } else {
+                    self.toast("Trash is empty");
+                }
+            }
+            "empty-trash" => {
+                if self.state.trash.is_empty() {
+                    self.toast("Trash is empty");
+                } else {
+                    let count = self.state.trash.len();
+                    self.open_dialog(Dialog::Confirm(Confirm {
+                        title: "Empty Trash?".into(),
+                        message: format!(
+                            "All {count} {} in Trash will be deleted forever. This cannot be undone.",
+                            if count == 1 { "note" } else { "notes" }
+                        ),
+                        danger: true,
+                        action: ConfirmAction::EmptyTrash,
+                        input: None,
+                    }));
+                }
+            }
+            "new-folder" => {
+                self.state.folder_name.clear();
+                self.state.folder_edit = crate::ui::core::FieldEdit::default();
+                self.open_dialog(Dialog::FolderForm { error: None });
+                self.state.focus = Focus::FolderName;
+            }
+            "import-folder" => {
+                self.start_import_folder();
+            }
+            "export-html" => {
+                if let Some((folder, name)) = self.state.selected.clone() {
+                    let answer = adapter::export_html(&self.store, &folder, &name);
+                    self.show_adapter(answer);
+                }
+            }
+            "find" => self.open_find(),
+            _ => {}
+        }
+        self.ask_frame();
+    }
+
     fn dialog_action(&mut self, act: DlgAct) {
         match act {
             DlgAct::Close | DlgAct::Cancel => {
@@ -3305,11 +4651,44 @@ impl App {
                     .run(move || Done::Export(store.export_all().map_err(|e| e.to_string())));
                 self.jobs.push(receiver);
             }
+            DlgAct::ImportFolder => {
+                self.start_import_folder();
+            }
+            DlgAct::ExportHtml => {
+                let answer = adapter::export_all_html(&self.store);
+                self.show_adapter(answer);
+            }
+            DlgAct::SettingsExport => {
+                let answer = adapter::export_settings(&self.store);
+                self.show_adapter(answer);
+            }
+            DlgAct::SettingsImport => {
+                if let Some(answer) = adapter::import_settings(&self.store, &mut self.state) {
+                    self.show_adapter(answer);
+                }
+            }
+            DlgAct::SettingsReset => {
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Reset Settings?".into(),
+                    message: "Every setting goes back to its default. Your notes are not touched."
+                        .into(),
+                    danger: false,
+                    action: ConfirmAction::ResetSettings,
+                    input: None,
+                }));
+            }
             DlgAct::OpenDataFolder => {
                 if !shell::open_folder(&self.folder) {
                     self.toast("Could not open the data folder");
                 }
             }
+            DlgAct::OpenNotesFolder => {
+                if !shell::open_folder(&self.folder.join("Notes")) {
+                    self.toast("Could not open the Notes folder");
+                }
+            }
+            DlgAct::OpenShortcuts => self.open_dialog(Dialog::Shortcuts),
+            DlgAct::OpenPreferences => self.open_dialog(Dialog::Preferences { page: 0 }),
             DlgAct::Support => {
                 if !shell::open_url("https://t.me/AskKawaBot") {
                     self.toast("Could not open Telegram — support is @AskKawaBot");
@@ -3321,18 +4700,28 @@ impl App {
                 }
             }
             DlgAct::QuickPick(index) => {
-                if let Some(Dialog::QuickSwitcher { query, .. }) = &self.state.dialog {
-                    // The same ranking the switcher drew its rows
-                    // from, so the row clicked is the note opened.
-                    let picks = dialogs::quick_results(&self.state, query);
-                    if let Some(note) = picks
-                        .get(index)
-                        .and_then(|&i| self.state.notes.get(i))
-                        .map(|note| (note.folder.clone(), note.file_name.clone()))
-                    {
-                        self.close_dialog();
-                        self.actions().select(note.0, note.1, true);
-                        self.state.focus = Focus::Editor;
+                if let Some(Dialog::QuickSwitcher { query, .. }) = &self.state.dialog.clone() {
+                    // The same rows the switcher drew, so the row
+                    // clicked is the note opened or command run.
+                    match dialogs::quick_rows(&self.state, query).get(index) {
+                        Some(dialogs::QuickRow::Note(i)) => {
+                            if let Some(note) = self
+                                .state
+                                .notes
+                                .get(*i)
+                                .map(|note| (note.folder.clone(), note.file_name.clone()))
+                            {
+                                self.close_dialog();
+                                self.actions().select(note.0, note.1, true);
+                                self.state.focus = Focus::Editor;
+                            }
+                        }
+                        Some(dialogs::QuickRow::Command(id)) => {
+                            let id = *id;
+                            self.close_dialog();
+                            self.run_command(id);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -3344,7 +4733,7 @@ impl App {
                                 self.close_dialog();
                                 self.actions()
                                     .select(folder.clone(), file_name.clone(), true);
-                                if self.state.scope == Scope::Trash
+                                if self.state.scope.read_only()
                                     || self.state.session().is_none_or(|s| s.read_only())
                                 {
                                     self.toast("Restore the note first, then restore a version");
@@ -3394,7 +4783,7 @@ impl App {
                 match self.actions().create_folder(&name) {
                     Ok(()) => {
                         self.close_dialog();
-                        self.actions().set_scope(Scope::Folder(name));
+                        self.change_scope(Scope::Folder(name));
                         self.state.focus = Focus::List;
                     }
                     Err(error) => {
@@ -3407,10 +4796,13 @@ impl App {
         self.close_dialog();
         match confirm.action {
             ConfirmAction::TrashNote { folder, file_name } => {
-                self.actions().trash_note(&folder, &file_name);
-                if self.state.dialog.is_none() {
-                    self.toast("Moved to Trash");
-                }
+                self.trash_instant(&folder, &file_name);
+            }
+            ConfirmAction::ResetSettings => {
+                let answer = adapter::reset_settings(&self.store, &mut self.state);
+                self.refresh_theme();
+                self.cache.lines.clear();
+                self.show_adapter(answer);
             }
             ConfirmAction::DeleteForever { file_name } => {
                 self.actions().delete_forever(&file_name);
@@ -3427,7 +4819,7 @@ impl App {
             ConfirmAction::DeleteFolder { name } => {
                 self.actions().delete_folder(&name);
                 if self.state.dialog.is_none() {
-                    self.toast("Folder moved to Trash");
+                    self.toast("Folder deleted — its notes moved to No folder");
                 }
             }
             ConfirmAction::RenameFolder { name } => {
@@ -3465,7 +4857,7 @@ impl App {
         force: bool,
         change: impl FnOnce(&mut NoteSession),
     ) {
-        if self.state.scope == Scope::Trash {
+        if self.state.scope.read_only() {
             return;
         }
         let Some(session) = self.state.session() else {
@@ -3543,7 +4935,7 @@ impl App {
     }
 
     fn undo(&mut self) {
-        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+        if self.state.scope.read_only() || self.state.session().is_some_and(|s| s.read_only()) {
             return;
         }
         let mut done = false;
@@ -3566,7 +4958,7 @@ impl App {
     }
 
     fn redo(&mut self) {
-        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+        if self.state.scope.read_only() || self.state.session().is_some_and(|s| s.read_only()) {
             return;
         }
         let mut done = false;
@@ -3620,6 +5012,29 @@ impl App {
     }
 
     fn paste(&mut self) {
+        // A picture on the clipboard pastes as a picture: kept
+        // in Notes/assets/ and linked at the caret. Text is the
+        // fallback, so Ctrl+V never does nothing when there was
+        // text to paste.
+        if self.can_edit_open_note()
+            && clipboard::has_image()
+            && let Some(image) = clipboard::get_image()
+        {
+            let notes_dir = self.folder.join("Notes");
+            match assets::save_pasted_png(&notes_dir, &image.png) {
+                Ok(saved) => {
+                    self.insert_picture_link(&saved);
+                    return;
+                }
+                Err(error) => {
+                    // The picture could not be kept, but a clipboard
+                    // can hold text beside an image: fall through so
+                    // Ctrl+V still pastes the text instead of doing
+                    // nothing.
+                    self.toast(format!("Could not keep the pasted picture: {error}"));
+                }
+            }
+        }
         if let Some(text) = clipboard::get_text() {
             if !text.is_empty() {
                 // Paste is its own undo step, never merged with typing.
@@ -3714,7 +5129,7 @@ impl App {
     }
 
     fn toggle_task(&mut self, index: usize) {
-        if self.state.scope == Scope::Trash {
+        if self.state.scope.read_only() {
             return;
         }
         self.edit(|session| {
@@ -3813,7 +5228,7 @@ impl App {
     /// Replace the match that is selected; with none selected, first
     /// select the next match so the person sees what will change.
     fn replace_one(&mut self) {
-        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+        if self.state.scope.read_only() || self.state.session().is_some_and(|s| s.read_only()) {
             return;
         }
         let matches = self.find_matches();
@@ -3841,10 +5256,12 @@ impl App {
         }
     }
 
-    /// Replace every match in the note, however many: the matcher stops
-    /// at its cap, so the text is walked in passes until none are left.
+    /// Replace every match in the note in one pass over the
+    /// text (`search::replace_all`): the old cap-sized passes
+    /// re-folded the note per pass and went quadratic on
+    /// match-dense notes.
     fn replace_all(&mut self) {
-        if self.state.scope == Scope::Trash || self.state.session().is_some_and(|s| s.read_only()) {
+        if self.state.scope.read_only() || self.state.session().is_some_and(|s| s.read_only()) {
             return;
         }
         let query = self.state.find_query.clone();
@@ -3855,31 +5272,10 @@ impl App {
             return;
         };
         let replacement = self.state.replace_text.clone();
-        let mut out = String::with_capacity(text.len());
-        let mut from = 0;
-        let mut count = 0usize;
-        loop {
-            let found = crate::model::search::find_matches(&text[from..], &query);
-            let ranges = found.ranges;
-            if ranges.is_empty() {
-                break;
-            }
-            let mut last = 0;
-            for (start, end) in &ranges {
-                out.push_str(&text[from + last..from + start]);
-                out.push_str(&replacement);
-                last = *end;
-            }
-            count += ranges.len();
-            from += last;
-            if !found.truncated {
-                break;
-            }
-        }
+        let (out, count) = crate::model::search::replace_all(&text, &query, &replacement);
         if count == 0 {
             return;
         }
-        out.push_str(&text[from..]);
         self.edit(|session| {
             let caret = session.buffer.caret().min(out.len());
             session.buffer.set_text(&out);
@@ -3934,8 +5330,196 @@ fn key_down_now(vk: i32) -> bool {
 }
 
 impl App {
+    /// One key in a one-line field: Ctrl+A selects (never clears),
+    /// paste/cut/copy work, caret and selection move like a standard
+    /// field. Returns true when the text changed.
+    fn field_key(
+        text: &mut String,
+        edit: &mut crate::ui::core::FieldEdit,
+        vk: u32,
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<bool> {
+        edit.clamp_to(text);
+        let changed = match vk {
+            0x41 if ctrl => {
+                edit.select_all(text);
+                false
+            }
+            0x43 if ctrl => {
+                let selected = edit.selected(text).to_string();
+                if !selected.is_empty() {
+                    clipboard::set_text(&selected);
+                }
+                false
+            }
+            0x58 if ctrl => {
+                let selected = edit.selected(text).to_string();
+                if selected.is_empty() {
+                    return Some(false);
+                }
+                if !clipboard::set_text(&selected) {
+                    return Some(false);
+                }
+                edit.backspace(text)
+            }
+            0x56 if ctrl => match clipboard::get_text() {
+                Some(pasted) => edit.insert(text, &pasted),
+                None => false,
+            },
+            0x08 if ctrl => edit.delete_word_back(text),
+            0x08 => edit.backspace(text),
+            0x2E if ctrl => edit.delete_word_forward(text),
+            0x2E => edit.delete(text),
+            0x25 if ctrl => {
+                edit.move_word_left(text, shift);
+                false
+            }
+            0x25 => {
+                edit.move_left(text, shift);
+                false
+            }
+            0x27 if ctrl => {
+                edit.move_word_right(text, shift);
+                false
+            }
+            0x27 => {
+                edit.move_right(text, shift);
+                false
+            }
+            0x24 => {
+                edit.home(text, shift);
+                false
+            }
+            0x23 => {
+                edit.end(text, shift);
+                false
+            }
+            // Page Up / Page Down move ten lines, selecting with
+            // Shift, as every standard field does.
+            0x21 => {
+                let line = edit.line_of(text);
+                edit.move_to_line(text, line.saturating_sub(10), shift);
+                false
+            }
+            0x22 => {
+                let line = edit.line_of(text);
+                let last = text.matches('\n').count();
+                edit.move_to_line(text, (line + 10).min(last), shift);
+                false
+            }
+            _ => return None,
+        };
+        Some(changed)
+    }
+
+    /// Enter/Space/arrows on the current Tab stop. True when handled.
+    fn tab_stop_key(&mut self, vk: u32, window: Window) -> bool {
+        let Some(current) = self.tab_current.clone() else {
+            return false;
+        };
+        match vk {
+            0x0D | 0x20 => {
+                match current {
+                    Hit::SearchField => {
+                        self.state.focus = Focus::Search;
+                    }
+                    Hit::NoteCard(..) => {
+                        self.actions().open_selected(true);
+                        self.state.focus = Focus::Editor;
+                        self.tab_current = None;
+                    }
+                    Hit::EditorArea => {
+                        self.state.focus = Focus::Editor;
+                        self.tab_current = None;
+                    }
+                    Hit::ScopeAll
+                    | Hit::ScopeNoFolder
+                    | Hit::ScopeFolder(_)
+                    | Hit::ScopeArchive
+                    | Hit::ScopeTrash
+                    | Hit::ViewMode(_)
+                    | Hit::Toolbar(_) => {
+                        self.activate(current, window);
+                    }
+                    hit => {
+                        self.activate(hit, window);
+                        // Menus and dialogs take the keyboard now.
+                        if self.state.menu.is_some() || self.state.dialog.is_some() {
+                            self.tab_current = None;
+                        }
+                    }
+                }
+                self.ask_frame();
+                true
+            }
+            0x25..=0x28 => {
+                let step: i32 = if matches!(vk, 0x27 | 0x28) { 1 } else { -1 };
+                match current {
+                    Hit::ScopeAll
+                    | Hit::ScopeNoFolder
+                    | Hit::ScopeFolder(_)
+                    | Hit::ScopeArchive
+                    | Hit::ScopeTrash => {
+                        let scopes: Vec<Hit> = self
+                            .hits
+                            .0
+                            .iter()
+                            .map(|(_, hit)| hit.clone())
+                            .filter(|hit| tab_rank(hit) == Some(8))
+                            .collect();
+                        if scopes.is_empty() {
+                            return false;
+                        }
+                        let at = scopes.iter().position(|hit| hit == &current).unwrap_or(0);
+                        let next = scopes
+                            [(at as i32 + step).rem_euclid(scopes.len() as i32) as usize]
+                            .clone();
+                        self.tab_current = Some(next.clone());
+                        self.activate(next, window);
+                        true
+                    }
+                    Hit::ViewMode(_) => {
+                        let modes = ["edit", "split", "preview"];
+                        let at = modes
+                            .iter()
+                            .position(|mode| *mode == self.state.settings.view_mode)
+                            .unwrap_or(0);
+                        let next =
+                            modes[(at as i32 + step).rem_euclid(modes.len() as i32) as usize];
+                        self.tab_current = Some(Hit::ViewMode(next));
+                        self.activate(Hit::ViewMode(next), window);
+                        true
+                    }
+                    Hit::Toolbar(index) => {
+                        let tools: Vec<usize> = self
+                            .hits
+                            .0
+                            .iter()
+                            .filter_map(|(_, hit)| match hit {
+                                Hit::Toolbar(i) if *i < 1000 => Some(*i),
+                                _ => None,
+                            })
+                            .collect();
+                        if tools.is_empty() {
+                            return false;
+                        }
+                        let at = tools.iter().position(|i| *i == index).unwrap_or(0);
+                        let next =
+                            tools[(at as i32 + step).rem_euclid(tools.len() as i32) as usize];
+                        self.tab_current = Some(Hit::Toolbar(next));
+                        self.ask_frame();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// True when the key was handled and Windows should not see it again.
-    fn key_down(&mut self, _window: Window, wparam: WPARAM) -> bool {
+    fn key_down(&mut self, window: Window, wparam: WPARAM) -> bool {
         let vk = wparam.0 as u32;
         let ctrl = key_down_now(VK_CONTROL.0 as i32);
         let shift = key_down_now(VK_SHIFT.0 as i32);
@@ -3958,10 +5542,30 @@ impl App {
                 }
                 0x4F => {
                     // O
+                    self.state.quick_edit = crate::ui::core::FieldEdit::default();
                     self.open_dialog(Dialog::QuickSwitcher {
                         query: String::new(),
                         active: 0,
                     });
+                    return true;
+                }
+                0xBC => {
+                    // , Preferences
+                    self.open_dialog(Dialog::Preferences { page: 0 });
+                    self.ask_frame();
+                    return true;
+                }
+                0x44 if shift => {
+                    // Shift+D daily note
+                    self.actions().daily_note();
+                    self.state.focus = Focus::Editor;
+                    self.ask_frame();
+                    return true;
+                }
+                0x09 => {
+                    // Ctrl+Tab / Ctrl+Shift+Tab: the Tab ring from
+                    // anywhere, including the editor.
+                    self.tab_move(shift);
                     return true;
                 }
                 0x46 if shift => {
@@ -4038,10 +5642,24 @@ impl App {
                 _ => {}
             }
         }
+        // Plain Tab walks the main-window ring except where Tab has
+        // its standard local job (editor indent, find/replace swap).
+        if vk == 0x09 && !ctrl && matches!(self.state.focus, Focus::List | Focus::Search) {
+            self.tab_move(shift);
+            return true;
+        }
+        if self.tab_current.is_some()
+            && matches!(self.state.focus, Focus::List)
+            && self.tab_stop_key(vk, window)
+        {
+            return true;
+        }
         match vk {
             0x1B => {
                 // Esc
-                if self.state.find_open {
+                if self.tab_current.take().is_some() {
+                    // First Esc just drops the ring.
+                } else if self.state.find_open {
                     self.state.find_open = false;
                     self.state.focus = Focus::Editor;
                 } else if self.state.focus_mode {
@@ -4049,6 +5667,7 @@ impl App {
                 } else if !self.state.search.is_empty() {
                     self.state.search.clear();
                     self.state.search_applied.clear();
+                    self.state.search_edit = crate::ui::core::FieldEdit::default();
                 } else if self.state.focus == Focus::Editor {
                     self.state.focus = Focus::List;
                 }
@@ -4060,19 +5679,13 @@ impl App {
                 && self.state.focus != Focus::Find
                 && self.state.focus != Focus::Replace =>
             {
-                // Delete: trash the open note (or delete forever in Trash).
+                // Delete: trash the open note at once, with Undo on
+                // the toast (delete forever in Trash asks first).
                 if let Some((folder, name)) = self.state.selected.clone() {
                     if self.state.scope == Scope::Trash {
-                        self.open_dialog(Dialog::Confirm(Confirm {
-                            title: "Delete Forever?".into(),
-                            message: "This note will be deleted forever. This cannot be undone."
-                                .into(),
-                            danger: true,
-                            action: ConfirmAction::DeleteForever { file_name: name },
-                            input: None,
-                        }));
+                        self.delete_forever_confirm(name);
                     } else {
-                        self.confirm_trash(folder, name);
+                        self.trash_instant(&folder, &name);
                     }
                 }
                 self.ask_frame();
@@ -4081,6 +5694,7 @@ impl App {
             0x71 => {
                 // F2 rename folder
                 if let Scope::Folder(name) = self.state.scope.clone() {
+                    self.state.confirm_edit = crate::ui::core::FieldEdit::all(&name.clone());
                     self.open_dialog(Dialog::Confirm(Confirm {
                         title: "Rename Folder".into(),
                         message: "The notes inside stay where they are.".into(),
@@ -4097,9 +5711,9 @@ impl App {
             }
             _ => match self.state.focus {
                 Focus::Editor => self.editor_key(vk, ctrl, shift, alt),
-                Focus::Search => self.search_key(vk, ctrl),
+                Focus::Search => self.search_key(vk, ctrl, shift),
                 Focus::Find => self.find_key(vk, ctrl, shift),
-                Focus::Replace => self.replace_key(vk, ctrl),
+                Focus::Replace => self.replace_key(vk, ctrl, shift),
                 Focus::List => self.list_key(vk, shift),
                 _ => false,
             },
@@ -4435,13 +6049,12 @@ impl App {
     }
 
     fn dialog_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
-        let _ = ctrl;
         match self.state.dialog.clone() {
             Some(Dialog::QuickSwitcher { query, active }) => match vk {
                 0x1B => self.close_dialog(),
                 0x28 | 0x22 => {
-                    // Down / PageDown through the picks.
-                    let picks = dialogs::quick_results(&self.state, &query);
+                    // Down / PageDown through the rows.
+                    let picks = dialogs::quick_rows(&self.state, &query);
                     let step = if vk == 0x22 { 10 } else { 1 };
                     let next = (active + step).min(picks.len().saturating_sub(1));
                     self.state.dialog = Some(Dialog::QuickSwitcher {
@@ -4461,12 +6074,17 @@ impl App {
                     self.dialog_action(DlgAct::QuickPick(active));
                     return true;
                 }
-                0x08 => {
+                _ => {
                     let mut query = query;
-                    query.pop();
-                    self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
+                    let mut edit = self.state.quick_edit;
+                    match Self::field_key(&mut query, &mut edit, vk, ctrl, shift) {
+                        Some(_) => {
+                            self.state.quick_edit = edit;
+                            self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
+                        }
+                        None => return false,
+                    }
                 }
-                _ => return false,
             },
             Some(Dialog::Confirm(confirm)) => match vk {
                 0x1B => {
@@ -4497,14 +6115,22 @@ impl App {
                         }
                     }
                 }
-                0x08 => {
-                    if let Some(Dialog::Confirm(current)) = &mut self.state.dialog {
-                        if let Some(input) = &mut current.input {
-                            input.pop();
+                _ => {
+                    if confirm.input.is_none() {
+                        return false;
+                    }
+                    let mut text = confirm.input.clone().unwrap_or_default();
+                    let mut edit = self.state.confirm_edit;
+                    match Self::field_key(&mut text, &mut edit, vk, ctrl, shift) {
+                        Some(_) => {
+                            self.state.confirm_edit = edit;
+                            if let Some(Dialog::Confirm(current)) = &mut self.state.dialog {
+                                current.input = Some(text);
+                            }
                         }
+                        None => return false,
                     }
                 }
-                _ => return false,
             },
             Some(Dialog::FolderForm { .. }) => match vk {
                 0x1B => {
@@ -4521,10 +6147,16 @@ impl App {
                     }
                     return true;
                 }
-                0x08 => {
-                    self.state.folder_name.pop();
+                _ => {
+                    let mut text = std::mem::take(&mut self.state.folder_name);
+                    let mut edit = self.state.folder_edit;
+                    let handled = Self::field_key(&mut text, &mut edit, vk, ctrl, shift);
+                    self.state.folder_name = text;
+                    self.state.folder_edit = edit;
+                    if handled.is_none() {
+                        return false;
+                    }
                 }
-                _ => return false,
             },
             Some(_) => return self.generic_dialog_key(vk, shift),
             None => return false,
@@ -4538,22 +6170,14 @@ impl App {
         if visible.is_empty() {
             return false;
         }
-        let pool = if self.state.scope == Scope::Trash {
-            &self.state.trash
-        } else {
-            &self.state.notes
-        };
+        let pool = self.state.pool();
         let current = self.state.selected.as_ref().and_then(|(f, n)| {
             visible
                 .iter()
                 .position(|&i| &pool[i].folder == f && &pool[i].file_name == n)
         });
         let pick = |app: &mut App, index: usize| {
-            let pool = if app.state.scope == Scope::Trash {
-                &app.state.trash
-            } else {
-                &app.state.notes
-            };
+            let pool = app.state.pool();
             let note = &pool[visible[index]];
             let (folder, name) = (note.folder.clone(), note.file_name.clone());
             app.actions().select(folder, name, false);
@@ -4575,6 +6199,17 @@ impl App {
             }
             0x23 => {
                 pick(self, visible.len() - 1);
+                true
+            }
+            0x22 => {
+                // PageDown: ten notes on.
+                let next = current.map_or(0, |c| (c + 10).min(visible.len() - 1));
+                pick(self, next);
+                true
+            }
+            0x21 => {
+                let next = current.map_or(0, |c| c.saturating_sub(10));
+                pick(self, next);
                 true
             }
             0x0D => {
@@ -4599,23 +6234,11 @@ impl App {
         }
     }
 
-    fn search_key(&mut self, vk: u32, ctrl: bool) -> bool {
+    fn search_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
-            0x08 => {
-                self.state.search.pop();
-                self.search_changed();
-                true
-            }
             0x0D => {
                 let visible = actions::visible_indices(&self.state);
-                // The indices are into the trash pool in Trash
-                // scope, the notes pool otherwise — the same pool
-                // the list drew from.
-                let pool = if self.state.scope == Scope::Trash {
-                    &self.state.trash
-                } else {
-                    &self.state.notes
-                };
+                let pool = self.state.pool();
                 if let Some(&first) = visible.first() {
                     let note = &pool[first];
                     let (folder, name) = (note.folder.clone(), note.file_name.clone());
@@ -4628,12 +6251,21 @@ impl App {
                 self.state.focus = Focus::List;
                 self.list_key(vk, false)
             }
-            0x41 if ctrl => {
-                self.state.search.clear();
-                self.search_changed();
-                true
+            _ => {
+                let mut text = std::mem::take(&mut self.state.search);
+                let mut edit = self.state.search_edit;
+                let handled = Self::field_key(&mut text, &mut edit, vk, ctrl, shift);
+                self.state.search = text;
+                self.state.search_edit = edit;
+                match handled {
+                    Some(true) => {
+                        self.search_changed();
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
             }
-            _ => false,
         }
     }
 
@@ -4645,28 +6277,14 @@ impl App {
 
     fn find_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
-            0x08 => {
-                let text = &mut self.state.find_query;
-                let at = crate::textedit::buffer::prev_grapheme(text, text.len());
-                text.truncate(at);
-                self.state.find_current = 0;
-                true
-            }
-            0x56 if ctrl => {
-                if let Some(pasted) = crate::sys::clipboard::get_text() {
-                    self.state
-                        .find_query
-                        .push_str(&pasted.replace(['\r', '\n'], " "));
-                    self.state.find_current = 0;
-                }
-                true
-            }
             0x0D => {
                 self.find_step(!shift);
                 true
             }
             0x09 => {
                 self.state.focus = Focus::Replace;
+                self.state.replace_edit =
+                    crate::ui::core::FieldEdit::at_end(&self.state.replace_text.clone());
                 true
             }
             0x72 => {
@@ -4674,44 +6292,44 @@ impl App {
                 self.find_step(!shift);
                 true
             }
-            0x41 if ctrl => {
-                self.state.find_query.clear();
-                self.state.find_current = 0;
-                true
+            _ => {
+                let mut text = std::mem::take(&mut self.state.find_query);
+                let mut edit = self.state.find_edit;
+                let handled = Self::field_key(&mut text, &mut edit, vk, ctrl, shift);
+                self.state.find_query = text;
+                self.state.find_edit = edit;
+                match handled {
+                    Some(true) => {
+                        self.state.find_current = 0;
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
             }
-            _ => false,
         }
     }
 
-    fn replace_key(&mut self, vk: u32, ctrl: bool) -> bool {
+    fn replace_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
-            0x08 => {
-                let text = &mut self.state.replace_text;
-                let at = crate::textedit::buffer::prev_grapheme(text, text.len());
-                text.truncate(at);
-                true
-            }
-            0x56 if ctrl => {
-                if let Some(pasted) = crate::sys::clipboard::get_text() {
-                    self.state
-                        .replace_text
-                        .push_str(&pasted.replace(['\r', '\n'], " "));
-                }
-                true
-            }
             0x0D => {
                 self.replace_one();
                 true
             }
             0x09 => {
                 self.state.focus = Focus::Find;
+                self.state.find_edit =
+                    crate::ui::core::FieldEdit::at_end(&self.state.find_query.clone());
                 true
             }
-            0x41 if ctrl => {
-                self.state.replace_text.clear();
-                true
+            _ => {
+                let mut text = std::mem::take(&mut self.state.replace_text);
+                let mut edit = self.state.replace_edit;
+                let handled = Self::field_key(&mut text, &mut edit, vk, ctrl, shift);
+                self.state.replace_text = text;
+                self.state.replace_edit = edit;
+                handled.is_some()
             }
-            _ => false,
         }
     }
 
@@ -4780,33 +6398,55 @@ impl App {
         match &self.state.dialog {
             Some(Dialog::QuickSwitcher { query, .. }) => {
                 let mut query = query.clone();
-                query.push(ch);
+                let mut edit = self.state.quick_edit;
+                edit.insert(&mut query, &ch.to_string());
+                self.state.quick_edit = edit;
                 self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
             }
             Some(Dialog::Confirm(confirm)) => {
-                if confirm.input.is_some() {
+                if let Some(input) = &confirm.input {
+                    let mut text = input.clone();
+                    let mut edit = self.state.confirm_edit;
+                    edit.insert(&mut text, &ch.to_string());
+                    self.state.confirm_edit = edit;
                     if let Some(Dialog::Confirm(current)) = &mut self.state.dialog {
-                        if let Some(input) = &mut current.input {
-                            input.push(ch);
-                        }
+                        current.input = Some(text);
                     }
                 }
             }
             Some(Dialog::FolderForm { .. }) => {
-                self.state.folder_name.push(ch);
+                let mut text = std::mem::take(&mut self.state.folder_name);
+                let mut edit = self.state.folder_edit;
+                edit.insert(&mut text, &ch.to_string());
+                self.state.folder_name = text;
+                self.state.folder_edit = edit;
             }
             Some(_) => {}
             None => match self.state.focus {
                 Focus::Editor => self.insert_text(&ch.to_string()),
                 Focus::Search => {
-                    self.state.search.push(ch);
+                    let mut text = std::mem::take(&mut self.state.search);
+                    let mut edit = self.state.search_edit;
+                    edit.insert(&mut text, &ch.to_string());
+                    self.state.search = text;
+                    self.state.search_edit = edit;
                     self.search_changed();
                 }
                 Focus::Find => {
-                    self.state.find_query.push(ch);
+                    let mut text = std::mem::take(&mut self.state.find_query);
+                    let mut edit = self.state.find_edit;
+                    edit.insert(&mut text, &ch.to_string());
+                    self.state.find_query = text;
+                    self.state.find_edit = edit;
                     self.state.find_current = 0;
                 }
-                Focus::Replace => self.state.replace_text.push(ch),
+                Focus::Replace => {
+                    let mut text = std::mem::take(&mut self.state.replace_text);
+                    let mut edit = self.state.replace_edit;
+                    edit.insert(&mut text, &ch.to_string());
+                    self.state.replace_text = text;
+                    self.state.replace_edit = edit;
+                }
                 _ => {}
             },
         }
@@ -4878,7 +6518,7 @@ impl App {
 
     fn editor_key_inner(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
         let read_only =
-            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope == Scope::Trash;
+            self.state.session().is_some_and(|s| s.read_only()) || self.state.scope.read_only();
         if ctrl && !alt {
             match vk {
                 0x5A if shift => {
@@ -4940,7 +6580,7 @@ impl App {
                     // raises its banner), a trashed or read-only
                     // note saves nothing.
                     self.actions().flush_current();
-                    let saved = self.state.scope != Scope::Trash
+                    let saved = !self.state.scope.read_only()
                         && self
                             .state
                             .session()
@@ -5182,6 +6822,14 @@ impl App {
 
 /// Which note a file path names, when it lives in the data folder.
 fn note_identity(folder: &Path, path: &Path) -> Option<(String, String)> {
+    // A launch argument is only ever a note file name, and WM_COPYDATA
+    // can come from any process that knows the magic. The path must
+    // be a safe bare `.md` name before anything touches the disk:
+    // no traversal, no absolute path smuggled through a relative one.
+    let name = path.file_name()?.to_str()?;
+    if !crate::model::names::is_safe_bare_md_name(name) {
+        return None;
+    }
     let canonical = path.canonicalize().ok()?;
     let notes = folder.join("Notes").canonicalize().ok()?;
     let relative = canonical.strip_prefix(&notes).ok()?;

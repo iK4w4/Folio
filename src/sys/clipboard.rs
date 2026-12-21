@@ -1,5 +1,7 @@
-//! The clipboard, text only: copy and paste as every Windows program
-//! does it, `CF_UNICODETEXT` in and out.
+//! The clipboard: text copy and paste as every Windows program does
+//! it (`CF_UNICODETEXT` in and out), and picture paste — a screenshot
+//! or a copied image read as PNG bytes the app can keep in
+//! `Notes/assets/` (see `sys::assets`).
 //!
 //! Line breaks are translated at this border and nowhere else: the
 //! clipboard's convention is `\r\n`, Folio's text is `\n`. Pasting brings
@@ -11,12 +13,14 @@ use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+
+use crate::sys::pure;
 
 /// Open the clipboard, retrying briefly: another program may hold it for
 /// a moment while it writes. The caller must close it.
@@ -115,6 +119,136 @@ pub fn set_text(text: &str) -> bool {
         })();
         let _ = CloseClipboard();
         done.is_some()
+    }
+}
+
+/// A picture read off the clipboard, as PNG bytes ready to keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastedImage {
+    pub width: u32,
+    pub height: u32,
+    /// The whole PNG file.
+    pub png: Vec<u8>,
+}
+
+/// Whether the clipboard holds a picture Folio can paste: a `PNG`
+/// format (what browsers and screenshot tools offer), or a device-
+/// independent bitmap (`CF_DIBV5`/`CF_DIB`, what Paint and Office
+/// offer). Cheap enough to ask on every paste keypress; it does not
+/// open the clipboard.
+pub fn has_image() -> bool {
+    // SAFETY: plain availability questions; no handle is lent.
+    unsafe {
+        png_format().is_some_and(|format| IsClipboardFormatAvailable(format).is_ok())
+            || IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
+            || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok()
+    }
+}
+
+/// The registered `PNG` clipboard format, if Windows grants it.
+fn png_format() -> Option<u32> {
+    // SAFETY: registering the same name always answers the same id.
+    let format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    (format != 0).then_some(format)
+}
+
+/// Read the clipboard's picture as PNG bytes. The `PNG` format is
+/// taken as-is when it really is a PNG within the size cap (no
+/// re-encode, no quality or alpha loss); a DIB is decoded and
+/// re-encoded through WIC, orientation and all. `None` when the
+/// clipboard holds no picture, or one past Folio's caps — the caller
+/// then falls back to text paste, so Ctrl+V never just does nothing
+/// when there was text to paste.
+pub fn get_image() -> Option<PastedImage> {
+    if !open() {
+        return None;
+    }
+    // SAFETY: the clipboard is open on this thread until
+    // CloseClipboard, and each lent handle is only read while locked
+    // and copied out before the clipboard closes.
+    let read = unsafe {
+        let png = png_format().and_then(|format| read_format(format));
+        let dib = if png.is_none() {
+            read_format(CF_DIBV5.0 as u32).or_else(|| read_format(CF_DIB.0 as u32))
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        (png, dib)
+    };
+    if let Some(bytes) = read.0 {
+        if pure::is_png(&bytes) && pure::encoded_image_within_cap(bytes.len()) {
+            // The size is read from the picture itself; a PNG whose
+            // header lies about being one is refused by the decode.
+            let (width, height, _) = crate::sys::image::decode_thumbnail(&bytes)?;
+            // Thumbnail decode proves it is a picture; the stored
+            // size comes from a full decode only when the picture is
+            // small enough that the thumbnail was not scaled. For a
+            // large picture the exact size is read by decoding the
+            // header shape WIC reports through decode_bgra would
+            // allocate the whole picture — instead the IHDR chunk
+            // carries it, checked here.
+            let (width, height) = png_size(&bytes).unwrap_or((width, height));
+            if pure::image_size_within_cap(width, height) {
+                return Some(PastedImage {
+                    width,
+                    height,
+                    png: bytes,
+                });
+            }
+            return None;
+        }
+    }
+    let dib = read.1?;
+    if !pure::encoded_image_within_cap(dib.len()) {
+        return None;
+    }
+    let bmp = pure::bmp_from_dib(&dib)?;
+    let (width, height, png) = crate::sys::image::to_png(&bmp)?;
+    Some(PastedImage { width, height, png })
+}
+
+/// The width and height in a PNG's IHDR chunk, when the bytes really
+/// start with one. The decode in `get_image` has already proven the
+/// file is a picture; this only reads its stated size without
+/// allocating its pixels.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !pure::is_png(bytes) || bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Copy one clipboard format's bytes out. The clipboard must be open.
+/// Oversized data is refused before copying: the cap is checked on
+/// the handle's size, so a giant clipboard picture is never read
+/// into memory just to be refused.
+///
+/// # Safety
+/// The clipboard is open on this thread, and the lent handle is only
+/// read while locked.
+unsafe fn read_format(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: as the caller promises; the lock is released on every
+    // path after it is taken.
+    unsafe {
+        if IsClipboardFormatAvailable(format).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(format).ok()?;
+        let memory = HGLOBAL(handle.0);
+        let size = GlobalSize(memory);
+        if size == 0 || size > pure::MAX_ENCODED_IMAGE_BYTES {
+            return None;
+        }
+        let pointer = GlobalLock(memory) as *const u8;
+        if pointer.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(pointer, size).to_vec();
+        let _ = GlobalUnlock(memory);
+        Some(bytes)
     }
 }
 

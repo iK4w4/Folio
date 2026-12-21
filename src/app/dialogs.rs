@@ -11,12 +11,10 @@
 //! full rect stays known for keyboard-focus reveal.
 
 use crate::app::draw::{
-    ButtonKind, Draw, blend, caret_rect, centred_in, color, dim, field_caret, icon_label_group,
-    inner_stroke,
+    ButtonKind, Draw, blend, centred_in, color, dim, field_text, icon_label_group, inner_stroke,
 };
 use crate::app::render::Hit;
 use crate::app::state::*;
-use crate::model::display;
 use crate::model::theme::PALETTES;
 use crate::sys::blur::Frost;
 use crate::sys::text::{Family, Font, Weight};
@@ -46,7 +44,15 @@ pub enum DlgAct {
     BackupRestore,
     BackupCopy,
     ExportFiles,
+    ImportFolder,
+    ExportHtml,
+    SettingsExport,
+    SettingsImport,
+    SettingsReset,
     OpenDataFolder,
+    OpenNotesFolder,
+    OpenShortcuts,
+    OpenPreferences,
     Support,
     Github,
     QuickPick(usize),
@@ -461,7 +467,14 @@ fn check_row(
 
 /// A text field: recessed fill, quiet border, optional leading icon,
 /// placeholder when empty. The caller records the `Field` act.
-fn text_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, icon: Option<Icon>) {
+fn text_field(
+    draw: &mut Draw,
+    rect: Rect,
+    text: &str,
+    edit: crate::ui::core::FieldEdit,
+    placeholder: &str,
+    icon: Option<Icon>,
+) {
     let t = draw.theme;
     let _ = draw
         .painter
@@ -489,34 +502,22 @@ fn text_field(draw: &mut Draw, rect: Rect, text: &str, placeholder: &str, icon: 
         x += draw.z(26.0);
     }
     // The field always has the keyboard while its dialog is open,
-    // so it always shows its caret: after the typed text, or clear
-    // of the placeholder while empty (see `field_caret`).
-    let font = draw.font(12.0);
-    let typed_w = if text.is_empty() {
-        0.0
-    } else {
-        draw.measure(text, font)
-    };
-    let (placeholder_x, caret_x, caret_w) = field_caret(x, typed_w, draw.zoom);
-    let _ = draw.painter.fill(
-        caret_rect(rect, caret_x, caret_w, draw.z(12.0)),
-        color(t.accent_text),
-    );
-    let (shown, fg, shown_x) = if text.is_empty() {
-        (placeholder, t.faint, placeholder_x)
-    } else {
-        (text, t.text, x)
-    };
-    draw.label(
+    // so it always shows its caret and selection, like every field.
+    field_text(
+        draw,
         Rect::new(
-            shown_x,
+            x,
             rect.top(),
-            (rect.right() - shown_x - draw.z(12.0)).max(0.0),
+            (rect.right() - x - draw.z(12.0)).max(0.0),
             rect.height,
         ),
-        shown,
-        font,
-        fg,
+        text,
+        edit,
+        placeholder,
+        draw.font(12.0),
+        true,
+        draw.caret_on,
+        None,
     );
 }
 
@@ -548,6 +549,7 @@ fn focus_control(hit: &DlgHit, zoom: f32) -> Option<(Rect, f32)> {
 pub fn draw_dialog(
     draw: &mut Draw,
     state: &State,
+    notes_folder: &std::path::Path,
     window: Rect,
     glass: &mut Glass,
     hits: &mut Vec<(Rect, Hit)>,
@@ -572,7 +574,7 @@ pub fn draw_dialog(
     };
     let view = match dialog {
         Dialog::Preferences { page } => preferences(draw, state, window, glass, acts, *page),
-        Dialog::About => about(draw, state, window, glass, acts),
+        Dialog::About => about(draw, state, notes_folder, window, glass, acts),
         Dialog::Shortcuts => shortcuts(draw, state, window, glass, acts),
         Dialog::QuickSwitcher { query, active } => {
             quick(draw, state, window, glass, acts, query, *active)
@@ -811,8 +813,12 @@ fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
             let total = z(SECTION_H)
                 + text
                 + z(16.0)
-                + z(44.0) * 4.0
-                + z(8.0) * 3.0
+                + z(44.0) * 6.0
+                + z(8.0) * 5.0
+                + z(24.0)
+                + z(SECTION_H)
+                + z(44.0) * 3.0
+                + z(8.0) * 2.0
                 + z(24.0)
                 + z(SECTION_H)
                 + z(44.0);
@@ -1139,9 +1145,34 @@ fn pref_backup(
         ),
         ("Save a backup copy", Icon::Copy, DlgAct::BackupCopy),
         ("Export notes as files", Icon::Download, DlgAct::ExportFiles),
+        ("Export notes as HTML", Icon::Upload, DlgAct::ExportHtml),
+        ("Import folder…", Icon::FolderInput, DlgAct::ImportFolder),
         ("Open data folder", Icon::FolderOpen, DlgAct::OpenDataFolder),
     ];
     for (label, icon, act) in buttons {
+        let btn = Rect::new(x, y, width, draw.z(44.0));
+        choice_button(
+            draw,
+            btn,
+            view,
+            label,
+            draw.font_weight(12.0, Weight::Semibold),
+            Some(icon),
+            false,
+            act,
+            acts,
+        );
+        y += draw.z(52.0);
+    }
+    y += draw.z(16.0);
+    section(draw, x, y, width, "SETTINGS");
+    y += draw.z(SECTION_H);
+    let settings_buttons = [
+        ("Export settings…", Icon::Upload, DlgAct::SettingsExport),
+        ("Import settings…", Icon::Download, DlgAct::SettingsImport),
+        ("Reset settings…", Icon::RotateCcw, DlgAct::SettingsReset),
+    ];
+    for (label, icon, act) in settings_buttons {
         let btn = Rect::new(x, y, width, draw.z(44.0));
         choice_button(
             draw,
@@ -1173,7 +1204,8 @@ fn pref_backup(
     );
 }
 
-const ABOUT_INTRO: &str = "Fast, portable notes for Windows — your notes as plain .md files, with Folio color themes and frosted glass.";
+const ABOUT_INTRO: &str =
+    "Fast, portable notes for Windows — plain .md files, Folio themes, frosted glass.";
 const ABOUT_LINES: [(Icon, &str); 3] = [
     (
         Icon::HardDrive,
@@ -1189,33 +1221,101 @@ const ABOUT_LINES: [(Icon, &str); 3] = [
     ),
 ];
 
+/// Live library numbers for About, from the pools already loaded in
+/// state. Summing `size_bytes` is arithmetic over memory, never a
+/// disk scan, so it is safe on every frame the dialog is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LibraryStats {
+    notes: usize,
+    folders: usize,
+    trash: usize,
+    bytes: u64,
+}
+
+fn library_stats(state: &State) -> LibraryStats {
+    let bytes = state
+        .notes
+        .iter()
+        .chain(&state.archive)
+        .chain(&state.trash)
+        .map(|note| note.size_bytes)
+        .sum();
+    LibraryStats {
+        notes: state.notes.len(),
+        folders: state.folders.len(),
+        trash: state.trash.len(),
+        bytes,
+    }
+}
+
+/// A byte count in plain units: `0 B`, `812 B`, `4.2 KB`, `18 MB`.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Shorten a path from the middle, keeping its start (the drive and
+/// first folders) and its end (the folder itself): both ends are
+/// what a person recognises. Character-based, so a multi-byte name
+/// is never cut in half.
+fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1; // one char for the ellipsis
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// Stat cells across the library card: four in a row when they fit,
+/// two by two when the card is narrow. Returns (columns, rows).
+fn stat_grid(width: f32, zoom: f32) -> (usize, usize) {
+    if width >= 340.0 * zoom {
+        (4, 1)
+    } else {
+        (2, 2)
+    }
+}
+
 fn about(
     draw: &mut Draw,
     state: &State,
+    notes_folder: &std::path::Path,
     window: Rect,
     glass: &mut Glass,
     acts: &mut Vec<DlgHit>,
 ) -> Option<ScrollView> {
     let t = draw.theme;
-    let rect = layout::centred(window, draw.z(448.0), draw.z(460.0), draw.z(16.0));
-    card(draw, glass, rect, 1.25);
-    let inner = rect.inset(draw.z(24.0));
-    let bands = layout::bands(inner, draw.z(36.0), draw.z(38.0), draw.z(12.0));
-    header(draw, bands.header, rect, "About Folio", None, acts);
-    let body = bands.body;
-    // Measure the body at a width first: the version row wraps its
-    // buttons under the version when the card is narrow, and every
-    // paragraph height comes from measuring, not a fixed guess.
+    let stats = library_stats(state);
+    let path_text = notes_folder.display().to_string();
+    // Measure the whole body first, at the width the card will
+    // have, so the card is exactly as tall as its content: no dead
+    // gap under the last line, and scrolling only when the window
+    // itself is too short for the content.
+    let card_w = draw.z(480.0).min((window.width - draw.z(32.0)).max(0.0));
     let plan = |draw: &mut Draw, width: f32| {
-        let text_w = (width - draw.z(80.0)).max(0.0);
-        let vw = draw.measure(VERSION, draw.mono(11.0));
-        let tg_w =
-            draw.measure("Telegram", draw.font_weight(12.0, Weight::Semibold)) + draw.z(28.0);
-        let gh_w = draw.measure("GitHub", draw.font_weight(12.0, Weight::Semibold)) + draw.z(28.0);
-        let row_w = vw + draw.z(8.0) + tg_w + draw.z(8.0) + gh_w;
-        let wraps = row_w > text_w;
-        let head_h = if wraps { draw.z(96.0) } else { draw.z(64.0) };
-        let intro_h = draw.measure_paragraph(ABOUT_INTRO, draw.font(12.0), width);
+        let text_w = (width - draw.z(72.0)).max(0.0);
+        let intro_h = draw.measure_paragraph(ABOUT_INTRO, draw.font(12.0), text_w);
+        let identity_h = (draw.z(24.0) + draw.z(20.0) + intro_h).max(draw.z(56.0));
+        let (_, stat_rows) = stat_grid(width, draw.zoom);
+        let stat_h = stat_rows as f32 * draw.z(56.0);
         let mut lines_h = 0.0;
         let mut line_hs = Vec::new();
         for (_, line) in ABOUT_LINES {
@@ -1223,68 +1323,236 @@ fn about(
                 .measure_paragraph(line, draw.font(12.0), (width - draw.z(24.0)).max(0.0))
                 .max(draw.z(18.0));
             line_hs.push(h);
-            lines_h += h + draw.z(12.0);
+            lines_h += h + draw.z(10.0);
         }
-        let total = head_h + draw.z(16.0) + intro_h + draw.z(16.0) + lines_h - draw.z(12.0);
-        (total, wraps, vw, tg_w, gh_w, intro_h, line_hs)
+        let total = identity_h
+            + draw.z(14.0)
+            + draw.z(36.0) // Telegram / GitHub
+            + draw.z(18.0)
+            + draw.z(SECTION_H)
+            + stat_h
+            + draw.z(12.0)
+            + draw.z(52.0) // notes folder row
+            + draw.z(18.0)
+            + draw.z(36.0) // quick actions
+            + draw.z(18.0)
+            + lines_h
+            - draw.z(10.0);
+        (total, identity_h, intro_h, stat_h, line_hs)
     };
     let lane = draw.z(space::SCROLL_LANE);
-    let mut width = body.width;
+    let body_w = (card_w - draw.z(48.0)).max(0.0);
+    let mut width = body_w;
     let mut measured = plan(draw, width);
-    if measured.0 > body.height {
-        width = (body.width - lane).max(0.0);
+    // Header, footer, their gaps and the card inset around the body.
+    let chrome = draw.z(48.0) + draw.z(36.0) + draw.z(12.0) + draw.z(12.0) + draw.z(38.0);
+    let want_h = measured.0 + chrome;
+    let card_h = want_h.min((window.height - draw.z(32.0)).max(0.0));
+    if want_h > card_h {
+        // The body will scroll: measure again without the lane.
+        width = (body_w - lane).max(0.0);
         measured = plan(draw, width);
     }
-    let (total, wraps, vw, tg_w, gh_w, intro_h, line_hs) = measured;
+    let (total, identity_h, intro_h, stat_h, line_hs) = measured;
+    let rect = layout::centred(window, card_w, card_h, draw.z(16.0));
+    card(draw, glass, rect, 1.25);
+    let inner = rect.inset(draw.z(24.0));
+    let bands = layout::bands(inner, draw.z(36.0), draw.z(38.0), draw.z(12.0));
+    header(draw, bands.header, rect, "About Folio", None, acts);
+    let body = bands.body;
     let scroll = Scroll::new(body, total, state.dialog_scroll);
     draw.painter.clip(body);
     let x = body.left();
     let mut y = body.top() - scroll.offset;
-    // The real icon bitmap. No drawn tile, no letter substitute.
-    let logo = draw.logo(Rect::new(x, y, draw.z(64.0), draw.z(64.0)));
+    // Identity: the real icon, the name with its version chip, who
+    // made it, and one line saying what it is.
+    let logo = draw.logo(Rect::new(x, y, draw.z(56.0), draw.z(56.0)));
     let tx = logo.right() + draw.z(16.0);
-    let text_w = (width - draw.z(80.0)).max(0.0);
+    let text_w = (width - draw.z(72.0)).max(0.0);
+    let name_w = draw.measure("Folio", draw.font_weight(18.0, Weight::Bold));
     draw.label(
         Rect::new(tx, y, text_w, draw.z(24.0)),
         "Folio",
         draw.font_weight(18.0, Weight::Bold),
         t.text,
     );
-    draw.label(
-        Rect::new(tx, y + draw.z(26.0), text_w, draw.z(18.0)),
-        "Made by iK4w4",
-        draw.font(12.0),
-        t.accent_text,
+    let chip_w = draw.measure(VERSION, draw.mono(11.0)) + draw.z(16.0);
+    let chip = Rect::new(
+        (tx + name_w + draw.z(10.0)).min(x + width - chip_w),
+        y + draw.z(2.0),
+        chip_w,
+        draw.z(20.0),
     );
-    // Version, with Telegram and GitHub buttons beside it.
-    let vy = y + draw.z(46.0);
+    draw.surface_scaled(chip, &Style::chip(color(t.glass), color(t.glass_border)));
+    let version_w = draw.measure(VERSION, draw.mono(11.0));
     draw.label(
-        Rect::new(tx, vy, vw, draw.z(18.0)),
+        centred_in(chip, version_w.min(chip.width), chip.height),
         VERSION,
         draw.mono(11.0),
         t.muted,
     );
-    let (btn_x, btn_y) = if wraps {
-        // Under the version line, ending exactly at the head height
-        // the plan reserved (96), not two points past it.
-        (tx, vy + draw.z(22.0))
-    } else {
-        (tx + vw + draw.z(8.0), vy - draw.z(5.0))
-    };
-    let tg = Rect::new(btn_x, btn_y, tg_w, draw.z(28.0));
-    let _ = draw.button(tg, "Telegram", ButtonKind::Ghost, true);
-    push(acts, tg, DlgAct::Support, body);
-    let gh = Rect::new(tg.right() + draw.z(8.0), btn_y, gh_w, draw.z(28.0));
-    let _ = draw.button(gh, "GitHub", ButtonKind::Ghost, true);
-    push(acts, gh, DlgAct::Github, body);
-    y += if wraps { draw.z(96.0) } else { draw.z(64.0) } + draw.z(16.0);
+    draw.label(
+        Rect::new(tx, y + draw.z(24.0), text_w, draw.z(20.0)),
+        "Made by iK4w4",
+        draw.font(12.0),
+        t.accent_text,
+    );
     draw.paragraph(
-        Rect::new(x, y, width, intro_h),
+        Rect::new(tx, y + draw.z(44.0), text_w, intro_h),
         ABOUT_INTRO,
         draw.font(12.0),
         t.muted,
     );
-    y += intro_h + draw.z(16.0);
+    y += identity_h + draw.z(14.0);
+    // One support control, one source control. No duplicate in the
+    // footer: support is this Telegram button, named with its bot.
+    let half = (width - draw.z(10.0)) / 2.0;
+    let font = draw.font_weight(12.0, Weight::Semibold);
+    choice_button(
+        draw,
+        Rect::new(x, y, half, draw.z(36.0)),
+        body,
+        "Telegram · @AskKawaBot",
+        font,
+        Some(Icon::Send),
+        false,
+        DlgAct::Support,
+        acts,
+    );
+    choice_button(
+        draw,
+        Rect::new(x + half + draw.z(10.0), y, half, draw.z(36.0)),
+        body,
+        "GitHub",
+        font,
+        None,
+        false,
+        DlgAct::Github,
+        acts,
+    );
+    y += draw.z(36.0) + draw.z(18.0);
+    // The library as it stands right now, from loaded state.
+    section(draw, x, y, width, "YOUR LIBRARY");
+    y += draw.z(SECTION_H);
+    let stat_card = Rect::new(x, y, width, stat_h);
+    draw.surface_scaled(
+        stat_card,
+        &Style::setting_row(
+            color(t.raised),
+            color(t.border_strong),
+            color(t.glass_highlight),
+        ),
+    );
+    let cells: [(String, &str); 4] = [
+        (stats.notes.to_string(), "Notes"),
+        (stats.folders.to_string(), "Folders"),
+        (stats.trash.to_string(), "In Trash"),
+        (format_bytes(stats.bytes), "On disk"),
+    ];
+    let (cols, _) = stat_grid(width, draw.zoom);
+    let cell_w = width / cols as f32;
+    for (i, (value, label)) in cells.iter().enumerate() {
+        let cx = x + (i % cols) as f32 * cell_w;
+        let cy = y + (i / cols) as f32 * draw.z(56.0);
+        let value_w = draw.measure(value, draw.font_weight(16.0, Weight::Bold));
+        draw.label(
+            centred_in(
+                Rect::new(cx, cy + draw.z(8.0), cell_w, draw.z(22.0)),
+                value_w.min(cell_w),
+                draw.z(22.0),
+            ),
+            value,
+            draw.font_weight(16.0, Weight::Bold),
+            t.text,
+        );
+        let label_w = draw.measure(label, draw.font(11.0));
+        draw.label(
+            centred_in(
+                Rect::new(cx, cy + draw.z(32.0), cell_w, draw.z(16.0)),
+                label_w.min(cell_w),
+                draw.z(16.0),
+            ),
+            label,
+            draw.font(11.0),
+            t.muted,
+        );
+    }
+    y += stat_h + draw.z(12.0);
+    // Where the notes live, with the way to open that folder.
+    let row = Rect::new(x, y, width, draw.z(52.0));
+    draw.surface_scaled(
+        row,
+        &Style::setting_row(
+            color(t.raised),
+            color(t.border_strong),
+            color(t.glass_highlight),
+        ),
+    );
+    draw.icon(
+        Icon::FolderOpen,
+        Rect::new(
+            x + draw.z(14.0),
+            y + draw.z(18.0),
+            draw.z(16.0),
+            draw.z(16.0),
+        ),
+        t.accent_text,
+    );
+    let open_w = draw.z(76.0);
+    let open = Rect::new(
+        row.right() - draw.z(10.0) - open_w,
+        y + draw.z(10.0),
+        open_w,
+        draw.z(32.0),
+    );
+    let path_x = x + draw.z(40.0);
+    let path_w = (open.left() - draw.z(10.0) - path_x).max(0.0);
+    draw.label(
+        Rect::new(path_x, y + draw.z(8.0), path_w, draw.z(18.0)),
+        "Notes folder",
+        draw.font(12.0),
+        t.text,
+    );
+    // Truncate from the middle until the measured path fits.
+    let mut shown = path_text.clone();
+    while draw.measure(&shown, draw.mono(11.0)) > path_w && shown.chars().count() > 9 {
+        let next = shown.chars().count() - 4;
+        shown = truncate_middle(&path_text, next);
+    }
+    draw.label(
+        Rect::new(path_x, y + draw.z(27.0), path_w, draw.z(16.0)),
+        &shown,
+        draw.mono(11.0),
+        t.muted,
+    );
+    let _ = draw.button(open, "Open", ButtonKind::Ghost, true);
+    push(acts, open, DlgAct::OpenNotesFolder, body);
+    y += draw.z(52.0) + draw.z(18.0);
+    // Quick actions that actually go somewhere. Repair is per-note
+    // (a name Windows cannot use), so it is not faked here.
+    choice_button(
+        draw,
+        Rect::new(x, y, half, draw.z(36.0)),
+        body,
+        "Keyboard Shortcuts",
+        font,
+        Some(Icon::Keyboard),
+        false,
+        DlgAct::OpenShortcuts,
+        acts,
+    );
+    choice_button(
+        draw,
+        Rect::new(x + half + draw.z(10.0), y, half, draw.z(36.0)),
+        body,
+        "Preferences",
+        font,
+        Some(Icon::Settings),
+        false,
+        DlgAct::OpenPreferences,
+        acts,
+    );
+    y += draw.z(36.0) + draw.z(18.0);
     for ((icon, line), h) in ABOUT_LINES.into_iter().zip(line_hs) {
         draw.icon(
             icon,
@@ -1297,26 +1565,20 @@ fn about(
             draw.font(12.0),
             t.text,
         );
-        y += h + draw.z(12.0);
+        y += h + draw.z(10.0);
     }
     draw.painter.unclip();
     scrollbar(draw, &scroll);
-    // Support and Close pinned in the footer.
+    // Close only: support already has its one control above.
     let footer = bands.footer;
-    let close_w = draw.z(84.0).min(footer.width * 0.4);
-    let support_w = draw
-        .z(190.0)
-        .min((footer.width - close_w - draw.z(12.0)).max(0.0));
-    let support = Rect::new(footer.left(), footer.top(), support_w, footer.height);
-    let _ = draw.button(support, "Support: @AskKawaBot", ButtonKind::Accent, true);
-    push(acts, support, DlgAct::Support, rect);
+    let close_w = draw.z(96.0).min(footer.width.max(0.0));
     let close = Rect::new(
         footer.right() - close_w,
         footer.top(),
         close_w,
         footer.height,
     );
-    let _ = draw.button(close, "Close", ButtonKind::Ghost, true);
+    let _ = draw.button(close, "Close", ButtonKind::Accent, true);
     push(acts, close, DlgAct::Close, rect);
     Some(view_of(&scroll, false))
 }
@@ -1438,7 +1700,8 @@ fn quick(
     active: usize,
 ) -> Option<ScrollView> {
     let t = draw.theme;
-    let results = quick_results(state, query);
+    let command_mode = query.starts_with('>');
+    let results = quick_rows(state, query);
     let active = active.min(results.len().saturating_sub(1));
     let margin = draw.z(16.0);
     let width = draw.z(512.0).min((window.width - 2.0 * margin).max(0.0));
@@ -1478,34 +1741,18 @@ fn quick(
         (inner.width - draw.z(30.0)).max(0.0),
         field_h,
     );
-    // Same caret rule as every field: after the query, or clear of
-    // the placeholder while empty.
-    let font = draw.font(16.0);
-    let typed_w = if query.is_empty() {
-        0.0
-    } else {
-        draw.measure(query, font)
-    };
-    let (placeholder_x, caret_x, caret_w) = field_caret(field.left(), typed_w, draw.zoom);
-    let _ = draw.painter.fill(
-        caret_rect(field, caret_x, caret_w, draw.z(16.0)),
-        color(t.accent_text),
+    // Same caret and selection as every field.
+    field_text(
+        draw,
+        field,
+        query,
+        state.quick_edit,
+        "Jump to a note, or type > for commands…",
+        draw.font(16.0),
+        true,
+        draw.caret_on,
+        None,
     );
-    if query.is_empty() {
-        draw.label(
-            Rect::new(
-                placeholder_x,
-                field.top(),
-                (field.right() - placeholder_x).max(0.0),
-                field.height,
-            ),
-            "Jump to a note…",
-            font,
-            t.faint,
-        );
-    } else {
-        draw.label(field, query, font, t.text);
-    }
     let divider_y = inner.top() + field_h + draw.z(6.0);
     let _ = draw.painter.fill(
         Rect::new(inner.left(), divider_y, inner.width, 1.0),
@@ -1540,13 +1787,16 @@ fn quick(
     if results.is_empty() {
         draw.label(
             Rect::new(list.left(), list.top(), list.width, draw.z(24.0)),
-            "No notes match.",
+            if command_mode {
+                "No commands match."
+            } else {
+                "No notes match."
+            },
             draw.font(12.0),
             t.muted,
         );
     }
-    for (pos, &index) in results.iter().enumerate() {
-        let note = &state.notes[index];
+    for (pos, &row_kind) in results.iter().enumerate() {
         let row = Rect::new(
             list.left(),
             list.top() + pos as f32 * row_h - scroll.offset,
@@ -1567,40 +1817,87 @@ fn quick(
                 .painter
                 .fill_rounded(row, draw.z(12.0), color(t.raised.fade(0.6)));
         }
-        draw.icon(
-            Icon::FileText,
-            Rect::new(
-                row.left() + draw.z(10.0),
-                row.top() + draw.z(10.0),
-                draw.z(16.0),
-                draw.z(16.0),
-            ),
-            t.muted,
-        );
-        let folder_w = if note.folder.is_empty() {
-            0.0
-        } else {
-            draw.measure(&note.folder, draw.font(11.0)) + draw.z(24.0)
-        };
-        draw.label(
-            Rect::new(
-                row.left() + draw.z(36.0),
-                row.top(),
-                (row.width - draw.z(36.0) - folder_w).max(0.0),
-                row.height,
-            ),
-            &display::title(&note.content),
-            draw.font(12.0),
-            t.text,
-        );
-        if !note.folder.is_empty() {
-            let w = folder_w - draw.z(24.0);
-            draw.label(
-                Rect::new(row.right() - w - draw.z(12.0), row.top(), w, row.height),
-                &note.folder,
-                draw.font(11.0),
-                t.faint,
-            );
+        match row_kind {
+            QuickRow::Note(index) => {
+                let note = &state.notes[index];
+                draw.icon(
+                    Icon::FileText,
+                    Rect::new(
+                        row.left() + draw.z(10.0),
+                        row.top() + draw.z(10.0),
+                        draw.z(16.0),
+                        draw.z(16.0),
+                    ),
+                    t.muted,
+                );
+                let folder_w = if note.folder.is_empty() {
+                    0.0
+                } else {
+                    draw.measure(&note.folder, draw.font(11.0)) + draw.z(24.0)
+                };
+                draw.label(
+                    Rect::new(
+                        row.left() + draw.z(36.0),
+                        row.top(),
+                        (row.width - draw.z(36.0) - folder_w).max(0.0),
+                        row.height,
+                    ),
+                    &crate::app::actions::cached_title(state, note),
+                    draw.font(12.0),
+                    t.text,
+                );
+                if !note.folder.is_empty() {
+                    let w = folder_w - draw.z(24.0);
+                    draw.label(
+                        Rect::new(row.right() - w - draw.z(12.0), row.top(), w, row.height),
+                        &note.folder,
+                        draw.font(11.0),
+                        t.faint,
+                    );
+                }
+            }
+            QuickRow::Command(id) => {
+                let spec = crate::ui::core::COMMANDS
+                    .iter()
+                    .find(|command| command.id == id);
+                if let Some(spec) = spec {
+                    draw.icon(
+                        Icon::Zap,
+                        Rect::new(
+                            row.left() + draw.z(10.0),
+                            row.top() + draw.z(10.0),
+                            draw.z(16.0),
+                            draw.z(16.0),
+                        ),
+                        t.accent_text,
+                    );
+                    let hint_w = if spec.hint.is_empty() {
+                        0.0
+                    } else {
+                        draw.measure(spec.hint, draw.mono(10.0)) + draw.z(24.0)
+                    };
+                    draw.label(
+                        Rect::new(
+                            row.left() + draw.z(36.0),
+                            row.top(),
+                            (row.width - draw.z(36.0) - hint_w).max(0.0),
+                            row.height,
+                        ),
+                        spec.label,
+                        draw.font(12.0),
+                        t.text,
+                    );
+                    if !spec.hint.is_empty() {
+                        let w = hint_w - draw.z(24.0);
+                        draw.label(
+                            Rect::new(row.right() - w - draw.z(12.0), row.top(), w, row.height),
+                            spec.hint,
+                            draw.mono(10.0),
+                            t.faint,
+                        );
+                    }
+                }
+            }
         }
         push(acts, row, DlgAct::QuickPick(pos), list);
     }
@@ -1610,11 +1907,15 @@ fn quick(
     let hint = Rect::new(inner.left(), inner.bottom() - hint_h, inner.width, hint_h);
     draw.label(
         hint,
-        "↑↓ to choose · Enter to open · Esc to close",
+        if command_mode {
+            "↑↓ to choose · Enter to run · Esc to close"
+        } else {
+            "↑↓ to choose · Enter to open · > for commands"
+        },
         draw.font(11.0),
         t.faint,
     );
-    if results.len() > 10 {
+    if results.len() > 10 && !command_mode {
         let count = format!("{} notes", results.len());
         let w = draw.measure(&count, draw.font(11.0));
         draw.label(
@@ -1628,32 +1929,61 @@ fn quick(
     None
 }
 
-/// Quick switcher ranking: fuzzy subsequence on the title or folder words,
-/// newest first for an empty query.
+/// One row of the quick switcher: a note, or a command when the
+/// query starts with `>` (the standard command-palette prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickRow {
+    Note(usize),
+    Command(&'static str),
+}
+
+/// The rows for a query. Command mode lists commands with their
+/// shortcuts; note mode ranks notes.
+pub fn quick_rows(state: &State, query: &str) -> Vec<QuickRow> {
+    if let Some(command_query) = query.strip_prefix('>') {
+        return crate::ui::core::filter_commands(command_query.trim())
+            .into_iter()
+            .map(|command| QuickRow::Command(command.id))
+            .collect();
+    }
+    quick_results(state, query)
+        .into_iter()
+        .map(QuickRow::Note)
+        .collect()
+}
+
+/// Quick switcher ranking: fuzzy subsequence on the title or folder
+/// words, newest first for an empty query. Cached per (query, notes
+/// revision): ranking every note with a fresh title scan on every
+/// frame taxed the switcher as the library grew.
 pub fn quick_results(state: &State, query: &str) -> Vec<usize> {
-    let mut scored: Vec<(usize, f64)> = state
-        .notes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, note)| {
-            if query.trim().is_empty() {
-                Some((i, note.modified.0 as f64))
-            } else {
-                crate::model::search::fuzzy_score(
-                    &display::title(&note.content),
-                    &note.folder,
-                    query,
-                )
-                .map(|score| (i, score))
-            }
+    let revision = state.notes_revision;
+    state
+        .quick_cache
+        .borrow_mut()
+        .get(query, revision, || {
+            let mut scored: Vec<(usize, f64)> = state
+                .notes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, note)| {
+                    if query.trim().is_empty() {
+                        Some((i, note.modified.0 as f64))
+                    } else {
+                        let title = crate::app::actions::cached_title(state, note);
+                        crate::model::search::fuzzy_score(&title, &note.folder, query)
+                            .map(|score| (i, score))
+                    }
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(state.notes[b.0].modified.cmp(&state.notes[a.0].modified))
+            });
+            scored.into_iter().map(|(i, _)| i).collect()
         })
-        .collect();
-    scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(state.notes[b.0].modified.cmp(&state.notes[a.0].modified))
-    });
-    scored.into_iter().map(|(i, _)| i).collect()
+        .to_vec()
 }
 
 /// Shared card for confirmations and notices: icon chip and title in
@@ -1750,7 +2080,14 @@ fn message_dialog(
     if let Some(input) = input {
         y += draw.z(12.0);
         let field = Rect::new(body.left(), y, content_w, draw.z(38.0));
-        text_field(draw, field, input, "Enter new folder name...", None);
+        text_field(
+            draw,
+            field,
+            input,
+            state.confirm_edit,
+            "Enter new folder name...",
+            None,
+        );
         push(acts, field, DlgAct::Field, body);
     }
     draw.painter.unclip();
@@ -1800,7 +2137,7 @@ fn confirm_dialog(
         &[
             ("Cancel", ButtonKind::Ghost, DlgAct::Cancel),
             (
-                "CONFIRM",
+                confirm_button_label(&confirm.action),
                 if confirm.danger {
                     ButtonKind::Danger
                 } else {
@@ -1876,7 +2213,8 @@ fn folder_form(
     text_field(
         draw,
         field,
-        &state.folder_name,
+        &state.folder_name.clone(),
+        state.folder_edit,
         "Folder name... (Enter to save)",
         Some(Icon::FolderPlus),
     );
@@ -1912,7 +2250,7 @@ fn folder_form(
     let go = Rect::new(footer.right() - btn_w, footer.top(), btn_w, footer.height);
     let _ = draw.button(
         go,
-        "CONFIRM",
+        "Create Folder",
         ButtonKind::Accent,
         !state.folder_name.trim().is_empty(),
     );
@@ -2375,6 +2713,39 @@ mod tests {
             let (step, row) = preferences_nav(body, zoom);
             assert!(step * 4.0 <= body + 0.001, "z{zoom}");
             assert!(row < step && row >= 0.0, "z{zoom}");
+        }
+    }
+    #[test]
+    fn about_bytes_read_in_plain_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(812), "812 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(4_300), "4.2 KB");
+        assert_eq!(format_bytes(18 * 1024 * 1024), "18.0 MB");
+        assert_eq!(format_bytes(250 * 1024 * 1024), "250 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn about_path_truncates_from_the_middle() {
+        let path = r"C:\Users\someone\Documents\Folio\Notes";
+        assert_eq!(truncate_middle(path, 100), path);
+        let short = truncate_middle(path, 21);
+        assert_eq!(short.chars().count(), 21);
+        assert!(short.starts_with(r"C:\Users\s"), "{short}");
+        assert!(short.ends_with(r"olio\Notes"), "{short}");
+        assert!(short.contains('…'));
+        // Multi-byte names are cut on character boundaries.
+        let fa = truncate_middle("یادداشت‌های من/پوشه/Notes", 11);
+        assert_eq!(fa.chars().count(), 11);
+    }
+
+    #[test]
+    fn about_stats_grid_fits_the_card_width() {
+        for zoom in ZOOMS {
+            assert_eq!(stat_grid(432.0 * zoom, zoom), (4, 1), "z{zoom}");
+            assert_eq!(stat_grid(300.0 * zoom, zoom), (2, 2), "z{zoom}");
+            assert_eq!(stat_grid(0.0, zoom), (2, 2), "z{zoom}");
         }
     }
 }

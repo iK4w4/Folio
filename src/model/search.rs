@@ -12,7 +12,10 @@
 //! Ranking is BM25-shaped; recency breaks ties.
 //!
 //! Folding is NFKD, combining marks stripped, lowercased — "cafe"
-//! finds "café", "file" finds the "ﬁ" ligature. The decomposition
+//! finds "café", "file" finds the "ﬁ" ligature. Arabic-script
+//! spelling variants fold together too: ي/ی, ك/ک, ة/ه, ى/ی, ئ/ی,
+//! ۀ/ە/ه, ZWNJ/ZWJ/tatweel dropped («میخواهم» finds «می‌خواهم»),
+//! and Persian, Arabic-Indic and ASCII digits are one digit. The decomposition
 //! table below is embedded here (generated from Unicode 15 data,
 //! marks already stripped, Hangul decomposed by formula). [`fold`] is built from the same
 //! per-character pieces as [`fold_with_map`], with the Greek final
@@ -20,10 +23,39 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// FNV-1a hasher for internal caches/sets: SipHash per word and
+/// per cache lookup was a measurable slice of cold/warm search,
+/// and these keys are not attacker-controlled hash-flooding
+/// surface (a collision only costs a rebuild or a dedup miss
+/// that validation catches).
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FnvBuild = BuildHasherDefault<FnvHasher>;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use crate::model::time::Moment;
+use crate::model::time::{Civil, Moment};
 
 // ---------------------------------------------------------------------------
 // Folding
@@ -280,10 +312,10 @@ const FOLD_TABLE: &str = concat!(
     "󠇗󠇘󠇙󠇚󠇛󠇜󠇝󠇞󠇟󠇠󠇡󠇢󠇣󠇤󠇥󠇦󠇧󠇨󠇩󠇪󠇫󠇬󠇭󠇮󠇯",
 );
 
-fn fold_table() -> &'static HashMap<char, &'static str> {
-    static TABLE: OnceLock<HashMap<char, &'static str>> = OnceLock::new();
+fn fold_table() -> &'static HashMap<char, &'static str, FnvBuild> {
+    static TABLE: OnceLock<HashMap<char, &'static str, FnvBuild>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut map = HashMap::new();
+        let mut map = HashMap::with_hasher(FnvBuild::default());
         for entry in FOLD_TABLE.split('\u{e000}') {
             let mut chars = entry.chars();
             if let Some(key) = chars.next() {
@@ -294,9 +326,35 @@ fn fold_table() -> &'static HashMap<char, &'static str> {
     })
 }
 
+/// Push one already-decomposed character, applying the
+/// Arabic-script equivalences and lowercasing. ZWNJ, ZWJ, ZWSP and
+/// tatweel fold to nothing — `fold_with_map` records no folded
+/// character for them and match ends extend past them, so
+/// highlight and replace ranges still cover the whole word.
+fn push_folded_char(c: char, out: &mut String) {
+    match c {
+        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{0640}' => {}
+        // Arabic-keyboard spellings onto the Persian letters.
+        '\u{064a}' | '\u{0649}' => out.push('\u{06cc}'), // ي ى -> ی
+        '\u{0643}' => out.push('\u{06a9}'),              // ك -> ک
+        '\u{0629}' | '\u{06d5}' => out.push('\u{0647}'), // ة ە -> ه
+        // Arabic-Indic and Persian digits onto ASCII.
+        '\u{0660}'..='\u{0669}' => out.push(char::from_digit(c as u32 - 0x660, 10).expect("digit")),
+        '\u{06f0}'..='\u{06f9}' => out.push(char::from_digit(c as u32 - 0x6f0, 10).expect("digit")),
+        _ => out.extend(c.to_lowercase()),
+    }
+}
+
 /// The folded piece of one character, before the final-sigma
-/// correction: decompose, strip marks, lowercase.
+/// correction: decompose, strip marks, lowercase. ASCII and the
+/// common Arabic-script letters take a direct path — no hash
+/// lookup, no allocation; the decomposition table is only
+/// consulted for characters that can actually decompose.
 fn fold_piece(c: char, out: &mut String) {
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+        return;
+    }
     if ('\u{ac00}'..='\u{d7a3}').contains(&c) {
         // Hangul syllable decomposition (NFKD): lead, vowel, tail.
         let s = c as u32 - 0xac00;
@@ -310,20 +368,39 @@ fn fold_piece(c: char, out: &mut String) {
         }
         return;
     }
+    // Plain Arabic-script letters with no decomposition (the
+    // mapped variants and the decomposing آ أ ؤ إ ئ ۀ ۂ ۓ are
+    // handled by push_folded_char / the table, in that order).
+    // This is the hot path for Persian text.
+    if matches!(c, '\u{0627}'..='\u{0648}' | '\u{067e}'..='\u{06d3}')
+        && !matches!(
+            c,
+            '\u{0629}' | '\u{0640}' | '\u{0643}' | '\u{06c0}' | '\u{06c2}'
+        )
+    {
+        out.push(c);
+        return;
+    }
     match fold_table().get(&c) {
         Some(value) => {
             for v in value.chars() {
-                out.extend(v.to_lowercase());
+                push_folded_char(v, out);
             }
         }
-        None => out.extend(c.to_lowercase()),
+        None => push_folded_char(c, out),
     }
 }
 
-fn fold_char_to_string(c: char) -> String {
-    let mut s = String::new();
-    fold_piece(c, &mut s);
-    s
+/// Whether `c` folds to nothing (combining marks, ZWNJ/ZWJ,
+/// tatweel), without building its folded piece.
+fn folds_to_empty(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    if matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{0640}') {
+        return true;
+    }
+    fold_table().get(&c).is_some_and(|v| v.is_empty())
 }
 
 /// Case-ignorable ranges (Cf, Lm, Sk) for the final-sigma context,
@@ -524,23 +601,62 @@ pub struct FoldedMap {
 }
 
 pub fn fold_with_map(text: &str) -> FoldedMap {
-    let chars: Vec<char> = text.chars().collect();
     let mut folded = String::with_capacity(text.len());
-    let mut map = Vec::new();
-    let mut orig_lens = Vec::new();
-    let mut byte = 0;
-    for (i, &c) in chars.iter().enumerate() {
-        let piece = if c == 'Σ' && is_final_sigma(&chars, i) {
-            "ς".to_string()
-        } else {
-            fold_char_to_string(c)
-        };
-        for _ in piece.chars() {
-            map.push(byte);
-            orig_lens.push(c.len_utf8());
+    let char_capacity = if text.is_ascii() {
+        text.len()
+    } else {
+        text.len() / 2 + 1
+    };
+    let mut map = Vec::with_capacity(char_capacity);
+    let mut orig_lens = Vec::with_capacity(char_capacity);
+    if text.contains('\u{03a3}') {
+        // Final sigma needs the whole context; rare enough to
+        // collect the characters.
+        let chars: Vec<char> = text.chars().collect();
+        let mut byte = 0;
+        for (i, &c) in chars.iter().enumerate() {
+            let before = folded.len();
+            if c == '\u{03a3}' && is_final_sigma(&chars, i) {
+                folded.push('\u{03c2}');
+            } else {
+                fold_piece(c, &mut folded);
+            }
+            for _ in folded[before..].chars() {
+                map.push(byte);
+                orig_lens.push(c.len_utf8());
+            }
+            byte += c.len_utf8();
         }
-        folded.push_str(&piece);
-        byte += c.len_utf8();
+    } else {
+        // ASCII runs go in bulk: one lowercase pass over the run
+        // and range-extended maps, instead of per-character work.
+        // Find/replace on a large English note is mostly this.
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii() {
+                    i += 1;
+                }
+                folded.extend(
+                    text[start..i]
+                        .bytes()
+                        .map(|b| b.to_ascii_lowercase() as char),
+                );
+                map.extend(start..i);
+                orig_lens.resize(orig_lens.len() + (i - start), 1);
+            } else {
+                let c = text[i..].chars().next().expect("char boundary");
+                let before = folded.len();
+                fold_piece(c, &mut folded);
+                for _ in folded[before..].chars() {
+                    map.push(i);
+                    orig_lens.push(c.len_utf8());
+                }
+                i += c.len_utf8();
+            }
+        }
     }
     FoldedMap {
         folded,
@@ -550,9 +666,20 @@ pub fn fold_with_map(text: &str) -> FoldedMap {
 }
 
 /// Fold a string for comparison: NFKD, strip combining marks,
-/// lowercase (1.1.0's normalizeForSearch).
+/// lowercase, Arabic-script variants together (see the module
+/// note). No offset map is built.
 pub fn fold(text: &str) -> String {
-    fold_with_map(text).folded
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    if text.contains('\u{03a3}') {
+        return fold_with_map(text).folded;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        fold_piece(c, &mut out);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -561,19 +688,83 @@ pub fn fold(text: &str) -> String {
 
 /// A parsed search query; every list is folded and de-duplicated in
 /// query order.
+///
+/// Filters (all ANDed with the terms): `tag:foo` and `#foo` require
+/// the exact hashtag `#foo` in the note (never the typo/prefix
+/// path, so `#work` no longer matches a note that merely says
+/// "work"); `-tag:foo` / `-#foo` forbid it. `folder:work` (quote
+/// it for spaces: `folder:"my folder"`, `folder:""` for no folder)
+/// requires the note's folder to equal the value, folded.
+/// `after:2024-01-31` keeps notes modified at or after the start
+/// of that local calendar day; `before:2024-02-01` keeps notes
+/// modified before the start of that day — so the pair names one
+/// day. Persian/Arabic-Indic digits are accepted in dates
+/// (`after:۱۴۰۳-۱۱-۱۲` is read as the Gregorian date it spells).
+/// Repeated `after:` keeps the latest, repeated `before:` the
+/// earliest. A filter-shaped token with an invalid value
+/// (`after:banana`, `tag:`) is not a filter at all: it falls back
+/// to a plain term, so nothing silently matches everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub terms: Vec<String>,
     pub phrases: Vec<String>,
     pub excluded: Vec<String>,
     pub excluded_phrases: Vec<String>,
+    /// Exact hashtags required, folded, without the `#`.
+    pub tags: Vec<String>,
+    /// Exact hashtags forbidden, folded, without the `#`.
+    pub excluded_tags: Vec<String>,
+    /// Exact folder names required, folded. `""` means no folder.
+    pub folders: Vec<String>,
+    /// Exact folder names forbidden, folded.
+    pub excluded_folders: Vec<String>,
+    /// Modified at or after this moment (start of the named day).
+    pub after: Option<Moment>,
+    /// Modified before this moment (start of the named day).
+    pub before: Option<Moment>,
+}
+
+/// The start of the local calendar day `value` names
+/// (`YYYY-MM-DD`, digits in any of the three digit sets), or
+/// `None` when it names no real date.
+fn parse_filter_date(value: &str) -> Option<Moment> {
+    let folded = fold(value);
+    let mut parts = folded.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Moment::from_local(Civil {
+        year,
+        month,
+        day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        tick: 0,
+        offset: 0,
+    })
+}
+
+/// Whether `body` (after a `#`) is hashtag-shaped, the same shape
+/// `stats::tags_all` extracts.
+fn is_tag_body(body: &str) -> bool {
+    !body.is_empty()
+        && body.chars().count() < 30
+        && body.chars().any(|c| c.is_alphabetic())
+        && body
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\u{200c}' | '\u{200d}'))
 }
 
 impl Query {
     /// `"budget plan"` is one phrase; `-draft` excludes a term;
-    /// `-"draft plan"` excludes a whole phrase. A token that is
-    /// exactly `-` is dropped (an unfinished exclusion), and an
-    /// unterminated quote degrades to plain terms.
+    /// `-"draft plan"` excludes a whole phrase; filters are in the
+    /// struct note. A token that is exactly `-` is dropped (an
+    /// unfinished exclusion), and an unterminated quote degrades
+    /// to plain terms.
     pub fn parse(query: &str) -> Query {
         fn push(list: &mut Vec<String>, value: String) {
             if !value.is_empty() && !list.contains(&value) {
@@ -587,6 +778,63 @@ impl Query {
             } else {
                 body
             }
+        }
+        /// One plain token as a filter, when it is one. `negated`
+        /// is the leading `-` already stripped by the caller.
+        fn apply_filter(parsed: &mut Query, raw: &str, negated: bool) -> bool {
+            let lower_prefix = |n: usize| raw.get(..n).map(str::to_ascii_lowercase);
+            if lower_prefix(4).as_deref() == Some("tag:") {
+                let value = raw[4..].strip_prefix('#').unwrap_or(&raw[4..]);
+                if !is_tag_body(value) {
+                    return false;
+                }
+                let list = if negated {
+                    &mut parsed.excluded_tags
+                } else {
+                    &mut parsed.tags
+                };
+                push(list, fold(value));
+                return true;
+            }
+            if lower_prefix(7).as_deref() == Some("folder:") {
+                let value = raw[7..].trim();
+                if value.is_empty() {
+                    return false;
+                }
+                let list = if negated {
+                    &mut parsed.excluded_folders
+                } else {
+                    &mut parsed.folders
+                };
+                push(list, fold(value));
+                return true;
+            }
+            if !negated && lower_prefix(6).as_deref() == Some("after:") {
+                let Some(at) = parse_filter_date(&raw[6..]) else {
+                    return false;
+                };
+                parsed.after = Some(parsed.after.map_or(at, |old| old.max(at)));
+                return true;
+            }
+            if !negated && lower_prefix(7).as_deref() == Some("before:") {
+                let Some(at) = parse_filter_date(&raw[7..]) else {
+                    return false;
+                };
+                parsed.before = Some(parsed.before.map_or(at, |old| old.min(at)));
+                return true;
+            }
+            if let Some(body) = raw.strip_prefix('#')
+                && is_tag_body(body)
+            {
+                let list = if negated {
+                    &mut parsed.excluded_tags
+                } else {
+                    &mut parsed.tags
+                };
+                push(list, fold(body));
+                return true;
+            }
+            false
         }
         let mut parsed = Query::default();
         let chars: Vec<(usize, char)> = query.char_indices().collect();
@@ -625,6 +873,49 @@ impl Query {
                 i += query[byte..byte + len].chars().count();
                 continue;
             }
+            // folder:"my folder" / tag:"…" (optionally negated):
+            // the quoted value may hold spaces. folder:"" is the
+            // no-folder filter.
+            let negated = rest.starts_with('-');
+            let body = if negated { &rest[1..] } else { rest };
+            let quoted_filter = ["folder:", "tag:"].iter().find_map(|prefix| {
+                if body.len() > prefix.len()
+                    && body.is_char_boundary(prefix.len())
+                    && body[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    && body[prefix.len()..].starts_with('"')
+                {
+                    let inner = &body[prefix.len() + 1..];
+                    let close = inner.find('"')?;
+                    Some((*prefix, &inner[..close], prefix.len() + close + 2))
+                } else {
+                    None
+                }
+            });
+            if let Some((prefix, value, len)) = quoted_filter {
+                let total = len + usize::from(negated);
+                if prefix == "folder:" {
+                    let list = if negated {
+                        &mut parsed.excluded_folders
+                    } else {
+                        &mut parsed.folders
+                    };
+                    let folded = fold(value.trim());
+                    if !list.contains(&folded) {
+                        list.push(folded);
+                    }
+                } else if is_tag_body(value) {
+                    let list = if negated {
+                        &mut parsed.excluded_tags
+                    } else {
+                        &mut parsed.tags
+                    };
+                    push(list, fold(value));
+                } else {
+                    push(&mut parsed.terms, fold(&rest[..total]));
+                }
+                i += query[byte..byte + total].chars().count();
+                continue;
+            }
             // Plain token: up to the next whitespace. A quote inside
             // it is part of the token (the regex's \S+).
             let end = rest
@@ -634,11 +925,13 @@ impl Query {
             if raw == "-" {
                 // Dropped: a lone dash is an unfinished exclusion.
             } else if raw.len() > 1 && raw.starts_with('-') {
-                push(
-                    &mut parsed.excluded,
-                    fold(strip_unterminated_quote(&raw[1..])),
-                );
-            } else {
+                if !apply_filter(&mut parsed, &raw[1..], true) {
+                    push(
+                        &mut parsed.excluded,
+                        fold(strip_unterminated_quote(&raw[1..])),
+                    );
+                }
+            } else if !apply_filter(&mut parsed, raw, false) {
                 push(&mut parsed.terms, fold(strip_unterminated_quote(raw)));
             }
             i += raw.chars().count();
@@ -651,14 +944,27 @@ impl Query {
             && self.phrases.is_empty()
             && self.excluded.is_empty()
             && self.excluded_phrases.is_empty()
+            && !self.has_filters()
+    }
+
+    /// Any tag/folder/date filter present.
+    pub fn has_filters(&self) -> bool {
+        !self.tags.is_empty()
+            || !self.excluded_tags.is_empty()
+            || !self.folders.is_empty()
+            || !self.excluded_folders.is_empty()
+            || self.after.is_some()
+            || self.before.is_some()
     }
 }
 
-/// The terms to highlight for a query: plain terms plus phrases,
-/// never exclusions (1.1.0's tokenizeQuery).
+/// The terms to highlight for a query: plain terms, phrases and
+/// required tags, never exclusions or folder/date filters
+/// (1.1.0's tokenizeQuery, plus tags so a tag-only search still
+/// highlights the tag in the card snippet).
 pub fn tokenize_query(query: &str) -> Vec<String> {
     let parsed = Query::parse(query);
-    [parsed.terms, parsed.phrases].concat()
+    [parsed.terms, parsed.phrases, parsed.tags].concat()
 }
 
 // ---------------------------------------------------------------------------
@@ -703,62 +1009,141 @@ struct FoldedNote {
     folded_folder: String,
     folded_content: String,
     body_folded: String,
-    folded_words: HashSet<String>,
+    /// Character count of `folded_content`, cached so scoring
+    /// does not recount it per term per note.
+    folded_len: usize,
+    /// Unique folded words, sorted: prefix matching is a binary
+    /// search instead of a set scan.
+    folded_words: Vec<String>,
+    /// Word lengths parallel to `folded_words`, and indices into
+    /// it sorted by length: typo matching only visits words whose
+    /// length is within one of the term's.
+    word_lens: Vec<usize>,
+    words_by_len: Vec<u32>,
+    /// Every hashtag in the note, folded, uncapped (the display
+    /// cap is `stats::tags`; indexing uses `stats::tags_all`).
+    folded_tags: HashSet<String>,
+}
+
+impl FoldedNote {
+    fn has_word_prefix(&self, term: &str) -> bool {
+        let at = self.folded_words.partition_point(|w| w.as_str() < term);
+        self.folded_words
+            .get(at)
+            .is_some_and(|w| w.starts_with(term))
+    }
+
+    fn has_typo_word(&self, term: &str, term_len: usize) -> bool {
+        let lo = self
+            .words_by_len
+            .partition_point(|&i| self.word_lens[i as usize] + 1 < term_len);
+        let hi = self
+            .words_by_len
+            .partition_point(|&i| self.word_lens[i as usize] <= term_len + 1);
+        self.words_by_len[lo..hi]
+            .iter()
+            .any(|&i| edit_distance_at_most_one(&self.folded_words[i as usize], term))
+    }
+}
+
+/// `char::is_alphanumeric` with fast paths for the scripts that
+/// dominate the corpus; the Unicode tables are the cost when
+/// splitting every folded body into words.
+fn is_word_char(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric()
+    } else if matches!(c, '\u{0621}'..='\u{064a}' | '\u{0660}'..='\u{06d3}' | '\u{06f0}'..='\u{06f9}')
+    {
+        c != '\u{0640}'
+    } else {
+        c.is_alphanumeric()
+    }
 }
 
 fn build_folded(doc: &Doc) -> FoldedNote {
     let folded_content = fold(&doc.body);
-    let folded_lines: Vec<String> = folded_content.split('\n').map(str::to_string).collect();
     // The title line is the first non-empty line; it is excluded
-    // from the body so a title word doesn't also count as a body hit.
+    // from the body so a title word doesn't also count as a body
+    // hit. Folding preserves '\n', so the same line index cuts
+    // the folded text.
     let title_idx = doc.body.split('\n').position(|l| !l.trim().is_empty());
     let body_folded = match title_idx {
         None => folded_content.clone(),
-        Some(idx) => folded_lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != idx)
-            .map(|(_, l)| l.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(idx) => {
+            let mut line_start = 0;
+            for _ in 0..idx {
+                match folded_content[line_start..].find('\n') {
+                    Some(j) => line_start += j + 1,
+                    None => break,
+                }
+            }
+            let line_end = folded_content[line_start..]
+                .find('\n')
+                .map_or(folded_content.len(), |j| line_start + j);
+            let mut out = String::with_capacity(folded_content.len());
+            if line_end < folded_content.len() {
+                out.push_str(&folded_content[..line_start]);
+                out.push_str(&folded_content[line_end + 1..]);
+            } else if line_start > 0 {
+                out.push_str(&folded_content[..line_start - 1]);
+            }
+            out
+        }
     };
     // Prefix and typo matching read this set, so the display
     // title's and the folder's words belong in it too: a note
     // filed under "Recipes" is found by "recip" and "recipies".
     let folded_title = fold(&doc.title);
     let folded_folder = fold(&doc.folder);
-    let folded_words: HashSet<String> = folded_content
-        .split(|c: char| !c.is_alphanumeric())
-        .chain(folded_title.split(|c: char| !c.is_alphanumeric()))
-        .chain(folded_folder.split(|c: char| !c.is_alphanumeric()))
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
+    let mut word_set: HashSet<&str, FnvBuild> = HashSet::with_hasher(FnvBuild::default());
+    for word in folded_content
+        .split(|c: char| !is_word_char(c))
+        .chain(folded_title.split(|c: char| !is_word_char(c)))
+        .chain(folded_folder.split(|c: char| !is_word_char(c)))
+    {
+        if !word.is_empty() {
+            word_set.insert(word);
+        }
+    }
+    let mut folded_words: Vec<String> = word_set.into_iter().map(str::to_string).collect();
+    folded_words.sort_unstable();
+    let word_lens: Vec<usize> = folded_words.iter().map(|w| w.chars().count()).collect();
+    let mut words_by_len: Vec<u32> = (0..folded_words.len() as u32).collect();
+    words_by_len.sort_unstable_by_key(|&i| word_lens[i as usize]);
+    let folded_tags: HashSet<String> = crate::model::stats::tags_all(&doc.body)
+        .iter()
+        .map(|t| fold(t))
         .collect();
     FoldedNote {
         content: doc.body.clone(),
         folder: doc.folder.clone(),
         title: doc.title.clone(),
+        folded_len: folded_content.chars().count(),
         folded_title,
         folded_folder,
         folded_content,
         body_folded,
         folded_words,
+        word_lens,
+        words_by_len,
+        folded_tags,
     }
 }
 
-// The fold cache (1.1.0's C8): 1.1.0 keyed it by content hash
-// with a WeakMap fallback; 2.0.0's Doc carries no hash, so it keys
-// on folder + file name, validated against the exact content,
-// folder and title, so a changed note can never be served a stale
-// fold. The cache clears itself when it outgrows ~2x the searched
-// corpus.
+// The fold cache (1.1.0's C8): keyed by a hash of folder + file
+// name, validated against the exact content, folder and title, so
+// a changed note (or a hash collision) can never be served a
+// stale fold — a collision only costs a rebuild. The cache clears
+// itself when it outgrows ~2x the searched corpus.
 thread_local! {
-    static FOLD_CACHE: RefCell<HashMap<String, Rc<FoldedNote>>> =
-        RefCell::new(HashMap::new());
+    static FOLD_CACHE: RefCell<HashMap<u64, Rc<FoldedNote>, FnvBuild>> =
+        RefCell::new(HashMap::with_hasher(FnvBuild::default()));
 }
 
-fn cache_key(doc: &Doc) -> String {
-    format!("{}\n{}", doc.folder, doc.file_name)
+fn cache_key(doc: &Doc) -> u64 {
+    let hash = crate::model::fnv::fnv1a(doc.folder.as_bytes());
+    let hash = crate::model::fnv::fnv1a_mix(hash, b"\n");
+    crate::model::fnv::fnv1a_mix(hash, doc.file_name.as_bytes())
 }
 
 fn folded_note(doc: &Doc) -> Rc<FoldedNote> {
@@ -815,6 +1200,18 @@ fn count_occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
     count
 }
 
+/// The character ending at byte `at`, reading back at most four
+/// bytes instead of scanning the whole prefix.
+fn prev_char(haystack: &str, at: usize) -> Option<char> {
+    let bytes = haystack.as_bytes();
+    let mut start = at.saturating_sub(4);
+    while start < at && !haystack.is_char_boundary(start) {
+        start += 1;
+    }
+    let _ = bytes;
+    haystack[start..at].chars().next_back()
+}
+
 /// Occurrences that start at a word boundary.
 fn count_word_start_occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
     if needle.is_empty() {
@@ -827,12 +1224,7 @@ fn count_word_start_occurrences(haystack: &str, needle: &str, cap: usize) -> usi
             break;
         };
         let at = from + found;
-        if at == 0
-            || !haystack[..at]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric())
-        {
+        if at == 0 || !prev_char(haystack, at).is_some_and(|c| c.is_alphanumeric()) {
             count += 1;
         }
         from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
@@ -841,48 +1233,51 @@ fn count_word_start_occurrences(haystack: &str, needle: &str, cap: usize) -> usi
 }
 
 /// True when `a` and `b` are within one insertion, deletion or
-/// substitution, counted in characters.
+/// substitution (transposition counts as one), in characters.
+/// Allocation-free: it walks both strings' characters in place.
 fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    if ac.len().abs_diff(bc.len()) > 1 {
-        return false;
-    }
-    if ac.len() == bc.len() {
-        let diff: Vec<usize> = (0..ac.len()).filter(|&i| ac[i] != bc[i]).collect();
-        return diff.len() <= 1
-            || (diff.len() == 2
-                && diff[1] == diff[0] + 1
-                && ac[diff[0]] == bc[diff[1]]
-                && ac[diff[1]] == bc[diff[0]]);
-    }
-    let (short, long) = if ac.len() < bc.len() {
-        (&ac, &bc)
-    } else {
-        (&bc, &ac)
-    };
-    let (mut i, mut j, mut skipped) = (0, 0, false);
-    while i < short.len() && j < long.len() {
-        if short[i] == long[j] {
-            i += 1;
-            j += 1;
-        } else {
-            if skipped {
+    let (mut ai, mut bi) = (a.chars(), b.chars());
+    loop {
+        let (mut a_rest, mut b_rest) = (ai.clone(), bi.clone());
+        match (a_rest.next(), b_rest.next()) {
+            (None, None) => return true,
+            (Some(_), None) => return a_rest.next().is_none(),
+            (None, Some(_)) => return b_rest.next().is_none(),
+            (Some(x), Some(y)) if x == y => {
+                ai = a_rest;
+                bi = b_rest;
+            }
+            (Some(x), Some(y)) => {
+                // First mismatch: the one edit is here. Try each
+                // kind and require the rest to match exactly —
+                // greedy resync picks wrong on "aa" vs "ba".
+                // Transposition.
+                let (mut a2, mut b2) = (a_rest.clone(), b_rest.clone());
+                if a2.next() == Some(y) && b2.next() == Some(x) && a2.eq(b2) {
+                    return true;
+                }
+                // Substitution.
+                if a_rest.clone().eq(b_rest.clone()) {
+                    return true;
+                }
+                // Deletion from a / insertion into a.
+                if a_rest.eq(bi.clone()) || ai.eq(b_rest) {
+                    return true;
+                }
                 return false;
             }
-            skipped = true;
-            j += 1;
         }
     }
-    true
 }
 
 /// Rank `docs` against `query`: (index, score) pairs, best first.
-/// An empty query returns every doc in input order with score 0; an
-/// exclusion-only query filters without reordering.
+/// An empty query returns every doc in input order with score 0; a
+/// query with no terms or phrases (exclusions and/or filters only)
+/// filters without reordering. Date filters read `Doc::modified`
+/// (the only date a `Doc` carries).
 pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
     let parsed = Query::parse(query);
     if parsed.is_empty() {
@@ -899,11 +1294,31 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
                     || f.folded_content.contains(t.as_str())
             })
     };
+    // Tag/folder/date filters, exact and ANDed. Folder compares
+    // against the folded folder name; tags against the note's
+    // folded hashtag set; dates against `modified`.
+    let passes_filters = |doc: &Doc, f: &FoldedNote| {
+        parsed.tags.iter().all(|t| f.folded_tags.contains(t))
+            && parsed
+                .excluded_tags
+                .iter()
+                .all(|t| !f.folded_tags.contains(t))
+            && parsed.folders.iter().all(|name| &f.folded_folder == name)
+            && parsed
+                .excluded_folders
+                .iter()
+                .all(|name| &f.folded_folder != name)
+            && parsed.after.is_none_or(|at| doc.modified >= at)
+            && parsed.before.is_none_or(|at| doc.modified < at)
+    };
     if parsed.terms.is_empty() && parsed.phrases.is_empty() {
         let out: Vec<(usize, f64)> = docs
             .iter()
             .enumerate()
-            .filter(|(_, doc)| !has_excluded(&folded_note(doc)))
+            .filter(|(_, doc)| {
+                let f = folded_note(doc);
+                !has_excluded(&f) && passes_filters(doc, &f)
+            })
             .map(|(i, _)| (i, 0.0))
             .collect();
         bound_fold_cache(docs.len());
@@ -913,7 +1328,7 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
     let mut scored: Vec<(usize, f64)> = Vec::new();
     for (index, doc) in docs.iter().enumerate() {
         let f = folded_note(doc);
-        if has_excluded(&f) {
+        if has_excluded(&f) || !passes_filters(doc, &f) {
             continue;
         }
         let mut score = 0.0f64;
@@ -947,19 +1362,13 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
             // as a prefix of one of the note's words, scored below a
             // literal hit.
             let mut prefix_only = false;
-            if !present && is_last && f.folded_words.iter().any(|w| w.starts_with(term.as_str())) {
+            if !present && is_last && f.has_word_prefix(term) {
                 present = true;
                 prefix_only = true;
             }
             let mut typo = false;
             let term_len = term.chars().count();
-            if !present
-                && !typo_spent
-                && term_len >= 5
-                && f.folded_words.iter().any(|w| {
-                    w.chars().count().abs_diff(term_len) <= 1 && edit_distance_at_most_one(w, term)
-                })
-            {
+            if !present && !typo_spent && term_len >= 5 && f.has_typo_word(term, term_len) {
                 typo = true;
                 present = true;
                 typo_spent = true;
@@ -990,7 +1399,7 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
                 // BM25-shaped: saturated frequency over sqrt(length).
                 // 1.1.0 measured the folded length in UTF-16 units;
                 // 2.0.0 counts characters.
-                let len = f.folded_content.chars().count().max(1) as f64;
+                let len = f.folded_len.max(1) as f64;
                 score += 8.0 * (1.0 + (in_body as f64).ln()) / len.sqrt();
                 score += count_word_start_occurrences(&f.body_folded, term, 5).min(5) as f64 * 0.5;
             }
@@ -1029,11 +1438,17 @@ pub struct FindRanges {
 
 /// Extend a match end past following characters that fold to
 /// nothing — combining marks above all, so Replace never orphans a
-/// mark onto the replacement text.
+/// mark onto the replacement text. ZWNJ/ZWJ are the exception: a
+/// joiner after the match joins the replacement to what follows
+/// («می» replaced in «می‌خواهم» keeps its ZWNJ), and a joiner
+/// inside the match is already covered by the range itself.
 fn extend_past_zero_fold(text: &str, mut end: usize) -> usize {
     while end < text.len() {
+        if text.as_bytes()[end].is_ascii() {
+            break; // ASCII never folds to nothing
+        }
         let c = text[end..].chars().next().expect("char boundary");
-        if !fold_char_to_string(c).is_empty() {
+        if matches!(c, '\u{200c}' | '\u{200d}') || !folds_to_empty(c) {
             break;
         }
         end += c.len_utf8();
@@ -1046,7 +1461,7 @@ fn extend_past_zero_fold(text: &str, mut end: usize) -> usize {
 /// extended past trailing combining marks, sorted, overlaps merged.
 /// Terms may be raw query words; they are folded here.
 pub fn find_ranges_terms(text: &str, terms: &[&str]) -> FindRanges {
-    let (mut raw, truncated) = collect_matches(text, terms, true);
+    let (mut raw, truncated) = collect_matches(text, terms, true, FIND_RANGES_CAP);
     raw.sort();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for range in raw {
@@ -1070,14 +1485,44 @@ pub fn find_ranges_terms(text: &str, terms: &[&str]) -> FindRanges {
 /// folds to several (`ﬀ` to `ff`) is one match however much of its
 /// folding the query covers, never one match per folded letter.
 pub fn find_matches(text: &str, query: &str) -> FindRanges {
-    let (ranges, truncated) = collect_matches(text, &[query], false);
+    let (ranges, truncated) = collect_matches(text, &[query], false, FIND_RANGES_CAP);
     FindRanges { ranges, truncated }
+}
+
+/// Replace every match of `query` in one pass: the folded text is
+/// built once and matches are collected uncapped, so a dense note
+/// costs one fold instead of re-folding the suffix after every
+/// 5,000-match display-cap pass. Returns the new text and how
+/// many replacements were made. Matching is the same fold-aware,
+/// non-overlapping rule as [`find_matches`]; the replacement is
+/// inserted verbatim (never re-scanned).
+pub fn replace_all(text: &str, query: &str, replacement: &str) -> (String, usize) {
+    let (ranges, _) = collect_matches(text, &[query], false, usize::MAX);
+    if ranges.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(
+        text.len() + ranges.len() * replacement.len().saturating_sub(query.len()),
+    );
+    let mut last = 0;
+    for &(start, end) in &ranges {
+        out.push_str(&text[last..start]);
+        out.push_str(replacement);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    (out, ranges.len())
 }
 
 /// The matches of `terms` as byte ranges into `text`, in the order found.
 /// With `overlapping` a search resumes one character after each match
 /// start; without, it resumes at the match end.
-fn collect_matches(text: &str, terms: &[&str], overlapping: bool) -> (Vec<(usize, usize)>, bool) {
+fn collect_matches(
+    text: &str,
+    terms: &[&str],
+    overlapping: bool,
+    cap: usize,
+) -> (Vec<(usize, usize)>, bool) {
     let mut folded_terms: Vec<String> = Vec::new();
     for term in terms {
         let folded = fold(term);
@@ -1089,19 +1534,21 @@ fn collect_matches(text: &str, terms: &[&str], overlapping: bool) -> (Vec<(usize
         return (Vec::new(), false);
     }
     let folded_map = fold_with_map(text);
-    // Folded byte offset of each folded character, in order, so a byte
-    // offset finds its character index by binary search.
-    let char_starts: Vec<usize> = folded_map.folded.char_indices().map(|(b, _)| b).collect();
-    let index_of = |byte: usize| char_starts.binary_search(&byte).ok();
     let mut raw: Vec<(usize, usize)> = Vec::new();
     let mut truncated = false;
     'outer: for term in &folded_terms {
-        let last_len = term.chars().last().map_or(1, char::len_utf8);
+        let term_chars = term.chars().count();
         let mut from = 0;
+        // Folded character index of byte `from`, advanced
+        // incrementally so a match maps back without a
+        // char-starts table or a binary search per match.
+        let mut from_char = 0usize;
         while let Some(found) = folded_map.folded[from..].find(term.as_str()) {
             let at = from + found;
             let end_at = at + term.len();
-            if let (Some(first), Some(last)) = (index_of(at), index_of(end_at - last_len)) {
+            let first = from_char + folded_map.folded[from..at].chars().count();
+            let last = first + term_chars - 1;
+            if last < folded_map.map.len() {
                 let start = folded_map.map[first];
                 let end = folded_map.map[last] + folded_map.orig_lens[last];
                 let end = extend_past_zero_fold(text, end);
@@ -1115,14 +1562,14 @@ fn collect_matches(text: &str, terms: &[&str], overlapping: bool) -> (Vec<(usize
                 let overlaps_last = !overlapping && raw.last().is_some_and(|last| start < last.1);
                 if !overlaps_last {
                     raw.push((start, end));
-                    if raw.len() > FIND_RANGES_CAP {
+                    if raw.len() > cap {
                         truncated = true;
-                        raw.truncate(FIND_RANGES_CAP);
+                        raw.truncate(cap);
                         break 'outer;
                     }
                 }
             }
-            from = if overlapping {
+            let resume = if overlapping {
                 at + folded_map.folded[at..]
                     .chars()
                     .next()
@@ -1130,6 +1577,8 @@ fn collect_matches(text: &str, terms: &[&str], overlapping: bool) -> (Vec<(usize
             } else {
                 end_at.max(at + 1)
             };
+            from_char = first + folded_map.folded[at..resume].chars().count();
+            from = resume;
         }
     }
     if !overlapping {
@@ -1175,17 +1624,36 @@ mod find_matches_tests {
     }
 }
 
+/// A card snippet plus where the query matched inside it: byte
+/// ranges into `text` (the leading `…` of a windowed long line
+/// counts, so a renderer can highlight `text[range]` directly).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snippet {
+    pub text: String,
+    pub ranges: Vec<(usize, usize)>,
+}
+
 /// The best matching line of `body` for `query`'s highlight terms:
 /// the line with the most distinct terms (ties by total hits), the
 /// title line skipped unless it is the note's only line. A long
 /// line is windowed to ~140 characters around the first match.
 /// `None` when no body line matches.
 pub fn snippet(body: &str, query: &str) -> Option<String> {
+    snippet_with_ranges(body, query).map(|s| s.text)
+}
+
+/// [`snippet`] with the match ranges inside the snippet text, for
+/// highlighting the card.
+pub fn snippet_with_ranges(body: &str, query: &str) -> Option<Snippet> {
     let terms = tokenize_query(query);
-    snippet_terms(body, &terms.iter().map(String::as_str).collect::<Vec<_>>())
+    snippet_terms_with_ranges(body, &terms.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 pub fn snippet_terms(body: &str, terms: &[&str]) -> Option<String> {
+    snippet_terms_with_ranges(body, terms).map(|s| s.text)
+}
+
+pub fn snippet_terms_with_ranges(body: &str, terms: &[&str]) -> Option<Snippet> {
     if body.is_empty() || terms.is_empty() {
         return None;
     }
@@ -1238,13 +1706,19 @@ pub fn snippet_terms(body: &str, terms: &[&str]) -> Option<String> {
         }
     };
     let line = lines[best_idx];
+    let line_ranges = find_ranges_terms(line, terms).ranges;
     let line_chars: Vec<char> = line.chars().collect();
     if line_chars.len() <= 140 {
-        return Some(line.to_string());
+        return Some(Snippet {
+            text: line.to_string(),
+            ranges: line_ranges,
+        });
     }
-    let ranges = find_ranges_terms(line, terms).ranges;
-    let Some(&(first_start, _)) = ranges.first() else {
-        return Some(line_chars[..140].iter().collect());
+    let Some(&(first_start, _)) = line_ranges.first() else {
+        return Some(Snippet {
+            text: line_chars[..140].iter().collect(),
+            ranges: Vec::new(),
+        });
     };
     let first_char = line[..first_start].chars().count();
     let mut start = first_char.saturating_sub(60);
@@ -1252,12 +1726,22 @@ pub fn snippet_terms(body: &str, terms: &[&str]) -> Option<String> {
     if end - start < 140 {
         start = end.saturating_sub(140);
     }
+    // Byte offset of the window in the line, and of the window in
+    // the snippet text (past a leading ellipsis).
+    let window_byte: usize = line_chars[..start].iter().map(|c| c.len_utf8()).sum();
+    let window_end_byte: usize = line_chars[..end].iter().map(|c| c.len_utf8()).sum();
+    let lead = if start > 0 { "…" } else { "" };
     let slice: String = line_chars[start..end].iter().collect();
-    Some(format!(
-        "{}{slice}{}",
-        if start > 0 { "…" } else { "" },
+    let text = format!(
+        "{lead}{slice}{}",
         if end < line_chars.len() { "…" } else { "" }
-    ))
+    );
+    let ranges = line_ranges
+        .iter()
+        .filter(|&&(a, b)| a >= window_byte && b <= window_end_byte)
+        .map(|&(a, b)| (a - window_byte + lead.len(), b - window_byte + lead.len()))
+        .collect();
+    Some(Snippet { text, ranges })
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,5 +2318,231 @@ mod typo_tests {
         assert!(edit_distance_at_most_one("budgte", "budget"));
         assert!(edit_distance_at_most_one("budget", "budgte"));
         assert!(!edit_distance_at_most_one("budgte", "badget"));
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    fn doc(file_name: &str, folder: &str, content: &str, unix: i64) -> Doc {
+        Doc {
+            title: crate::model::display::title(content),
+            folder: folder.to_string(),
+            body: content.to_string(),
+            modified: Moment::from_unix(unix, 0),
+            file_name: file_name.to_string(),
+        }
+    }
+    fn names(docs: &[Doc], query: &str) -> Vec<String> {
+        search(docs, query)
+            .iter()
+            .map(|(i, _)| docs[*i].file_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn persian_arabic_variants_fold_together() {
+        for (a, b) in [
+            ("كتاب", "کتاب"),               // ك/ک
+            ("يك", "یک"),                   // ي/ی
+            ("مدرسة", "مدرسه"),             // ة/ه
+            ("موسى", "موسی"),               // ى/ی
+            ("ســـلام", "سلام"),              // tatweel
+            ("میخواهم", "می‌خواهم"),         // ZWNJ
+            ("می\u{200d}خواهم", "می‌خواهم"), // ZWJ in the query
+            ("۱۴۰۴", "1404"),               // Persian digits
+            ("١٤٠٤", "1404"),               // Arabic-Indic digits
+            ("سال ۱۴۰۴", "سال ١٤٠٤"),
+            ("خانهٔ", "خانه"),   // ۀ/ه
+            ("مسئله", "مسیله"), // ئ/ی through the table
+        ] {
+            assert_eq!(fold(a), fold(b), "{a} vs {b}");
+            assert_eq!(fold_with_map(a).folded, fold(a), "{a}");
+        }
+        // End to end, both directions.
+        let docs = [doc("a.md", "", "کتاب می‌خواهم ۱۴۰۴", 0)];
+        assert_eq!(search(&docs, "كتاب").len(), 1);
+        assert_eq!(search(&docs, "میخواهم").len(), 1);
+        assert_eq!(search(&docs, "1404").len(), 1);
+        assert_eq!(search(&docs, "١٤٠٤").len(), 1);
+        // Phrase search with a space still works.
+        assert_eq!(search(&docs, "\"می خواهم\"").len(), 0); // ZWNJ is not a space
+        let docs = [doc("b.md", "", "می خواهم", 0)];
+        assert_eq!(search(&docs, "\"می خواهم\"").len(), 1);
+    }
+
+    #[test]
+    fn highlight_and_replace_ranges_cover_the_zwnj() {
+        let text = "می‌خواهم کتاب";
+        let ranges = find_matches(text, "میخواهم").ranges;
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "می‌خواهم");
+        let (out, n) = replace_all(text, "میخواهم", "نمی‌خواهم");
+        assert_eq!((out.as_str(), n), ("نمی‌خواهم کتاب", 1));
+        // A match ending before a ZWNJ extends past it, so replace
+        // never orphans the joiner.
+        let (out, _) = replace_all("می‌خواهم", "می", "نمی");
+        assert_eq!(out, "نمی‌خواهم");
+    }
+
+    #[test]
+    fn tag_filter_is_exact_and_never_the_typo_path() {
+        let tagged = doc("a.md", "", "Title\nbody #work #می‌خواهم", 0);
+        let plain = doc("b.md", "", "Title\nwork work work", 0);
+        let docs = [tagged, plain];
+        assert_eq!(names(&docs, "tag:work"), ["a.md"]);
+        assert_eq!(names(&docs, "#work"), ["a.md"]);
+        assert_eq!(names(&docs, "work tag:work"), ["a.md"]);
+        assert_eq!(names(&docs, "work -tag:work"), ["b.md"]);
+        assert_eq!(names(&docs, "work -#work"), ["b.md"]);
+        // Tag spelling folds like everything else.
+        assert_eq!(names(&docs, "tag:میخواهم"), ["a.md"]);
+        assert_eq!(names(&docs, "#میخواهم"), ["a.md"]);
+        // The sixth tag is indexed even though display caps at 5.
+        let many = [doc("c.md", "", "T\n#a #b #c #d #e #sixth", 0)];
+        assert_eq!(names(&many, "tag:sixth"), ["c.md"]);
+        // Filters are not highlight terms, tags are.
+        assert_eq!(tokenize_query("tag:work budget"), ["budget", "work"]);
+    }
+
+    #[test]
+    fn folder_and_date_filters() {
+        // Local noon on 2024-01-15 / 2024-02-15, built from civil
+        // times so the day boundaries hold in any timezone.
+        let noon = |month: u8, day: u8| {
+            Moment::from_local(Civil {
+                year: 2024,
+                month,
+                day,
+                hour: 12,
+                minute: 0,
+                second: 0,
+                tick: 0,
+                offset: 0,
+            })
+            .expect("valid civil time")
+        };
+        let mut jan = doc("jan.md", "Work", "Title\nbudget", 0);
+        jan.modified = noon(1, 15);
+        let mut feb = doc("feb.md", "My Folder", "Title\nbudget", 0);
+        feb.modified = noon(2, 15);
+        let mut none = doc("none.md", "", "Title\nbudget", 0);
+        none.modified = noon(1, 15);
+        let docs = [jan, feb, none];
+        assert_eq!(names(&docs, "folder:work"), ["jan.md"]);
+        assert_eq!(names(&docs, "folder:WORK budget"), ["jan.md"]);
+        assert_eq!(names(&docs, "folder:\"my folder\""), ["feb.md"]);
+        assert_eq!(names(&docs, "folder:\"\""), ["none.md"]);
+        assert_eq!(names(&docs, "budget -folder:work").len(), 2);
+        assert_eq!(names(&docs, "after:2024-02-01"), ["feb.md"]);
+        assert_eq!(names(&docs, "before:2024-02-01").len(), 2);
+        // The pair names one day; the day itself is included.
+        assert_eq!(names(&docs, "after:2024-01-15 before:2024-01-16").len(), 2);
+        assert_eq!(names(&docs, "after:2024-01-16 before:2024-01-16").len(), 0);
+        // Persian digits spell the same Gregorian date.
+        assert_eq!(names(&docs, "after:۲۰۲۴-۰۲-۰۱"), ["feb.md"]);
+        assert_eq!(names(&docs, "after:٢٠٢٤-٠٢-٠١"), ["feb.md"]);
+        // Repeated bounds AND together (latest after wins).
+        assert_eq!(
+            names(&docs, "after:2024-01-01 after:2024-02-01"),
+            ["feb.md"]
+        );
+        // Invalid filter values fall back to plain terms.
+        let parsed = Query::parse("after:banana tag: folder:");
+        assert_eq!(parsed.terms, ["after:banana", "tag:", "folder:"]);
+        assert!(!parsed.has_filters());
+        assert!(Query::parse("tag:work").has_filters());
+        assert!(!Query::parse("tag:work").is_empty());
+    }
+
+    #[test]
+    fn replace_all_is_one_pass_and_counts() {
+        let dense = "a ".repeat(100_000);
+        let (out, n) = replace_all(&dense, "a", "b");
+        assert_eq!(n, 100_000);
+        assert_eq!(out, "b ".repeat(100_000));
+        // Replacement is never re-scanned.
+        assert_eq!(replace_all("aaa", "a", "aa"), ("aaaaaa".to_string(), 3));
+        assert_eq!(replace_all("Café cafe", "cafe", "tea").1, 2);
+        assert_eq!(
+            replace_all("nothing", "absent", "x"),
+            ("nothing".to_string(), 0)
+        );
+        assert_eq!(replace_all("abc", "", "x"), ("abc".to_string(), 0));
+    }
+
+    #[test]
+    fn snippet_ranges_point_into_the_snippet() {
+        let body = "Title\nthe budget and the Budget plan";
+        let snip = snippet_with_ranges(body, "budget").expect("snippet");
+        assert_eq!(snip.text, "the budget and the Budget plan");
+        let hits: Vec<&str> = snip.ranges.iter().map(|&(a, b)| &snip.text[a..b]).collect();
+        assert_eq!(hits, ["budget", "Budget"]);
+        // Windowed long line: ranges account for the ellipsis.
+        let line = format!("{} needle {}", "x".repeat(120), "y".repeat(120));
+        let snip = snippet_with_ranges(&line, "needle").expect("snippet");
+        assert!(snip.text.starts_with('…'));
+        assert_eq!(snip.ranges.len(), 1);
+        let (a, b) = snip.ranges[0];
+        assert_eq!(&snip.text[a..b], "needle");
+        // Persian match through folding.
+        let snip = snippet_with_ranges("عنوان\nمی‌خواهم کتاب بخوانم", "میخواهم").expect("snippet");
+        let (a, b) = snip.ranges[0];
+        assert_eq!(&snip.text[a..b], "می‌خواهم");
+    }
+
+    #[test]
+    fn edit_distance_one_matches_brute_force() {
+        // Brute force: b is a itself, or one deletion, insertion,
+        // substitution or adjacent transposition away from a.
+        fn one_edit(a: &str, b: &str) -> bool {
+            if a == b {
+                return true;
+            }
+            let ac: Vec<char> = a.chars().collect();
+            let mut variants: Vec<String> = Vec::new();
+            for i in 0..ac.len() {
+                let mut v = ac.clone();
+                v.remove(i);
+                variants.push(v.into_iter().collect());
+                for c in ['a', 'b', 'c'] {
+                    let mut v = ac.clone();
+                    v[i] = c;
+                    variants.push(v.into_iter().collect());
+                }
+                if i + 1 < ac.len() {
+                    let mut v = ac.clone();
+                    v.swap(i, i + 1);
+                    variants.push(v.into_iter().collect());
+                }
+            }
+            for i in 0..=ac.len() {
+                for c in ['a', 'b', 'c'] {
+                    let mut v = ac.clone();
+                    v.insert(i, c);
+                    variants.push(v.into_iter().collect());
+                }
+            }
+            variants.iter().any(|v| v == b)
+        }
+        let alphabet = ['a', 'b', 'c'];
+        let mut words: Vec<String> = vec![String::new()];
+        for _ in 0..4 {
+            let next: Vec<String> = words
+                .iter()
+                .flat_map(|w| alphabet.iter().map(move |c| format!("{w}{c}")))
+                .collect();
+            words.extend(next);
+        }
+        for a in &words {
+            for b in &words {
+                assert_eq!(
+                    edit_distance_at_most_one(a, b),
+                    one_edit(a, b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }

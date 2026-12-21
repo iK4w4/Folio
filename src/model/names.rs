@@ -8,8 +8,34 @@ use crate::model::atomic;
 use crate::model::time::{Civil, Moment};
 use crate::unicode::props;
 
-/// Cap on note content, in bytes: 4 MiB, far beyond any real note.
-pub const MAX_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+/// Cap on note content, in bytes: 32 MiB. A 10 MB note (a pasted
+/// book, a log, a data dump) opens, edits, exports and backs up
+/// whole; past 32 MiB a note is flagged read-only instead of
+/// being read into memory on every scan, which is where the cost
+/// lands (the whole library is scanned with bodies). 2.0.4 flags
+/// a note over its old 4 MiB cap read-only but never destroys it,
+/// so a big note degrades safely on a downgrade.
+pub const MAX_CONTENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cap on a parked draft, in bytes: twice the note cap, so text
+/// that grew past the note cap inside the editor can still be
+/// parked for recovery instead of living only in memory.
+pub const MAX_DRAFT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The archive folder inside Notes. A plain folder, so 2.0.4
+/// lists and backs up archived notes as ordinary notes.
+pub const ARCHIVE_FOLDER: &str = "Archive";
+
+/// Invisible direction/zero-width characters that can spoof a
+/// name in a list or a backup header. Never allowed in a name
+/// Folio writes; a hand-placed name carrying one is repaired.
+pub fn is_spoofing_char(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+}
 
 /// The sixteen palette ids, in 1.1.0's order.
 pub const PALETTE_IDS: [&str; 16] = [
@@ -97,7 +123,10 @@ pub fn clean_folder_name(raw: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return None;
     }
-    if cleaned.chars().any(|c| c.is_control()) {
+    if cleaned
+        .chars()
+        .any(|c| c.is_control() || is_spoofing_char(c))
+    {
         return None;
     }
     if cleaned.ends_with('.') {
@@ -127,7 +156,7 @@ pub fn validate_folder_name(raw: &str) -> Option<String> {
     {
         return Some("Folder names cannot contain < > : \" / \\ | ? *".to_string());
     }
-    if name.chars().any(|c| c.is_control()) {
+    if name.chars().any(|c| c.is_control() || is_spoofing_char(c)) {
         return Some("Folder names cannot contain invisible characters.".to_string());
     }
     if name == "." || name == ".." {
@@ -171,9 +200,9 @@ pub fn is_safe_bare_md_name(name: &str) -> bool {
     if name.contains('/')
         || name.contains('\\')
         || name.contains(':')
-        || name
-            .chars()
-            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+        || name.chars().any(|c| {
+            matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control() || is_spoofing_char(c)
+        })
     {
         return false;
     }
@@ -236,6 +265,7 @@ pub fn slug(content: &str) -> String {
                 || c == '\u{feff}'
                 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
                 || c.is_control()
+                || is_spoofing_char(c)
             {
                 ' '
             } else {
@@ -329,7 +359,7 @@ pub fn sanitize_bare_md_name(name: &str) -> String {
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
                 || c.is_control()
-                || c == '\u{feff}'
+                || is_spoofing_char(c)
             {
                 '-'
             } else {

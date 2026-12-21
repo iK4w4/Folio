@@ -158,6 +158,10 @@ struct Config {
     hash: Hash,
     /// Identifiers may contain `-` (CSS, Lisp-likes, YAML-ish).
     ident_dash: bool,
+    /// Block comments nest (Rust, Kotlin, Swift).
+    nested_block_comments: bool,
+    /// `'a` is a lifetime, not the start of a string (Rust).
+    lifetimes: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +188,8 @@ const fn base() -> Config {
         dollar_vars: false,
         hash: Hash::None,
         ident_dash: false,
+        nested_block_comments: false,
+        lifetimes: false,
     }
 }
 
@@ -815,6 +821,7 @@ fn config(lang: &str) -> Config {
         },
         "kotlin" => Config {
             block_comments: &[("/*", "*/")],
+            nested_block_comments: true,
             keywords: &[
                 "as",
                 "break",
@@ -1307,6 +1314,8 @@ fn config(lang: &str) -> Config {
                 "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
             ],
             literals: &["true", "false"],
+            nested_block_comments: true,
+            lifetimes: true,
             ..base()
         },
         "sql" => Config {
@@ -1423,6 +1432,7 @@ fn config(lang: &str) -> Config {
             ..base()
         },
         "swift" => Config {
+            nested_block_comments: true,
             keywords: &[
                 "associatedtype",
                 "class",
@@ -1795,6 +1805,41 @@ fn scan_string(code: &str, start: usize, cfg: &Config) -> usize {
     code.len()
 }
 
+/// A Rust char literal at `start` (`'a'`, `'\\n'`, `'\\u{1F600}'`):
+/// the end past the closing quote, or `None` when this `'` opens
+/// a lifetime instead.
+fn scan_char_literal(code: &str, start: usize) -> Option<usize> {
+    let rest = &code[start + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        // Escape: \n, \', \\, \x41, \u{...} — scan to the
+        // closing quote, bounded so a lifetime never matches.
+        let mut end = start + 2;
+        for (j, ch) in rest[1..].char_indices() {
+            if ch == '\'' {
+                return Some(start + 2 + j + 1);
+            }
+            if ch == '\n' || j > 12 {
+                return None;
+            }
+            end = start + 2 + j + ch.len_utf8();
+        }
+        let _ = end;
+        return None;
+    }
+    if first == '\'' || first == '\n' {
+        return None;
+    }
+    // One character, then the closing quote.
+    let after = start + 1 + first.len_utf8();
+    if code[after..].starts_with('\'') {
+        Some(after + 1)
+    } else {
+        None
+    }
+}
+
 fn scan_number(code: &str, start: usize) -> usize {
     let bytes = code.as_bytes();
     let mut i = start;
@@ -1860,9 +1905,33 @@ fn scan(code: &str, cfg: &Config) -> Vec<(usize, usize, Role)> {
             .iter()
             .find(|(open, _)| rest.starts_with(open))
         {
-            let end = rest[open.len()..]
-                .find(close)
-                .map_or(code.len(), |j| i + open.len() + j + close.len());
+            let end = if cfg.nested_block_comments {
+                // Count depth: /* outer /* inner */ still */ is
+                // one comment in Rust/Kotlin/Swift.
+                let mut depth = 1usize;
+                let mut at = i + open.len();
+                let mut end = code.len();
+                while at < code.len() {
+                    if code[at..].starts_with(open) {
+                        depth += 1;
+                        at += open.len();
+                    } else if code[at..].starts_with(close) {
+                        depth -= 1;
+                        at += close.len();
+                        if depth == 0 {
+                            end = at;
+                            break;
+                        }
+                    } else {
+                        at += code[at..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                end
+            } else {
+                rest[open.len()..]
+                    .find(close)
+                    .map_or(code.len(), |j| i + open.len() + j + close.len())
+            };
             out.push((i, end, Role::Comment));
             i = end;
             continue;
@@ -1912,6 +1981,33 @@ fn scan(code: &str, cfg: &Config) -> Vec<(usize, usize, Role)> {
         {
             out.push((i, end, Role::String));
             i = end;
+            continue;
+        }
+        if cfg.lifetimes && c == '\'' {
+            // A char literal ('a', '\n', '\u{1F600}') is a
+            // string; anything else starting with ' is a lifetime
+            // ('a, 'static, '_) and must not open a string that
+            // swallows the rest of the line.
+            if let Some(end) = scan_char_literal(code, i) {
+                out.push((i, end, Role::String));
+                i = end;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < code.len() {
+                let ch = code[end..].chars().next().expect("char boundary");
+                if is_ident_char(ch, false) {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > i + 1 {
+                out.push((i, end, Role::Function));
+                i = end;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if cfg.quotes.contains(c) {
@@ -2631,5 +2727,56 @@ mod tests {
             // Highlighting something never panics.
             let _ = highlight("x = 1 // c\n\"s\" 't' # h\n<tag a=\"b\">", name);
         }
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    fn roles<'a>(code: &'a str, lang: &str) -> Vec<(&'a str, Role)> {
+        highlight(code, lang)
+            .iter()
+            .map(|(s, e, r)| (&code[*s..*e], *r))
+            .collect()
+    }
+
+    #[test]
+    fn rust_lifetimes_are_not_strings() {
+        let code = "fn f<'a>(x: &'a str) -> &'a str { let s = \"hi\"; x }";
+        let got = roles(code, "rust");
+        assert!(got.contains(&("'a", Role::Function)), "{got:?}");
+        assert!(got.contains(&("\"hi\"", Role::String)), "{got:?}");
+        assert!(
+            got.iter()
+                .filter(|(_, r)| *r == Role::String)
+                .all(|(t, _)| *t == "\"hi\""),
+            "{got:?}"
+        );
+        // Char literals still read as strings.
+        let code = r"let a = 'x'; let b = '\n'; let c = '\''; let d: &'static str = s;";
+        let got = roles(code, "rust");
+        assert!(got.contains(&("'x'", Role::String)), "{got:?}");
+        assert!(got.contains(&(r"'\n'", Role::String)), "{got:?}");
+        assert!(got.contains(&("'static", Role::Function)), "{got:?}");
+    }
+
+    #[test]
+    fn nested_block_comments_end_at_the_outer_close() {
+        for lang in ["rust", "kotlin", "swift"] {
+            let code = "/* outer /* inner */ still comment */ let x = 1;";
+            let got = roles(code, lang);
+            assert!(
+                got.contains(&("/* outer /* inner */ still comment */", Role::Comment)),
+                "{lang}: {got:?}"
+            );
+        }
+        // C does not nest: the comment ends at the first close.
+        let code = "/* outer /* inner */ int x;";
+        let got = roles(code, "c");
+        assert!(
+            got.contains(&("/* outer /* inner */", Role::Comment)),
+            "{got:?}"
+        );
     }
 }

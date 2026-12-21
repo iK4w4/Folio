@@ -1,9 +1,25 @@
-//! One Folio at a time. The first copy claims a named mutex; a second
-//! copy finds the first one's window (`FolioWindow`, the class in
-//! `sys::window`) and hands it the arguments it was launched with, so
-//! opening a `.md` file lands in the Folio that is already open. The
-//! first copy should bring itself to the front when the message
-//! arrives — Windows may refuse the second copy that favour.
+//! One Folio per data folder. The first copy claims a named mutex
+//! whose name is hashed from the folder beside the exe
+//! (`pure::mutex_name`); a second launch from the same folder finds
+//! the first one's window and hands it the arguments it was launched
+//! with, so opening a `.md` file lands in the Folio that is already
+//! open. Two portable copies in different folders (a USB stick and a
+//! local copy, say) claim different mutexes and run side by side,
+//! each with its own library — the window handed to is matched by
+//! the owning process's exe folder, never just by window class, so a
+//! note can never land in the other copy's library.
+//!
+//! The mutex is session-local (`Local\`): the same folder opened
+//! from another logon session (fast user switching, RDP) is another
+//! desktop and gets its own Folio. The one shared surface that
+//! leaves is temp files, and the sweep can ask
+//! [`temp_belongs_to_live_other`] before deleting one.
+//!
+//! The handover send has a timeout: a first copy that is hung (a
+//! stuck frame, a modal drag) must not hang the second copy forever.
+//! A handover that finally fails is said out loud with a message box
+//! rather than vanishing — a double-clicked note that opens nothing
+//! and explains nothing is the failure this module exists to avoid.
 //!
 //! The payload is UTF-16 strings closed by zeroes: the working folder
 //! first, then each argument, then an empty string to end the list.
@@ -12,22 +28,35 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SW_RESTORE, SendMessageW, SetForegroundWindow, ShowWindow, WM_COPYDATA,
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_COPYDATA,
+};
+use windows::core::PWSTR;
+
+use crate::sys::com::wide;
+use crate::sys::pure;
 
 /// Marks our payload among any other `WM_COPYDATA` traffic: "FOLI".
 const MAGIC: usize = 0x464F_4C49;
 
-/// The claim on being the one Folio. Keep it for the program's life;
-/// dropping it lets the next copy in.
+/// How long one handover send waits for the first copy to answer.
+/// With `SMTO_ABORTIFHUNG` a hung window answers at once with
+/// failure; this bounds a merely slow one.
+const SEND_TIMEOUT_MS: u32 = 1_000;
+
+/// The claim on being the one Folio for a folder. Keep it for the
+/// program's life; dropping it lets the next copy in.
 pub struct Guard {
     mutex: HANDLE,
+    folder: PathBuf,
 }
 
 // The mutex handle may be closed from any thread; it is never shared.
@@ -42,50 +71,110 @@ impl Drop for Guard {
     }
 }
 
-/// Claim the single instance. `None` means another Folio already holds
-/// it (or the claim could not be made at all) — hand over with
-/// [`send_to_first`] and leave.
-pub fn claim() -> Option<Guard> {
-    // SAFETY: plain call with a constant name. CreateMutexW returns a
-    // handle even when the mutex already exists; the last-error slot is
-    // what tells the two apart, and it must be read at once.
-    unsafe {
-        let mutex = CreateMutexW(None, false, w!("Local\\FolioSingleInstance")).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(mutex);
-            return None;
-        }
-        Some(Guard { mutex })
+impl Guard {
+    /// The folder this claim is for.
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 }
 
-/// Hand `args` and the working folder `cwd` to the Folio that is
-/// already open, and ask Windows to bring its window forward. Says
+/// What claiming the single instance found. "Already running" and
+/// "could not claim at all" are different answers: the first hands
+/// over and leaves quietly, the second is a failure to report.
+pub enum Claim {
+    /// This copy is the one Folio for the folder.
+    First(Guard),
+    /// Another Folio already holds the folder.
+    AlreadyRunning,
+    /// The mutex could not be created; the system's reason, in words.
+    Failed(String),
+}
+
+/// Claim the single instance for `folder` (the data folder beside
+/// the exe). Prefer this over [`claim`]: it is the folder the mutex
+/// and the window match are hashed from, so a debug run with an
+/// overridden data folder still claims the right library.
+pub fn claim_for_folder(folder: &Path) -> Claim {
+    let name = wide(&pure::mutex_name(folder));
+    // SAFETY: the name is zero-closed and outlives the call.
+    // CreateMutexW returns a handle even when the mutex already
+    // exists; the last-error slot tells the two apart and must be
+    // read at once, before any other call overwrites it.
+    unsafe {
+        match CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) {
+            Ok(mutex) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(mutex);
+                    Claim::AlreadyRunning
+                } else {
+                    Claim::First(Guard {
+                        mutex,
+                        folder: folder.to_path_buf(),
+                    })
+                }
+            }
+            Err(error) => Claim::Failed(error.to_string()),
+        }
+    }
+}
+
+/// Claim the single instance for the exe's own folder. `None` means
+/// another Folio for this folder already holds it, or the claim
+/// could not be made at all — hand over with [`send_to_first`] and
+/// leave. Kept for callers that do not have the data folder yet;
+/// [`claim_for_folder`] says which of the two happened.
+pub fn claim() -> Option<Guard> {
+    match claim_for_folder(&exe_folder()) {
+        Claim::First(guard) => Some(guard),
+        Claim::AlreadyRunning | Claim::Failed(_) => None,
+    }
+}
+
+/// The folder the running exe is in, or the working folder when even
+/// that cannot be asked.
+fn exe_folder() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Hand `args` and the working folder `cwd` to the Folio already open
+/// for `folder`, and ask Windows to bring its window forward. Says
 /// whether the handover landed. The first copy may still be starting
-/// (mutex claimed, window not yet made), so this waits a little.
-pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
+/// (mutex claimed, window not yet made), so this waits a little —
+/// bounded, always: each send times out, and the whole attempt ends
+/// within a few seconds whatever the first copy is doing.
+pub fn send_to_first_in(folder: &Path, args: &[String], cwd: &Path) -> bool {
     let payload = encode_payload(args, cwd);
     for attempt in 0..20 {
-        // SAFETY: the class name is the one sys::window registers.
-        let window = unsafe { FindWindowW(w!("FolioWindow"), PCWSTR::null()) };
-        if let Ok(window) = window {
+        if let Some(window) = window_for_folder(folder) {
             let data = COPYDATASTRUCT {
                 dwData: MAGIC,
                 cbData: (payload.len() * 2) as u32,
                 lpData: payload.as_ptr() as *mut core::ffi::c_void,
             };
-            // WM_COPYDATA must be sent, never posted: Windows copies the
-            // payload into the other process during the call, and the
-            // answer says whether it was taken.
-            let answered = unsafe {
-                SendMessageW(
+            let mut answered = 0usize;
+            // WM_COPYDATA must be sent, never posted: Windows copies
+            // the payload into the other process during the call, and
+            // the answer says whether it was taken. The timeout form
+            // with ABORTIFHUNG: a hung first copy fails this at once
+            // instead of hanging the second copy with it.
+            // SAFETY: the payload and the structure outlive the call;
+            // Windows copies what it needs during it.
+            let sent = unsafe {
+                SendMessageTimeoutW(
                     window,
                     WM_COPYDATA,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(&data as *const COPYDATASTRUCT as isize)),
+                    WPARAM(0),
+                    LPARAM(&data as *const COPYDATASTRUCT as isize),
+                    SMTO_ABORTIFHUNG,
+                    SEND_TIMEOUT_MS,
+                    Some(&mut answered),
                 )
             };
-            if answered.0 != 0 {
+            if sent.0 != 0 && answered != 0 {
+                // SAFETY: plain calls on the first copy's window.
                 unsafe {
                     if IsIconic(window).as_bool() {
                         let _ = ShowWindow(window, SW_RESTORE);
@@ -94,16 +183,150 @@ pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
                 }
                 return true;
             }
-            // No answer yet: the first copy may have made its
-            // window but not be handling messages (it is still
-            // starting), so keep trying instead of dropping the
-            // arguments on the floor.
+            if sent.0 == 0 {
+                // The send itself failed or timed out: the first
+                // copy is hung or gone. Retrying a hung window for
+                // the full wait only delays the message that says so.
+                break;
+            }
+            // Answered, but not taken: the first copy may have made
+            // its window but not be handling messages yet (it is
+            // still starting), so keep trying a little instead of
+            // dropping the arguments on the floor.
         }
         if attempt < 19 {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
     false
+}
+
+/// [`send_to_first_in`] for the exe's own folder. A handover that
+/// fails is surfaced here with a message box naming the folder,
+/// because the caller this shape exists for has no window of its own
+/// and would otherwise leave in silence.
+pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
+    let folder = exe_folder();
+    let landed = send_to_first_in(&folder, args, cwd);
+    if !landed {
+        crate::sys::dialog::message(
+            None,
+            "Folio",
+            &format!(
+                "Folio is already open from this folder, but it did not answer:\n\n{}\n\n\
+                 Bring that Folio to the front, or close it and start Folio again.                  Nothing was opened.",
+                folder.display()
+            ),
+            true,
+        );
+    }
+    landed
+}
+
+/// The window of the Folio running from `folder`, if there is one.
+/// Every `FolioWindow` is asked which process owns it and where that
+/// process's exe lives; only an exact folder match counts, so with
+/// two portable copies open the handover cannot land in the wrong
+/// library. A window whose owner cannot be asked is skipped, never
+/// guessed at.
+fn window_for_folder(folder: &Path) -> Option<HWND> {
+    let wanted = pure::folder_hash(folder);
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: the callback receives the vector pointer passed here
+    // and only pushes to it while the call runs.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_folio_window),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        );
+    }
+    windows.into_iter().find(|window| {
+        process_folder_of_window(*window).is_some_and(|owner| pure::folder_hash(&owner) == wanted)
+    })
+}
+
+unsafe extern "system" fn collect_folio_window(window: HWND, data: LPARAM) -> windows::core::BOOL {
+    // SAFETY: data is the vector pointer `window_for_folder` passed,
+    // alive for the whole enumeration.
+    unsafe {
+        let mut name = [0u16; 64];
+        let written = GetClassNameW(window, &mut name);
+        if written > 0 && String::from_utf16_lossy(&name[..written as usize]) == "FolioWindow" {
+            let windows = &mut *(data.0 as *mut Vec<HWND>);
+            windows.push(window);
+        }
+        windows::core::BOOL(1)
+    }
+}
+
+/// The exe folder of the process that owns `window`.
+fn process_folder_of_window(window: HWND) -> Option<PathBuf> {
+    let mut pid = 0u32;
+    // SAFETY: plain call; the pid slot is ours.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    process_exe_path(pid)?.parent().map(Path::to_path_buf)
+}
+
+/// Where a process's exe lives, asked with the least access Windows
+/// allows. `None` when the process is gone or cannot be asked (a
+/// different integrity level, say).
+fn process_exe_path(pid: u32) -> Option<PathBuf> {
+    // SAFETY: the handle is closed on every path out; the buffer and
+    // its length slot are ours, and the length is read back before
+    // the buffer is touched.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut units = vec![0u16; 32_768];
+        let mut length = units.len() as u32;
+        let asked = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(units.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(process);
+        asked.ok()?;
+        units.truncate(length as usize);
+        Some(PathBuf::from(String::from_utf16_lossy(&units)))
+    }
+}
+
+/// Whether a temp file name belongs to another Folio that is still
+/// running. The startup sweep asks this before deleting: with two
+/// portable copies (or two sessions of one folder) a temp in a shared
+/// place — the Documents backup folder above all — may be a write in
+/// flight, not a leftover. A name that is not a Folio temp, our own
+/// temp, and a dead owner's temp all answer `false` (sweepable by
+/// the caller's own rules).
+pub fn temp_belongs_to_live_other(name: &str) -> bool {
+    let Some(pid) = pure::temp_owner_pid(name) else {
+        return false;
+    };
+    pid != std::process::id() && process_is_alive(pid)
+}
+
+/// Whether a process with this id exists and can be asked about. A
+/// process that exists but refuses the question (another session or
+/// integrity level) counts as alive: leaving its temp is the safe
+/// side to err on.
+fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: the handle, when granted, is closed at once.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => {
+                let _ = CloseHandle(process);
+                true
+            }
+            Err(error) => {
+                // ERROR_ACCESS_DENIED (5): it exists, we may not ask.
+                // Anything else (no such process, above all) is dead.
+                error.code().0 as u32 & 0xFFFF == 5
+            }
+        }
+    }
 }
 
 /// Read a `WM_COPYDATA` payload back into arguments and working folder.

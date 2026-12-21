@@ -228,6 +228,29 @@ fn border_geometry(rect: Rect, radius: f32) -> (Rect, f32) {
     (rect.inset(0.5), (radius - 0.5).max(0.0))
 }
 
+/// The centreline and clip row of an inner edge line (the highlight
+/// inside the top, the shade inside the bottom). CSS `inset 0 1px 0`
+/// sits inside the border, in the row below it — stroking the border
+/// geometry itself, clipped to the top row, paints over the border:
+/// in light mode the highlight is white at 75% and the top border
+/// vanished while the other three sides stayed. So a bordered
+/// surface's line moves one point in, clear of the border's row. A
+/// borderless surface (a resting note card) keeps the line on its
+/// edge, where it is the only top line there is.
+fn inner_line_geometry(rect: Rect, radius: f32, bordered: bool, top: bool) -> (Rect, f32, Rect) {
+    let inset = if bordered { 1.5 } else { 0.5 };
+    let line_rect = rect.inset(inset);
+    let line_radius = (radius - inset).max(0.0);
+    let row_h = rect.height.min(1.0);
+    let row_y = if top {
+        rect.top() + if bordered { 1.0 } else { 0.0 }
+    } else {
+        rect.bottom() - row_h - if bordered { 1.0 } else { 0.0 }
+    };
+    let clip = Rect::new(rect.x, row_y, rect.width, row_h);
+    (line_rect, line_radius, clip)
+}
+
 /// Draw one surface: its shadows, fill, border and inner lines.
 pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
     if rect.is_empty() {
@@ -245,22 +268,20 @@ pub fn surface(painter: &mut Painter, rect: Rect, style: &Style) -> Result<()> {
         painter.stroke_rounded(border_rect, border_radius, 1.0, border)?;
     }
     if let Some(highlight) = style.highlight {
-        // The stroke follows the corners; the clip keeps only the part that
-        // lies in the top pixel row, which is what an inset line is.
-        painter.clip(Rect::new(rect.x, rect.y, rect.width, rect.height.min(1.0)));
-        let stroked = painter.stroke_rounded(border_rect, border_radius, 1.0, highlight);
+        // The stroke follows the corners; the clip keeps only the part
+        // that lies in the line's row, which is what an inset line is.
+        let (line_rect, line_radius, clip) =
+            inner_line_geometry(rect, style.radius, style.border.is_some(), true);
+        painter.clip(clip);
+        let stroked = painter.stroke_rounded(line_rect, line_radius, 1.0, highlight);
         painter.unclip();
         stroked?;
     }
     if let Some(shade) = style.shade {
-        let shade_h = rect.height.min(1.0);
-        painter.clip(Rect::new(
-            rect.x,
-            rect.bottom() - shade_h,
-            rect.width,
-            shade_h,
-        ));
-        let stroked = painter.stroke_rounded(border_rect, border_radius, 1.0, shade);
+        let (line_rect, line_radius, clip) =
+            inner_line_geometry(rect, style.radius, style.border.is_some(), false);
+        painter.clip(clip);
+        let stroked = painter.stroke_rounded(line_rect, line_radius, 1.0, shade);
         painter.unclip();
         stroked?;
     }
@@ -307,10 +328,12 @@ fn shadow_of(painter: &mut Painter, rect: Rect, radius: f32, shadow: Shadow) -> 
         let grown = rect.inflate(shadow.spread);
         return painter.fill_rounded(grown, radius + shadow.spread, shadow.color);
     }
-    // The shadow reaches three standard deviations out, in roughly 1 px
-    // steps; more than 24 layers gains nothing at 8 bits of alpha.
+    // The shadow reaches three standard deviations out. Each fill's
+    // alpha is solved to hit the Gaussian target at its distance, so
+    // wider bands keep the same alpha curve: 12 layers (was 24) halve
+    // the fill count with no visible banding at shadow alphas.
     let reach = 3.0 * sigma;
-    let steps = (reach.ceil() as usize).clamp(1, 24);
+    let steps = crate::ui::core::shadow_steps(reach);
     let step = reach / steps as f32;
     // Fill from the outside in; each new fill covers the middle of the one
     // before, so the visible alpha at a distance is the composite of the
@@ -424,6 +447,36 @@ mod tests {
             border_geometry(Rect::new(0.0, 0.0, 40.0, 20.0), 999.0).1,
             998.5
         );
+    }
+
+    #[test]
+    fn inner_lines_never_paint_over_the_border() {
+        // Regression: the highlight stroked the border geometry clipped
+        // to the top row, so light mode's white 75% highlight erased
+        // the top border of every button and card.
+        for zoom in [0.9, 1.0, 1.25, 1.5] {
+            let rect = Rect::new(10.0 * zoom, 20.0 * zoom, 200.0 * zoom, 100.0 * zoom);
+            let radius = 14.0 * zoom;
+            // Bordered: highlight row is [top + 1, top + 2], shade row
+            // [bottom - 2, bottom - 1] — disjoint from the border rows
+            // [top, top + 1] and [bottom - 1, bottom].
+            let (line, line_radius, clip) = inner_line_geometry(rect, radius, true, true);
+            assert_eq!(clip.top(), rect.top() + 1.0, "z{zoom}");
+            assert_eq!(clip.bottom(), rect.top() + 2.0);
+            // Stroke spans exactly the clip row.
+            assert_eq!(line.top() - 0.5, clip.top());
+            assert_eq!(line.top() + 0.5, clip.bottom());
+            assert_eq!(line_radius, radius - 1.5);
+            let (line, _, clip) = inner_line_geometry(rect, radius, true, false);
+            assert_eq!(clip.bottom(), rect.bottom() - 1.0);
+            assert_eq!(clip.top(), rect.bottom() - 2.0);
+            assert_eq!(line.bottom() + 0.5, clip.bottom());
+            assert_eq!(line.bottom() - 0.5, clip.top());
+            // Borderless: the line stays on the edge itself.
+            let (line, _, clip) = inner_line_geometry(rect, radius, false, true);
+            assert_eq!(clip.top(), rect.top());
+            assert_eq!(line.top() - 0.5, rect.top());
+        }
     }
 
     #[test]

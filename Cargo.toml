@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "2.0.4"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A fast, portable, liquid-glass notes app for Windows"
@@ -20,7 +20,9 @@ path = "src/main.rs"
 [dependencies]
 encoding_rs = "=0.8.44"
 unicode-segmentation = "=1.14.0"
-pulldown-cmark = "=0.13.6"
+# Parser only: the default features pull in the CLI (getopts) and the
+# HTML writer, neither of which Folio uses.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.101.0", features = [
@@ -34,9 +36,11 @@ windows = { version = "=0.101.0", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
-    "Win32_Graphics_Imaging_D2D",
     "Win32_Graphics_DirectWrite",
     "Win32_Globalization",
+    # CreateMutexW/CreateFileW/CreateEventW are gated on this in the
+    # windows crate (their SECURITY_ATTRIBUTES parameter), even
+    # though no security type is named in Folio.
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -50,12 +54,12 @@ windows = { version = "=0.101.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "=0.101.0"

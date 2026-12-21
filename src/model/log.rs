@@ -165,10 +165,11 @@ mod tests {
             fs::metadata(&old).unwrap().len() < 2 * ROTATE_AT,
             "the first old log is gone, not stacked"
         );
-        let files: Vec<String> = fs::read_dir(scratch.path())
+        let mut files: Vec<String> = fs::read_dir(scratch.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        files.sort();
         assert_eq!(files, ["folio.log", "folio.log.old"], "no third file");
     }
 

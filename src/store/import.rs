@@ -1,0 +1,543 @@
+//! Import a folder of `.md` / `.txt` files as notes. The source
+//! tree is treated as hostile: links are never followed, names
+//! are sanitised, sizes and counts are capped, existing notes
+//! are never overwritten, and exact duplicates (hash filter,
+//! then byte compare) are skipped and reported.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Kind, Result};
+use crate::model::atomic;
+use crate::model::decode::decode_note_bytes;
+use crate::model::fnv::fnv1a_hex;
+use crate::model::names::{
+    MAX_CONTENT_BYTES, clean_folder_name, is_safe_bare_md_name, md_stem, name_identity,
+    sanitize_bare_md_name, stem_fitting,
+};
+use crate::model::notes::{is_symlink_path, name_taken_in_dir};
+use crate::store::Store;
+
+/// How an import runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Folder every note lands in (empty for the root). When
+    /// set, `preserve_folders` is ignored.
+    pub dest_folder: String,
+    /// Walk subfolders too.
+    pub recursive: bool,
+    /// Map a first-level subfolder to a Folio folder of the
+    /// same (sanitised) name; deeper levels flatten into it.
+    pub preserve_folders: bool,
+    /// Most candidate files to import in one run.
+    pub max_files: usize,
+    /// Most total source bytes to read in one run.
+    pub max_total_bytes: u64,
+}
+
+impl Default for ImportOptions {
+    fn default() -> ImportOptions {
+        ImportOptions {
+            dest_folder: String::new(),
+            recursive: true,
+            preserve_folders: true,
+            max_files: 5_000,
+            max_total_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+/// One imported note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedNote {
+    pub source: PathBuf,
+    pub folder: String,
+    pub file_name: String,
+}
+
+/// One file that did not import, and why in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSkip {
+    pub source: PathBuf,
+    pub reason: String,
+}
+
+/// The outcome of an import run: nothing is silently dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: Vec<ImportedNote>,
+    pub duplicates: Vec<PathBuf>,
+    pub skipped: Vec<ImportSkip>,
+}
+
+impl ImportReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} imported, {} duplicate(s) skipped, {} skipped",
+            self.imported.len(),
+            self.duplicates.len(),
+            self.skipped.len()
+        )
+    }
+}
+
+struct Candidate {
+    source: PathBuf,
+    folder: String,
+    file_name: String,
+    content: String,
+}
+
+const MAX_DEPTH: usize = 16;
+const MAX_ENTRIES_VISITED: usize = 20_000;
+
+impl Store {
+    /// Import `.md` and `.txt` files from a folder. Originals
+    /// are never changed; imported notes are plain `.md` files
+    /// 2.0.4 opens. Legacy-encoded files import as their decoded
+    /// text in the standard format.
+    pub fn import_folder(&self, source: &Path, options: &ImportOptions) -> Result<ImportReport> {
+        self.check_top_dirs()?;
+        if is_symlink_path(source) {
+            return Err(Error::new(
+                Kind::InvalidName,
+                "The import folder is a link. Choose the real folder instead.",
+            )
+            .with_path(source));
+        }
+        if !source.is_dir() {
+            return Err(Error::new(Kind::NotFound, "Import folder not found.").with_path(source));
+        }
+        if !options.dest_folder.is_empty() {
+            self.resolve_folder_dir(&options.dest_folder)?;
+        }
+        // Never import the data folder into itself.
+        if let (Ok(source_canon), Ok(notes_canon)) =
+            (source.canonicalize(), self.notes_dir().canonicalize())
+            && (source_canon == notes_canon || source_canon.starts_with(&notes_canon))
+        {
+            return Err(Error::new(
+                Kind::InvalidName,
+                "That folder is inside Folio's own Notes folder.",
+            )
+            .with_path(source));
+        }
+
+        let mut report = ImportReport::default();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut visited = 0usize;
+        let mut total_bytes = 0u64;
+        // (dir, depth, first-level folder label)
+        let mut stack: Vec<(PathBuf, usize, String)> =
+            vec![(source.to_path_buf(), 0, String::new())];
+        while let Some((dir, depth, top_folder)) = stack.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(cause) => {
+                    report.skipped.push(ImportSkip {
+                        source: dir.clone(),
+                        reason: format!("could not be read ({cause})"),
+                    });
+                    continue;
+                }
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            // Push subfolders in reverse so the walk is sorted.
+            let mut subdirs: Vec<(PathBuf, usize, String)> = Vec::new();
+            for entry in entries {
+                visited += 1;
+                if visited > MAX_ENTRIES_VISITED {
+                    report.skipped.push(ImportSkip {
+                        source: entry.path(),
+                        reason: "import stopped: too many files in the folder".to_string(),
+                    });
+                    continue;
+                }
+                let path = entry.path();
+                if is_symlink_path(&path) {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "links are not followed".to_string(),
+                    });
+                    continue;
+                }
+                if path.is_dir() {
+                    if options.recursive && depth < MAX_DEPTH {
+                        let label = if depth == 0 && options.preserve_folders {
+                            entry
+                                .file_name()
+                                .to_str()
+                                .and_then(clean_folder_name)
+                                .filter(|name| !name.eq_ignore_ascii_case("root"))
+                                .unwrap_or_default()
+                        } else {
+                            top_folder.clone()
+                        };
+                        subdirs.push((path, depth + 1, label));
+                    } else if options.recursive {
+                        report.skipped.push(ImportSkip {
+                            source: path,
+                            reason: "folder nested too deeply".to_string(),
+                        });
+                    }
+                    continue;
+                }
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(raw_name) = entry.file_name().to_str().map(str::to_string) else {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "file name is not readable text".to_string(),
+                    });
+                    continue;
+                };
+                let lower = raw_name.to_ascii_lowercase();
+                if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
+                    continue;
+                }
+                if candidates.len() + report.duplicates.len() >= options.max_files {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "import file limit reached".to_string(),
+                    });
+                    continue;
+                }
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                if size > MAX_CONTENT_BYTES as u64 {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "too large to import as a note".to_string(),
+                    });
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(size);
+                if total_bytes > options.max_total_bytes {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "import size limit reached".to_string(),
+                    });
+                    continue;
+                }
+                let bytes = match read_bounded(&path, MAX_CONTENT_BYTES) {
+                    Some(bytes) => bytes,
+                    None => {
+                        report.skipped.push(ImportSkip {
+                            source: path,
+                            reason: "could not be read".to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let (content, _) = decode_note_bytes(&bytes);
+                let stem = if lower.ends_with(".txt") {
+                    &raw_name[..raw_name.len() - 4]
+                } else {
+                    md_stem(&raw_name)
+                };
+                let file_name = sanitize_bare_md_name(&format!("{stem}.md"));
+                let folder = if !options.dest_folder.is_empty() {
+                    options.dest_folder.clone()
+                } else {
+                    top_folder.clone()
+                };
+                candidates.push(Candidate {
+                    source: path,
+                    folder,
+                    file_name,
+                    content,
+                });
+            }
+            for subdir in subdirs.into_iter().rev() {
+                stack.push(subdir);
+            }
+        }
+
+        self.write_candidates(candidates, &mut report)?;
+        Ok(report)
+    }
+
+    /// Import individual dropped `.md` / `.markdown` / `.txt`
+    /// files into `dest_folder` (empty for the root). Same rules
+    /// as a folder import: links are not followed, names are
+    /// sanitised, exact duplicates are skipped, and an existing
+    /// note is never overwritten.
+    pub fn import_files(&self, paths: &[PathBuf], dest_folder: &str) -> Result<ImportReport> {
+        self.check_top_dirs()?;
+        if !dest_folder.is_empty() {
+            self.resolve_folder_dir(dest_folder)?;
+        }
+        let mut report = ImportReport::default();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for path in paths {
+            if is_symlink_path(path) || !path.is_file() {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "links are not followed".to_string(),
+                });
+                continue;
+            }
+            let Some(raw_name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "file name is not readable text".to_string(),
+                });
+                continue;
+            };
+            let lower = raw_name.to_ascii_lowercase();
+            if !(lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".txt"))
+            {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "not a note file".to_string(),
+                });
+                continue;
+            }
+            let Some(bytes) = read_bounded(path, MAX_CONTENT_BYTES) else {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "could not be read, or too large to import as a note".to_string(),
+                });
+                continue;
+            };
+            let (content, _) = decode_note_bytes(&bytes);
+            let stem = if lower.ends_with(".txt") {
+                &raw_name[..raw_name.len() - 4]
+            } else if lower.ends_with(".markdown") {
+                &raw_name[..raw_name.len() - 9]
+            } else {
+                md_stem(&raw_name)
+            };
+            candidates.push(Candidate {
+                source: path.clone(),
+                folder: dest_folder.to_string(),
+                file_name: sanitize_bare_md_name(&format!("{stem}.md")),
+                content,
+            });
+        }
+        self.write_candidates(candidates, &mut report)?;
+        Ok(report)
+    }
+
+    /// Write import candidates into the library, duplicate-safe:
+    /// exact duplicates (hash filter, then byte compare) are
+    /// skipped and reported, names are made unique across the
+    /// whole library, and nothing existing is overwritten.
+    fn write_candidates(
+        &self,
+        candidates: Vec<Candidate>,
+        report: &mut ImportReport,
+    ) -> Result<()> {
+        // Duplicate detection against the live library and the
+        // import set itself: hash first, byte compare on a hit,
+        // so a hash collision never drops a different note.
+        let existing = self.scan_notes()?;
+        let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
+        for note in &existing {
+            if note.load_error.is_none() {
+                by_hash
+                    .entry(fnv1a_hex(note.content.as_bytes()))
+                    .or_default()
+                    .push(note.content.clone());
+            }
+        }
+
+        let _guard = self.lock_registry();
+        let mut taken_names: HashSet<String> = existing
+            .iter()
+            .map(|note| name_identity(&note.file_name))
+            .collect();
+        for candidate in candidates {
+            let hash = fnv1a_hex(candidate.content.as_bytes());
+            let duplicate = by_hash
+                .get(&hash)
+                .is_some_and(|contents| contents.iter().any(|c| c == &candidate.content));
+            if duplicate {
+                report.duplicates.push(candidate.source);
+                continue;
+            }
+            let dest_dir = match self.resolve_folder_dir(&candidate.folder) {
+                Ok(dir) => dir,
+                Err(_) => self.notes_dir(),
+            };
+            if !dest_dir.exists()
+                && let Err(cause) = fs::create_dir_all(&dest_dir)
+            {
+                report.skipped.push(ImportSkip {
+                    source: candidate.source,
+                    reason: format!("folder could not be created ({cause})"),
+                });
+                continue;
+            }
+            // Unique across the whole library, never overwriting.
+            let mut file_name = candidate.file_name.clone();
+            if taken_names.contains(&name_identity(&file_name))
+                || name_taken_in_dir(&dest_dir, &file_name)
+            {
+                let stem = md_stem(&candidate.file_name);
+                let mut n = 2u32;
+                loop {
+                    let suffix = format!("_{n}.md");
+                    file_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
+                    if !taken_names.contains(&name_identity(&file_name))
+                        && !name_taken_in_dir(&dest_dir, &file_name)
+                    {
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            debug_assert!(is_safe_bare_md_name(&file_name));
+            let dest = dest_dir.join(&file_name);
+            match atomic::write_with_budget(
+                &dest,
+                candidate.content.as_bytes(),
+                atomic::RENAME_BUDGET_LOCKED_MS,
+            ) {
+                Ok(()) => {
+                    self.note_written(&dest, &candidate.content);
+                    taken_names.insert(name_identity(&file_name));
+                    by_hash.entry(hash).or_default().push(candidate.content);
+                    report.imported.push(ImportedNote {
+                        source: candidate.source,
+                        folder: candidate.folder,
+                        file_name,
+                    });
+                }
+                Err(cause) => {
+                    report.skipped.push(ImportSkip {
+                        source: candidate.source,
+                        reason: cause.message,
+                    });
+                }
+            }
+        }
+        if !report.imported.is_empty() {
+            // Register preserved folders so they survive empty.
+            let mut folders: Vec<String> = report
+                .imported
+                .iter()
+                .map(|note| note.folder.clone())
+                .filter(|folder| !folder.is_empty())
+                .collect();
+            folders.sort();
+            folders.dedup();
+            if !folders.is_empty() {
+                let mut names = crate::model::registries::read_folders(&self.folders_path());
+                let mut changed = false;
+                for folder in folders {
+                    if !names
+                        .iter()
+                        .any(|name| name_identity(name) == name_identity(&folder))
+                    {
+                        names.push(folder);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = crate::model::registries::write_folders(&self.folders_path(), &names);
+                }
+            }
+            self.mark_changed();
+        }
+        Ok(())
+    }
+}
+
+fn read_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn import_is_recursive_sanitised_and_never_overwrites() {
+        let scratch = Scratch::new("import-basic");
+        let store = Store::for_test(scratch.path());
+        let source = scratch.path().join("incoming");
+        fs::create_dir_all(source.join("Work")).unwrap();
+        fs::create_dir_all(source.join("Work").join("Deep")).unwrap();
+        fs::write(source.join("hello.md"), "hello import").unwrap();
+        fs::write(source.join("notes.txt"), "plain text note").unwrap();
+        fs::write(source.join("Work").join("plan.md"), "work plan").unwrap();
+        fs::write(
+            source.join("Work").join("Deep").join("deep.md"),
+            "deep note",
+        )
+        .unwrap();
+        fs::write(source.join("CON.md"), "reserved name").unwrap();
+        fs::write(source.join("photo.png"), "not a note").unwrap();
+        // Existing note with the same name and different content.
+        fs::write(store.notes_dir().join("hello.md"), "original hello").unwrap();
+        // Exact duplicate of an existing note.
+        fs::write(store.notes_dir().join("same.md"), "same content").unwrap();
+        fs::write(source.join("copy.md"), "same content").unwrap();
+        // Duplicate inside the import set.
+        fs::write(source.join("twice.md"), "twice content").unwrap();
+        fs::write(source.join("twice-again.md"), "twice content").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source.join("hello.md"), source.join("linked.md")).unwrap();
+
+        let report = store
+            .import_folder(&source, &ImportOptions::default())
+            .unwrap();
+        let names: Vec<&str> = report
+            .imported
+            .iter()
+            .map(|note| note.file_name.as_str())
+            .collect();
+        assert!(names.contains(&"hello_2.md"), "{names:?}");
+        assert!(names.contains(&"notes.md"), "{names:?}");
+        assert!(names.contains(&"plan.md"), "{names:?}");
+        assert!(names.contains(&"deep.md"), "{names:?}");
+        assert!(names.contains(&"note-CON.md"), "{names:?}");
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("hello.md")).unwrap(),
+            "original hello",
+            "existing note never overwritten"
+        );
+        let plan = report
+            .imported
+            .iter()
+            .find(|note| note.file_name == "plan.md")
+            .unwrap();
+        assert_eq!(plan.folder, "Work");
+        assert_eq!(report.duplicates.len(), 2, "{report:?}");
+        #[cfg(unix)]
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.reason.contains("links")),
+            "{report:?}"
+        );
+        // Everything imported scans clean.
+        let notes = store.scan_notes().unwrap();
+        assert!(
+            notes.iter().all(|note| note.load_error.is_none()),
+            "{notes:?}"
+        );
+    }
+}

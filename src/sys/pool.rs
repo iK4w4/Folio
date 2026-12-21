@@ -58,7 +58,6 @@ impl Pool {
                 // A thread that cannot start is not fatal while at least
                 // one worker lives; with none, jobs queue and their
                 // channels close when the pool drops.
-                Err(_) if !workers.is_empty() => break,
                 Err(_) => break,
             }
         }

@@ -3,7 +3,9 @@
 //! keeps the window's state honest around it.
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use crate::app::adapter;
 use crate::app::state::*;
 use crate::error::{Error, Kind};
 use crate::model::display;
@@ -27,9 +29,15 @@ impl<'a> Actions<'a> {
     /// Reload notes, trash and folders from disk, keeping the selection
     /// where it still exists.
     pub fn refresh(&mut self) {
+        // Archived notes live in the Archive folder on disk; the
+        // main pools never include them, and the Archive is not a
+        // drawer folder (it has its own scope).
         match self.store.scan_notes() {
             Ok(notes) => {
-                self.state.notes = notes;
+                let (archived, main): (Vec<_>, Vec<_>) =
+                    notes.into_iter().partition(|note| note.is_archived());
+                self.state.archive = archived;
+                self.state.notes = main;
                 self.state.list_error = None;
             }
             Err(error) => {
@@ -39,10 +47,68 @@ impl<'a> Actions<'a> {
         if let Ok(trash) = self.store.scan_trash() {
             self.state.trash = trash;
         }
-        if let Ok(folders) = self.store.folders() {
+        if let Ok(folders) = self.store.folders_excluding_archive() {
             self.state.folders = folders;
         }
+        self.state.notes_changed();
         self.ensure_selection();
+    }
+
+    /// Archive a note: pools move in place unless the Archive
+    /// already holds that file name (the store suffixes the
+    /// incoming note, and only a rescan knows the new name).
+    pub fn archive_note(&mut self, folder: &str, name: &str) -> adapter::AdapterAnswer {
+        let answer = adapter::archive_note(self.store, folder, name);
+        if self.state.archive.iter().any(|note| note.file_name == name) {
+            self.refresh();
+            return answer;
+        }
+        if let Some(pos) = self
+            .state
+            .notes
+            .iter()
+            .position(|note| note.folder == folder && note.file_name == name)
+        {
+            let mut note = self.state.notes.remove(pos);
+            note.folder = crate::model::names::ARCHIVE_FOLDER.to_string();
+            self.state.archive.push(note);
+            self.recount_folders();
+            self.state.notes_changed();
+            self.ensure_selection();
+        } else {
+            self.refresh();
+        }
+        answer
+    }
+
+    /// Unarchive a note back to no folder, same collision rule.
+    pub fn unarchive_note(&mut self, name: &str) -> adapter::AdapterAnswer {
+        let answer = adapter::unarchive_note(self.store, name);
+        if self
+            .state
+            .notes
+            .iter()
+            .any(|note| note.folder.is_empty() && note.file_name == name)
+        {
+            self.refresh();
+            return answer;
+        }
+        if let Some(pos) = self
+            .state
+            .archive
+            .iter()
+            .position(|note| note.file_name == name)
+        {
+            let mut note = self.state.archive.remove(pos);
+            note.folder = String::new();
+            self.state.notes.push(note);
+            self.recount_folders();
+            self.state.notes_changed();
+            self.ensure_selection();
+        } else {
+            self.refresh();
+        }
+        answer
     }
 
     pub fn visible_notes(&self) -> Vec<usize> {
@@ -51,11 +117,7 @@ impl<'a> Actions<'a> {
 
     pub fn ensure_selection(&mut self) {
         let visible = self.visible_notes();
-        let pool = if self.state.scope == Scope::Trash {
-            &self.state.trash
-        } else {
-            &self.state.notes
-        };
+        let pool = self.state.pool();
         let still = self.state.selected.as_ref().is_some_and(|(f, n)| {
             visible
                 .iter()
@@ -76,15 +138,11 @@ impl<'a> Actions<'a> {
         if self.state.sessions.contains_key(&key) {
             // A clean session must not keep showing text the file
             // no longer holds after an external change.
-            if self.state.scope != Scope::Trash {
+            if !self.state.scope.read_only() {
                 self.adopt_disk_text(&folder, &name);
             }
         } else {
-            let pool = if self.state.scope == Scope::Trash {
-                &self.state.trash
-            } else {
-                &self.state.notes
-            };
+            let pool = self.state.pool();
             if let Some(note) = pool
                 .iter()
                 .find(|n| n.folder == folder && n.file_name == name)
@@ -93,8 +151,38 @@ impl<'a> Actions<'a> {
                 self.state.sessions.insert(key, session);
             }
         }
+        // Sessions are kept for undo history, but not forever:
+        // browsing hundreds of notes must not hold hundreds of
+        // buffers. Clean sessions past the cap go; dirty ones and
+        // the open note never do. Eviction is least-recently-used,
+        // not HashMap order: the same browsing always drops the
+        // same notes, and the note visited just before this one
+        // survives.
+        const SESSION_CAP: usize = 24;
+        let keep = format!("{folder}\n{name}");
+        if self.state.sessions.len() > SESSION_CAP {
+            let mut order: Vec<(String, Instant)> = self
+                .state
+                .sessions
+                .iter()
+                .filter(|(key, session)| *key != &keep && !session.dirty())
+                .map(|(key, session)| (key.clone(), session.last_used))
+                .collect();
+            order.sort_by_key(|(_, at)| *at);
+            let mut excess = self.state.sessions.len() - SESSION_CAP;
+            for (key, _) in order {
+                if excess == 0 {
+                    break;
+                }
+                self.state.sessions.remove(&key);
+                excess -= 1;
+            }
+        }
         if focus_editor {
             self.state.focus = Focus::Editor;
+        }
+        if let Some(session) = self.state.sessions.get_mut(&keep) {
+            session.touch();
         }
     }
 
@@ -117,7 +205,7 @@ impl<'a> Actions<'a> {
         let Some((folder, name)) = self.state.selected.clone() else {
             return;
         };
-        if self.state.scope == Scope::Trash {
+        if self.state.scope.read_only() {
             return;
         }
         self.save_note(&folder, &name, false);
@@ -133,6 +221,9 @@ impl<'a> Actions<'a> {
         }
         let text = session.buffer.text().to_string();
         let base = session.base_hash.clone();
+        if let Some(session) = self.state.sessions.get_mut(&key) {
+            session.save = SaveState::Saving;
+        }
         let _ = self.store.save_draft(folder, name, &text, &base);
         match self
             .store
@@ -160,14 +251,41 @@ impl<'a> Actions<'a> {
                     note.needs_transcode = false;
                 }
                 self.store.mark_changed();
+                self.state.notes_changed();
+                // The save landed but the previous version could
+                // not be kept: say so, plainly, once per save.
+                if let Some(warning) = outcome.revision_warning {
+                    self.state.toast(warning);
+                }
+                // A landed save clears its failure banner.
+                self.state.banners.retain(|b| {
+                    !matches!(b, Banner::SaveFailed { folder: f, file_name: n, .. }
+                        if f == folder && n == name)
+                });
             }
             Err(error) => {
+                let reason = plain_error(&error);
                 if let Some(session) = self.state.sessions.get_mut(&key) {
                     session.save = match error.kind {
                         Kind::Conflict => SaveState::Conflict,
                         Kind::NotFound => SaveState::Orphan,
-                        _ => SaveState::Failed(plain_error(&error)),
+                        _ => SaveState::Failed(reason.clone()),
                     };
+                }
+                // Exact failure, with Retry: the footer alone used to
+                // swallow the reason.
+                if !matches!(error.kind, Kind::Conflict | Kind::NotFound) {
+                    let title = display::title(&text);
+                    self.state.banners.retain(|b| {
+                        !matches!(b, Banner::SaveFailed { folder: f, file_name: n, .. }
+                            if f == folder && n == name)
+                    });
+                    self.state.banners.push(Banner::SaveFailed {
+                        folder: folder.to_string(),
+                        file_name: name.to_string(),
+                        title,
+                        error: reason,
+                    });
                 }
             }
         }
@@ -181,15 +299,77 @@ impl<'a> Actions<'a> {
         };
         match self.store.create_note(&folder, "") {
             Ok(note) => {
-                if self.state.scope == Scope::Trash {
+                if self.state.scope.read_only() {
                     self.state.scope = Scope::All;
                 }
                 let id = note.id();
-                self.refresh();
+                self.insert_note(note);
                 self.state.selected = Some(id);
                 self.open_selected(true);
             }
             Err(error) => self.notice("New Note Failed", &error),
+        }
+    }
+
+    /// Put a freshly created note into the list without rescanning
+    /// the whole collection, and keep folder counts honest.
+    pub fn insert_note(&mut self, note: crate::model::notes::Note) {
+        self.state.notes.retain(|n| n.id() != note.id());
+        self.state.notes.push(note);
+        self.recount_folders();
+        self.state.notes_changed();
+    }
+
+    fn recount_folders(&mut self) {
+        for info in &mut self.state.folders {
+            info.count = self
+                .state
+                .notes
+                .iter()
+                .filter(|n| n.folder == info.name)
+                .count();
+        }
+    }
+
+    /// Today's daily note: open it if it exists, create it (named by
+    /// its date, plain .md) if it does not.
+    pub fn daily_note(&mut self) {
+        self.flush_current();
+        let civil = crate::model::time::Moment::now().local();
+        let (year, month, day) = (civil.year, civil.month, civil.day);
+        let existing = self
+            .state
+            .notes
+            .iter()
+            .find(|n| {
+                crate::ui::core::is_daily_title(&display::title(&n.content), year, month, day)
+            })
+            .map(|n| n.id());
+        if let Some(id) = existing {
+            if self.state.scope.read_only() {
+                self.state.scope = Scope::All;
+            }
+            self.state.selected = Some(id);
+            self.open_selected(true);
+            return;
+        }
+        let content = crate::ui::core::daily_content(year, month, day);
+        match self.store.create_note("", &content) {
+            Ok(note) => {
+                if self.state.scope.read_only() {
+                    self.state.scope = Scope::All;
+                }
+                let id = note.id();
+                self.insert_note(note);
+                self.state.selected = Some(id);
+                self.open_selected(true);
+                // Caret after the heading, ready to write.
+                if let Some(session) = self.state.session() {
+                    let at = session.buffer.text().len();
+                    session.buffer.set_selection(at, at);
+                }
+            }
+            Err(error) => self.notice("Daily Note Failed", &error),
         }
     }
 
@@ -198,7 +378,7 @@ impl<'a> Actions<'a> {
         match self.store.duplicate_note(folder, name) {
             Ok(note) => {
                 let id = note.id();
-                self.refresh();
+                self.insert_note(note);
                 self.state.selected = Some(id);
                 self.open_selected(true);
             }
@@ -263,7 +443,7 @@ impl<'a> Actions<'a> {
         match self.store.create_note(folder, &text) {
             Ok(note) => {
                 let id = note.id();
-                self.refresh();
+                self.insert_note(note);
                 self.state.selected = Some(id);
                 self.open_selected(true);
                 self.state.toast("Saved as a new note");
@@ -280,20 +460,54 @@ impl<'a> Actions<'a> {
             .find(|n| n.folder == folder && n.file_name == name)
             .is_some_and(|n| n.pinned);
         match self.store.toggle_pin(folder, name, !pinned) {
-            Ok(_) => self.refresh(),
+            Ok(_) => {
+                if let Some(note) = self
+                    .state
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.folder == folder && n.file_name == name)
+                {
+                    note.pinned = !pinned;
+                }
+                self.state.notes_changed();
+                self.ensure_selection();
+            }
             Err(error) => self.notice("Pin Failed", &error),
         }
     }
 
     pub fn move_note(&mut self, folder: &str, name: &str, dest: &str) {
         self.flush_current();
+        // A same-name note already in the destination makes the
+        // store rename the incoming file (`_moved`), and its answer
+        // does not say the new name: only then is a rescan needed.
+        // INTEGRATION: move_notes returning the new (folder, name)
+        // would make every move incremental.
+        let collision = self
+            .state
+            .notes
+            .iter()
+            .any(|n| n.folder == dest && n.file_name == name);
         match self
             .store
             .move_notes(&[(folder.to_string(), name.to_string())], dest)
         {
             Ok(_) => {
                 let session = self.state.sessions.remove(&format!("{folder}\n{name}"));
-                self.refresh();
+                if collision {
+                    self.refresh();
+                } else {
+                    if let Some(note) = self
+                        .state
+                        .notes
+                        .iter_mut()
+                        .find(|n| n.folder == folder && n.file_name == name)
+                    {
+                        note.folder = dest.to_string();
+                    }
+                    self.recount_folders();
+                    self.state.notes_changed();
+                }
                 // Follow the note if it was open and still exists somewhere.
                 if self
                     .state
@@ -320,55 +534,131 @@ impl<'a> Actions<'a> {
         }
     }
 
-    pub fn trash_note(&mut self, folder: &str, name: &str) {
+    /// Move a note to Trash at once (no confirm: it is reversible,
+    /// and the toast offers Undo). Returns the name the note has in
+    /// Trash, for that Undo.
+    pub fn trash_note(&mut self, folder: &str, name: &str) -> Option<String> {
         self.flush_current();
         // Choose the neighbour before the list changes.
         let visible = self.visible_notes();
         let neighbour = neighbour_after(&self.state.notes, &visible, folder, name);
+        // A same-name note already in Trash makes the store rename
+        // the incoming file, and its answer does not say the new
+        // name: only then rescan Trash to learn it exactly (Undo
+        // must restore this note, never the older one).
+        // INTEGRATION: delete_note returning the trash file name
+        // would make every trash incremental.
+        let collision = self.state.trash.iter().any(|n| n.file_name == name);
+        let trashed = self
+            .state
+            .notes
+            .iter()
+            .find(|n| n.folder == folder && n.file_name == name)
+            .cloned();
         match self.store.delete_note(folder, name) {
             Ok(_) => {
                 self.state.sessions.remove(&format!("{folder}\n{name}"));
-                self.refresh();
+                self.state
+                    .notes
+                    .retain(|n| !(n.folder == folder && n.file_name == name));
+                let trash_name = if collision {
+                    if let Ok(trash) = self.store.scan_trash() {
+                        self.state.trash = trash;
+                    }
+                    // Most recently trashed first: the first entry
+                    // with this note's content is the one just moved.
+                    let hash = trashed.as_ref().map(|n| n.content_hash.clone());
+                    self.state
+                        .trash
+                        .iter()
+                        .find(|n| Some(&n.content_hash) == hash.as_ref())
+                        .map(|n| n.file_name.clone())
+                        .unwrap_or_else(|| name.to_string())
+                } else {
+                    if let Some(mut note) = trashed {
+                        note.trashed_at = Some(crate::model::time::Moment::now().rfc3339());
+                        self.state.trash.insert(0, note);
+                    }
+                    name.to_string()
+                };
+                self.recount_folders();
+                self.state.notes_changed();
                 if let Some(id) = neighbour {
                     if self.state.notes.iter().any(|n| n.id() == id) {
                         self.state.selected = Some(id);
                         self.open_selected(false);
+                    } else {
+                        self.ensure_selection();
                     }
+                } else {
+                    self.ensure_selection();
                 }
+                Some(trash_name)
             }
-            Err(error) => self.notice("Delete Failed", &error),
+            Err(error) => {
+                self.notice("Delete Failed", &error);
+                None
+            }
         }
     }
 
     pub fn restore_note(&mut self, name: &str) {
+        if self.restore_note_quiet(name) {
+            if let Some(note) = self.state.notes.iter().find(|n| n.file_name == name) {
+                let id = note.id();
+                self.state.scope = if id.0.is_empty() {
+                    Scope::NoFolder
+                } else {
+                    Scope::Folder(id.0.clone())
+                };
+                self.state.selected = Some(id);
+                self.open_selected(true);
+            }
+        }
+    }
+
+    /// Restore without moving the person: scope and selection stay
+    /// where they are (the Undo toast, restoring several in a row).
+    pub fn restore_note_quiet(&mut self, name: &str) -> bool {
         match self.store.restore_note(name) {
             Ok(_) => {
-                self.refresh();
-                if let Some(note) = self.state.notes.iter().find(|n| n.file_name == name) {
-                    let id = note.id();
-                    self.state.scope = if id.0.is_empty() {
-                        Scope::NoFolder
-                    } else {
-                        Scope::Folder(id.0.clone())
-                    };
-                    self.state.selected = Some(id);
-                    self.open_selected(true);
+                if let Some(at) = self.state.trash.iter().position(|n| n.file_name == name) {
+                    let mut note = self.state.trash.remove(at);
+                    note.trashed_at = None;
+                    self.state.notes.push(note);
+                    self.recount_folders();
+                    self.state.notes_changed();
+                    self.ensure_selection();
+                } else {
+                    self.refresh();
                 }
+                true
             }
-            Err(error) => self.notice("Restore Failed", &error),
+            Err(error) => {
+                self.notice("Restore Failed", &error);
+                false
+            }
         }
     }
 
     pub fn delete_forever(&mut self, name: &str) {
         match self.store.delete_permanent(name) {
-            Ok(_) => self.refresh(),
+            Ok(_) => {
+                self.state.trash.retain(|n| n.file_name != name);
+                self.state.notes_changed();
+                self.ensure_selection();
+            }
             Err(error) => self.notice("Delete Failed", &error),
         }
     }
 
     pub fn empty_trash(&mut self) {
         match self.store.empty_trash() {
-            Ok(_) => self.refresh(),
+            Ok(_) => {
+                self.state.trash.clear();
+                self.state.notes_changed();
+                self.ensure_selection();
+            }
             Err(error) => self.notice("Empty Trash Failed", &error),
         }
     }
@@ -445,7 +735,10 @@ impl<'a> Actions<'a> {
         match self.store.repair_name(folder, name) {
             Ok(note) => {
                 let id = note.id();
-                self.refresh();
+                self.state
+                    .notes
+                    .retain(|n| !(n.folder == folder && n.file_name == name));
+                self.insert_note(note);
                 self.state.selected = Some(id);
                 self.open_selected(true);
             }
@@ -469,7 +762,10 @@ impl<'a> Actions<'a> {
         self.store
             .create_folder(&clean)
             .map_err(|e| plain_error(&e))?;
-        self.refresh();
+        if let Ok(folders) = self.store.folders() {
+            self.state.folders = folders;
+        }
+        self.state.notes_changed();
         self.state.scope = Scope::Folder(clean);
         self.state.drawer_open = true;
         self.ensure_selection();
@@ -511,9 +807,18 @@ impl<'a> Actions<'a> {
                 if let Some((f, n)) = self.state.selected.clone()
                     && f == old
                 {
-                    self.state.selected = Some((new, n));
+                    self.state.selected = Some((new.clone(), n));
                 }
-                self.refresh();
+                for note in &mut self.state.notes {
+                    if note.folder == old {
+                        note.folder = new.clone();
+                    }
+                }
+                if let Ok(folders) = self.store.folders() {
+                    self.state.folders = folders;
+                }
+                self.state.notes_changed();
+                self.ensure_selection();
             }
             Err(error) => self.notice("Rename Failed", &error),
         }
@@ -569,15 +874,35 @@ impl<'a> Actions<'a> {
     }
 }
 
+/// Cache key for one note's card text: identity plus content hash,
+/// so an edit misses and a repaint hits.
+pub fn card_key(note: &crate::model::notes::Note) -> u64 {
+    let mut key = crate::model::fnv::fnv1a(note.folder.as_bytes());
+    key = crate::model::fnv::fnv1a_mix(key, note.file_name.as_bytes());
+    crate::model::fnv::fnv1a_mix(key, note.content_hash.as_bytes())
+}
+
+/// A note's title from the card cache, worked out once per revision.
+pub fn cached_title(state: &State, note: &crate::model::notes::Note) -> String {
+    let key = card_key(note);
+    state
+        .card_cache
+        .borrow_mut()
+        .get(key, || crate::ui::core::CardText {
+            title: display::title(&note.content),
+            preview: display::preview(&note.content),
+            tags: crate::model::stats::tags(&note.content),
+        })
+        .title
+        .clone()
+}
+
 /// Indices into the current pool, in list order (scope, search, sort).
 pub fn visible_indices(state: &State) -> Vec<usize> {
-    let pool = if state.scope == Scope::Trash {
-        &state.trash
-    } else {
-        &state.notes
-    };
-    // Key over everything the order depends on; note bodies enter
-    // through their content hashes, so an edit invalidates.
+    // Key over everything the order depends on. The notes revision
+    // stands in for the whole collection: it bumps on every pool
+    // change, so validating the cache is O(1), not a hash of every
+    // note on every frame.
     let mut key = crate::model::fnv::fnv1a(
         format!(
             "{:?}|{:?}|{}",
@@ -585,14 +910,8 @@ pub fn visible_indices(state: &State) -> Vec<usize> {
         )
         .as_bytes(),
     );
-    for note in pool {
-        key = crate::model::fnv::fnv1a_mix(key, note.folder.as_bytes());
-        key = crate::model::fnv::fnv1a_mix(key, note.file_name.as_bytes());
-        key = crate::model::fnv::fnv1a_mix(key, note.content_hash.as_bytes());
-        key = crate::model::fnv::fnv1a_mix(key, &[note.pinned as u8]);
-        key = crate::model::fnv::fnv1a_mix(key, &note.modified.0.to_le_bytes());
-        key = crate::model::fnv::fnv1a_mix(key, &note.created.0.to_le_bytes());
-    }
+    key = crate::model::fnv::fnv1a_mix(key, &state.notes_revision.to_le_bytes());
+    key = crate::model::fnv::fnv1a_mix(key, &(state.pool().len() as u64).to_le_bytes());
     if let Some((cached_key, indices)) = state.visible_cache.borrow().as_ref()
         && *cached_key == key
     {
@@ -604,16 +923,12 @@ pub fn visible_indices(state: &State) -> Vec<usize> {
 }
 
 fn visible_indices_uncached(state: &State) -> Vec<usize> {
-    let pool = if state.scope == Scope::Trash {
-        &state.trash
-    } else {
-        &state.notes
-    };
+    let pool = state.pool();
     let mut indices: Vec<usize> = pool
         .iter()
         .enumerate()
         .filter(|(_, note)| match &state.scope {
-            Scope::All | Scope::Trash => true,
+            Scope::All | Scope::Trash | Scope::Archive => true,
             Scope::NoFolder => note.folder.is_empty(),
             Scope::Folder(name) => &note.folder == name,
         })
@@ -626,7 +941,7 @@ fn visible_indices_uncached(state: &State) -> Vec<usize> {
             .map(|&i| {
                 let note = &pool[i];
                 crate::model::search::Doc {
-                    title: display::title(&note.content),
+                    title: cached_title(state, note),
                     folder: note.folder.clone(),
                     body: note.content.clone(),
                     modified: note.modified,
@@ -637,9 +952,23 @@ fn visible_indices_uncached(state: &State) -> Vec<usize> {
         let ranked = crate::model::search::search(&docs, query);
         return ranked.into_iter().map(|(pos, _)| indices[pos]).collect();
     }
-    indices.sort_by(|&a, &b| {
+    // Titles once per note for A–Z, from the card cache; extracting
+    // them inside the comparison made sorting scan bodies
+    // O(n log n) times.
+    let titles: Vec<String> = if state.sort == Sort::Az {
+        indices
+            .iter()
+            .map(|&i| cached_title(state, &pool[i]).to_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let title_at = |pos: usize| titles.get(pos).map_or("", String::as_str);
+    let mut order: Vec<usize> = (0..indices.len()).collect();
+    order.sort_by(|&pa, &pb| {
+        let (a, b) = (indices[pa], indices[pb]);
         let (x, y) = (&pool[a], &pool[b]);
-        if state.scope != Scope::Trash {
+        if !state.scope.read_only() {
             match (x.pinned, y.pinned) {
                 (true, false) => return std::cmp::Ordering::Less,
                 (false, true) => return std::cmp::Ordering::Greater,
@@ -650,13 +979,13 @@ fn visible_indices_uncached(state: &State) -> Vec<usize> {
             Sort::Created => y.created.cmp(&x.created),
             Sort::Newest => y.modified.cmp(&x.modified),
             Sort::Oldest => x.modified.cmp(&y.modified),
-            Sort::Az => display::title(&x.content)
-                .to_lowercase()
-                .cmp(&display::title(&y.content).to_lowercase())
+            Sort::Az => title_at(pa)
+                .cmp(title_at(pb))
                 .then(y.created.cmp(&x.created)),
         };
         order.then(x.file_name.cmp(&y.file_name))
     });
+    indices = order.into_iter().map(|pos| indices[pos]).collect();
     indices
 }
 
@@ -683,7 +1012,12 @@ pub fn plain_error(error: &Error) -> String {
         Kind::NotFound => "That note is no longer there.".into(),
         Kind::NameExists => "A note with that name already exists.".into(),
         Kind::InvalidName => error.message.clone(),
-        _ => error.message.clone(),
+        Kind::Io => {
+            "The file could not be read or written. Check the data folder and try again.".into()
+        }
+        Kind::Partial => "Some notes could not be moved. The rest were moved.".into(),
+        Kind::Internal => "Something went wrong inside Folio. Your notes are unchanged.".into(),
+        _ => "Something went wrong. Your notes are unchanged.".into(),
     }
 }
 

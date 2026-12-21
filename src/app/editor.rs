@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::app::draw::{ButtonKind, Draw, blend, color, dim};
+use crate::app::draw::{ButtonKind, Draw, blend, color, dim, field_text};
 use crate::app::render::Hit;
 use crate::app::state::*;
 use crate::model::caret::{
-    FontMetrics, baseline_aligned_top, baseline_offset, caret_bar, estimated_line_rows,
-    field_text_shift, fit_within, gutter_number_left, gutter_width, line_height,
-    line_number_digits, placeholder_left, squiggle_span, squiggle_step, task_checkbox,
+    FontMetrics, baseline_aligned_top, baseline_offset, caret_bar, estimated_line_rows, fit_within,
+    gutter_number_left, gutter_width, line_height, line_number_digits, placeholder_left,
+    squiggle_span, squiggle_step, task_checkbox,
 };
 use crate::model::markdown::{Align, Block, BlockKind, Document, Span};
 use crate::model::search;
@@ -25,11 +25,39 @@ use crate::ui::icons::Icon;
 use crate::ui::layout::{self, Group, Scroll, StatusItem};
 use crate::ui::paint::Style;
 
-/// The parsed preview with its measured block heights:
-/// (source, document, (width, base size, zoom, heights) when measured).
-pub type PreviewCache = Option<(String, Document, Option<(u32, u32, u32, Vec<f32>)>)>;
+/// The parsed preview, keyed by the content revision it was parsed
+/// from (never by comparing the whole text), with its measured block
+/// heights for one (width, base size, zoom).
+pub struct PreviewState {
+    pub note_key: String,
+    pub revision: u64,
+    pub document: Document,
+    pub heights: Option<(u32, u32, u32, Vec<f32>)>,
+    /// When this document was put on screen (debounce bookkeeping).
+    pub shown_at: std::time::Instant,
+}
+pub type PreviewCache = Option<PreviewState>;
+
+/// Which command-bar buttons the last frame could not fit. The
+/// overflow menu is built from this, so collapsed actions always
+/// have a menu home instead of silently dropping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Collapsed {
+    pub folder_pick: bool,
+    pub pin: bool,
+    pub focus: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub find: bool,
+    pub versions: bool,
+    pub export: bool,
+    pub trash: bool,
+}
 
 /// Caches that live across frames: paragraph layouts and the parsed preview.
+/// Editor row plan: (revision, width, font size, rows).
+pub type RowsPlan = (u64, u32, u32, Vec<(usize, usize, f32)>);
+
 #[derive(Default)]
 pub struct EditorCache {
     pub lines: HashMap<u64, Rc<Layout>>,
@@ -41,7 +69,34 @@ pub struct EditorCache {
     /// lays it out, and doing that for every block every frame made
     /// split view walk the whole note through DirectWrite per frame.
     pub preview: PreviewCache,
-    pub images: HashMap<String, Option<crate::app::Picture>>,
+    /// Visible preview block layouts, keyed by text+style+width:
+    /// drawing a block no longer re-lays it out every frame.
+    pub block_layouts: HashMap<u64, Rc<Layout>>,
+    /// Block heights by (block address in the cached document, width,
+    /// base size). Cleared whenever the document is replaced, so an
+    /// address can never name a different block.
+    pub block_heights: HashMap<(usize, u32, u32), f32>,
+    pub table_heights: HashMap<(usize, u32, u32), Vec<f32>>,
+    /// Code highlighting per (text, language).
+    pub highlights: HashMap<u64, Vec<(usize, usize, crate::model::highlight::Role)>>,
+    pub images: HashMap<String, crate::app::Picture>,
+    /// Failed image loads with their retry time: a broken link does
+    /// not touch the filesystem every frame.
+    pub image_failures: crate::ui::core::NegativeCache,
+    /// Command-bar buttons that did not fit last frame.
+    pub collapsed: Collapsed,
+    /// Formatting tools that did not fit the toolbar rows last frame.
+    pub toolbar_hidden: Vec<usize>,
+    /// Editor row plan: (revision, width, font size, lines, total).
+    /// Line starts and height estimates are worked out once per
+    /// revision, not scanned from the text every frame.
+    pub rows_plan: Option<RowsPlan>,
+    /// Frame-clock epoch for the image retry cache.
+    pub epoch: Option<std::time::Instant>,
+    /// When the text last changed, for the preview debounce.
+    pub last_edit: Option<std::time::Instant>,
+    /// Footer line/column for (revision, caret).
+    pub line_col: Option<(u64, usize, usize, usize)>,
     pub spell: HashMap<String, Vec<(usize, usize)>>,
     /// Where the editor text stood in the last frame, for clicking.
     pub text_rect: Rect,
@@ -88,6 +143,7 @@ pub struct NoteStats {
     pub words: usize,
     pub characters: usize,
     pub read_minutes: usize,
+    pub lines: usize,
     pub tags: Vec<String>,
 }
 
@@ -110,6 +166,7 @@ impl EditorCache {
                 words: stats::words(content),
                 characters: stats::characters(content),
                 read_minutes: stats::read_minutes(content),
+                lines: content.bytes().filter(|&b| b == b'\n').count() + 1,
                 tags: stats::tags(content),
             });
         }
@@ -272,7 +329,7 @@ pub fn draw_editor(
         draw.painter.unclip();
         return;
     };
-    let in_trash = state.scope == Scope::Trash;
+    let in_trash = state.scope.read_only();
     let session = state.sessions.get(&note.key());
     let content: &str = session.map_or(note.content.as_str(), |s| s.buffer.text());
     cache.text_revision = session.map(|s| s.buffer.revision());
@@ -315,7 +372,13 @@ pub fn draw_editor(
     draw_command_bar(draw, cache, state, header, hits, in_trash, session);
     y = header.bottom() + gap;
     if show_tags {
-        draw_tags(draw, cache, &tags, Rect::new(left, y, width, draw.z(22.0)));
+        draw_tags(
+            draw,
+            cache,
+            &tags,
+            Rect::new(left, y, width, draw.z(22.0)),
+            hits,
+        );
         y += tags_h;
     }
     // Formatting toolbar: always present so the panes never jump between
@@ -334,8 +397,14 @@ pub fn draw_editor(
             match cache.toolbar_active {
                 Some((rev, anchor, caret, states)) if (rev, anchor, caret) == key => states,
                 _ => {
+                    // The caret-line fast path: a plain line with
+                    // no fence anywhere answers from its own line
+                    // instead of re-parsing the whole note. It
+                    // falls back to the full parse itself whenever
+                    // the answer could differ; the differential
+                    // test pins the two against each other.
                     let states =
-                        crate::model::format::active_states(session.buffer.text(), key.1, key.2);
+                        crate::model::format::active_states_at(session.buffer.text(), key.1, key.2);
                     cache.toolbar_active = Some((key.0, key.1, key.2, states));
                     states
                 }
@@ -343,7 +412,7 @@ pub fn draw_editor(
         }
         _ => [false; 18],
     };
-    draw_toolbar(draw, bar, rows, editing, &active, hits);
+    cache.toolbar_hidden = draw_toolbar(draw, bar, rows, editing, &active, hits);
     y = bar.bottom() + gap;
     if state.find_open {
         let bar = Rect::new(left, y, width, find_h);
@@ -580,6 +649,24 @@ fn draw_command_bar(
         },
     ];
     let rects = layout::command_bar(bar, &groups, draw.z(12.0));
+    // Record what does not fit, for the overflow menu. A group at
+    // width 0 collapsed whole; inside a live group, slots past its
+    // right edge are hidden.
+    {
+        let slot =
+            |group: Rect, offset: f32| group.width <= 0.0 || offset + btn > group.width + 0.5;
+        cache.collapsed = Collapsed {
+            folder_pick: rects[0].width <= 0.0,
+            pin: slot(rects[0], (rects[0].width - in_gap - btn).max(0.0) + in_gap),
+            focus: rects[1].width < draw.z(228.0) + in_gap + btn - draw.z(6.0),
+            undo: slot(rects[2], 0.0),
+            redo: slot(rects[2], btn + in_gap),
+            find: slot(rects[2], 2.0 * (btn + in_gap)),
+            versions: slot(rects[3], 0.0),
+            export: slot(rects[3], btn + in_gap),
+            trash: slot(rects[3], 2.0 * btn + in_gap + draw.z(12.0)),
+        };
+    }
     // Separators centred in the gap between neighbouring live groups.
     let live: Vec<Rect> = rects.iter().copied().filter(|r| r.width > 0.0).collect();
     for pair in live.windows(2) {
@@ -879,7 +966,12 @@ fn draw_command_bar(
             btn,
         );
         if trash_rect.right() <= group.right() + 0.5 {
-            draw.icon_button_tinted(trash_rect, Icon::Trash2, false, true, Some(t.danger));
+            // In the Archive this button unarchives; the icon says so.
+            if state.scope == Scope::Archive {
+                draw.icon_button(trash_rect, Icon::Archive, false, true);
+            } else {
+                draw.icon_button_tinted(trash_rect, Icon::Trash2, false, true, Some(t.danger));
+            }
             hits.push((trash_rect, Hit::TrashNote));
         }
     }
@@ -902,7 +994,13 @@ fn draw_command_bar(
 
 /// Tags row: chips measured and clipped to the row, with a `+N` chip for
 /// the tags that do not fit instead of painting past the edge.
-fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rect) {
+fn draw_tags(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    tags: &[String],
+    row: Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
     let t = draw.theme;
     // One baseline for the heading and the chips: the row's centre
     // plus half a cap height, so the sans heading and the mono chips
@@ -922,7 +1020,7 @@ fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rec
     let avail = (row.right() - avail_left).max(0.0);
     let gap = draw.z(6.0);
     let chip_w = |draw: &mut Draw, label: &str| draw.measure(label, draw.mono(11.0)) + draw.z(20.0);
-    let mut placed: Vec<(String, f32)> = Vec::new();
+    let mut placed: Vec<(String, f32, Option<String>)> = Vec::new();
     let mut used = 0.0;
     for tag in tags {
         let label = format!("#{tag}");
@@ -932,10 +1030,10 @@ fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rec
             break;
         }
         used += need;
-        placed.push((label, w));
+        placed.push((label, w, Some(tag.clone())));
     }
     let hidden = tags.len() - placed.len();
-    let mut plus: Option<(String, f32)> = None;
+    let mut plus: Option<(String, f32, Option<String>)> = None;
     if hidden > 0 {
         let mut n = hidden;
         loop {
@@ -943,12 +1041,12 @@ fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rec
             let w = chip_w(draw, &label);
             let need = if placed.is_empty() { w } else { gap + w };
             if used + need <= avail {
-                plus = Some((label, w));
+                plus = Some((label, w, None));
                 break;
             }
             // Make room by unplacing the last chip; it joins the count.
             match placed.pop() {
-                Some((_, w)) => {
+                Some((_, w, _)) => {
                     used -= if placed.is_empty() { w } else { gap + w };
                     n += 1;
                 }
@@ -958,15 +1056,29 @@ fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rec
     }
     if placed.is_empty() && plus.is_none() && avail > draw.z(40.0) {
         if let Some(tag) = tags.first() {
-            placed.push((format!("#{tag}"), avail));
+            placed.push((format!("#{tag}"), avail, Some(tag.clone())));
         }
     }
     draw.painter.clip(row);
     let mut tx = avail_left;
     let chips = placed.iter().chain(plus.iter());
-    for (label, w) in chips {
+    for (label, w, tag) in chips {
         let chip = Rect::new(tx, row.top(), *w, row.height);
-        draw.surface(chip, &Style::chip(color(t.glass), color(t.glass_border)));
+        let hover = if tag.is_some() {
+            draw.hover("tag-chip", chip, true)
+        } else {
+            0.0
+        };
+        draw.surface(
+            chip,
+            &Style::chip(
+                color(blend(t.glass, t.accent.fade(0.18), hover)),
+                color(blend(t.glass_border, t.accent.fade(0.5), hover)),
+            ),
+        );
+        if let Some(tag) = tag {
+            hits.push((chip, Hit::Tag(tag.clone())));
+        }
         draw_baseline_label(
             draw,
             Some(cache),
@@ -986,6 +1098,29 @@ fn draw_tags(draw: &mut Draw, cache: &mut EditorCache, tags: &[String], row: Rec
     }
     draw.painter.unclip();
 }
+
+/// Plain-words name and shortcut for each toolbar slot (None = the
+/// separator slots), for tooltips and the overflow menu.
+pub const TOOL_LABELS: &[Option<(&str, &str)>] = &[
+    Some(("Bold", "Ctrl+B")),
+    Some(("Italic", "Ctrl+I")),
+    Some(("Strikethrough", "Ctrl+Shift+X")),
+    Some(("Inline code", "")),
+    None,
+    Some(("Heading 1", "Ctrl+1")),
+    Some(("Heading 2", "Ctrl+2")),
+    Some(("Heading 3", "Ctrl+3")),
+    None,
+    Some(("Bulleted list", "")),
+    Some(("Numbered list", "")),
+    Some(("Task list", "")),
+    Some(("Quote", "")),
+    Some(("Code block", "")),
+    None,
+    Some(("Link", "Ctrl+K")),
+    Some(("Image", "")),
+    Some(("Divider line", "")),
+];
 
 const TOOLS: &[Option<Icon>] = &[
     Some(Icon::Bold),
@@ -1035,6 +1170,10 @@ fn toolbar_height(draw: &Draw, rows: usize) -> f32 {
     draw.z(12.0) + rows as f32 * draw.z(28.0) + rows.saturating_sub(1) as f32 * draw.z(4.0)
 }
 
+/// Draw the formatting toolbar in at most `max_rows` rows. Tools
+/// that do not fit are returned (and an overflow button is drawn in
+/// the last slot) so they stay reachable in a menu instead of
+/// silently dropping at small widths or zoom 150.
 fn draw_toolbar(
     draw: &mut Draw,
     bar: Rect,
@@ -1042,19 +1181,80 @@ fn draw_toolbar(
     editing: bool,
     active: &[bool; 18],
     hits: &mut Vec<(Rect, Hit)>,
-) {
+) -> Vec<usize> {
     draw.panel(bar);
     draw.painter.clip(bar);
     let inner_right = bar.right() - draw.z(10.0);
+    // First pass: which tools fit, reserving the last slot for the
+    // overflow button when any tool would be left out.
+    let fits = |reserve: bool| -> Vec<usize> {
+        let mut shown = Vec::new();
+        let mut tx = bar.left() + draw.z(10.0);
+        let mut row = 0usize;
+        for (i, tool) in TOOLS.iter().enumerate() {
+            let w = match tool {
+                None => draw.z(14.0),
+                Some(_) => draw.z(32.0),
+            };
+            let limit = if reserve && row + 1 >= max_rows {
+                inner_right - draw.z(32.0)
+            } else {
+                inner_right
+            };
+            if tx > bar.left() + draw.z(10.0) && tx + w > limit {
+                row += 1;
+                if row >= max_rows {
+                    break;
+                }
+                tx = bar.left() + draw.z(10.0);
+                if tool.is_none() {
+                    continue;
+                }
+            }
+            if tool.is_some() {
+                shown.push(i);
+            }
+            tx += w;
+        }
+        shown
+    };
+    let all_tools: Vec<usize> = TOOLS
+        .iter()
+        .enumerate()
+        .filter(|(_, tool)| tool.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let mut shown = fits(false);
+    let mut hidden: Vec<usize> = all_tools
+        .iter()
+        .copied()
+        .filter(|i| !shown.contains(i))
+        .collect();
+    if !hidden.is_empty() {
+        shown = fits(true);
+        hidden = all_tools
+            .iter()
+            .copied()
+            .filter(|i| !shown.contains(i))
+            .collect();
+    }
     let mut tx = bar.left() + draw.z(10.0);
     let mut ty = bar.top() + draw.z(6.0);
     let mut row = 0usize;
     for (i, tool) in TOOLS.iter().enumerate() {
+        if tool.is_some() && !shown.contains(&i) {
+            continue;
+        }
         let w = match tool {
             None => draw.z(14.0),
             Some(_) => draw.z(32.0),
         };
-        if tx > bar.left() + draw.z(10.0) && tx + w > inner_right {
+        let limit = if !hidden.is_empty() && row + 1 >= max_rows {
+            inner_right - draw.z(32.0)
+        } else {
+            inner_right
+        };
+        if tx > bar.left() + draw.z(10.0) && tx + w > limit {
             row += 1;
             if row >= max_rows {
                 break;
@@ -1080,7 +1280,20 @@ fn draw_toolbar(
             }
         }
     }
+    if !hidden.is_empty() {
+        let btn = Rect::new(
+            (inner_right - draw.z(28.0)).max(bar.left() + draw.z(10.0)),
+            bar.top() + draw.z(6.0) + (max_rows.saturating_sub(1)) as f32 * draw.z(32.0),
+            draw.z(28.0),
+            draw.z(28.0),
+        );
+        draw.icon_button(btn, Icon::MoreHorizontal, false, editing);
+        if editing {
+            hits.push((btn, Hit::ToolbarOverflow));
+        }
+    }
     draw.painter.unclip();
+    hidden
 }
 
 fn banner_text(banner: &Banner) -> (String, Vec<&'static str>) {
@@ -1092,11 +1305,17 @@ fn banner_text(banner: &Banner) -> (String, Vec<&'static str>) {
         Banner::Draft {
             title,
             changed_on_disk,
+            recovered_orphan,
             ..
         } => {
-            let mut text =
-                format!("Unsaved text from a previous session for “{title}” was recovered.");
-            if *changed_on_disk {
+            let mut text = if *recovered_orphan {
+                format!(
+                    "Unsaved text was recovered, but Folio could not tell which note it belonged to: “{title}”. Restore keeps it as a new note."
+                )
+            } else {
+                format!("Unsaved text from a previous session for “{title}” was recovered.")
+            };
+            if *changed_on_disk && !*recovered_orphan {
                 text.push_str(" The file also changed on disk since then.");
             }
             (text, vec!["Restore", "Dismiss"])
@@ -1214,6 +1433,7 @@ fn find_bar_height(draw: &Draw, width: f32) -> f32 {
 /// suppressed for the whole window, so a field that does not draw
 /// the composition itself leaves CJK typing invisible until it
 /// commits. Only the focused field composes.
+#[cfg(test)]
 fn field_display(
     text: &str,
     placeholder: &str,
@@ -1239,6 +1459,7 @@ fn find_field(
     draw: &mut Draw,
     rect: Rect,
     text: &str,
+    edit: crate::ui::core::FieldEdit,
     placeholder: &str,
     focused: bool,
     caret_on: bool,
@@ -1264,86 +1485,17 @@ fn find_field(
         (rect.width - draw.z(20.0)).max(0.0),
         rect.height,
     );
-    let font = draw.font(12.0);
-    let (shown, caret_byte, comp_range) = field_display(text, placeholder, focused, composition);
-    let rgb = if caret_byte.is_none() {
-        t.faint
-    } else {
-        t.text
-    };
-    let Some(layout) = label_layout(draw, None, &shown, font) else {
-        return;
-    };
-    let (text_w, text_h) = layout.size();
-    let rtl = Direction::of(&shown) == Direction::RightToLeft;
-    // Right-to-left text starts at the field's right edge, as
-    // `Draw::label` placed it; either way an overflowing field shifts
-    // so the end of the text stays in view.
-    let shift = field_text_shift(text_w, inner.width);
-    let x = if rtl && shift == 0.0 {
-        inner.right() - text_w
-    } else if caret_byte.is_none() {
-        placeholder_left(inner.left(), draw.zoom) - shift
-    } else {
-        inner.left() - shift
-    };
-    // Cap-height centred in the field, so the words' optical centre
-    // is the field's centre and lines up with the icon and counter
-    // beside it. Line-box centring sat the text low, because the
-    // ascent is much larger than the descent.
-    let cap = draw
-        .text
-        .font_metrics(font)
-        .map_or(font.size * 0.69, |m| m.cap_height);
-    let baseline = inner.top() + inner.height / 2.0 + cap / 2.0;
-    let layout_baseline = layout.lines().first().map_or(text_h * 0.8, |l| l.baseline);
-    let y = baseline_aligned_top(baseline, layout_baseline);
-    draw.painter.clip(inner);
-    if let Ok(brush) = draw.painter.brush(color(rgb)) {
-        let context = draw.painter.context();
-        layout.draw(context, x, y, &brush);
-    }
-    if let Some((start, end)) = comp_range {
-        // The composition is underlined, as in the editor pane.
-        let start16 = buffer::byte_to_utf16(&shown, start) as u32;
-        let len16 = buffer::byte_to_utf16(&shown, end) as u32 - start16;
-        if let Ok(rects) = layout.rectangles(start16, len16) {
-            for r in rects {
-                let _ = draw.painter.fill(
-                    Rect::new(
-                        x + r.left,
-                        baseline + draw.z(2.0),
-                        r.right - r.left,
-                        draw.z(1.0),
-                    ),
-                    color(t.accent_text),
-                );
-            }
-        }
-    }
-    if focused && caret_on {
-        // The boundary at the caret, from the layout itself, so
-        // right-to-left text puts the caret at its left end where
-        // typing continues. For an empty field the boundary is the
-        // typed-text origin, clear before the shifted placeholder.
-        let boundary = match caret_byte {
-            None => inner.left(),
-            Some(caret) => {
-                let pos16 = buffer::byte_to_utf16(&shown, caret) as u32;
-                layout.caret(pos16).map_or(inner.right(), |c| x + c.x)
-            }
-        };
-        let metrics = draw
-            .text
-            .font_metrics(font)
-            .unwrap_or_else(|| FontMetrics::fallback(font.size));
-        let bar = caret_bar(boundary, baseline, font.size, metrics, draw.zoom);
-        let _ = draw.painter.fill(
-            Rect::new(bar.left, bar.top, bar.width, bar.height),
-            color(t.accent_text),
-        );
-    }
-    draw.painter.unclip();
+    field_text(
+        draw,
+        inner,
+        text,
+        edit,
+        placeholder,
+        draw.font(12.0),
+        focused,
+        caret_on,
+        composition,
+    );
 }
 
 fn draw_find_bar(
@@ -1408,11 +1560,13 @@ fn draw_find_bar(
         draw,
         field,
         &state.find_query.clone(),
+        state.find_edit,
         "Find in note…",
         state.focus == Focus::Find,
         caret_on,
         composition,
     );
+    hits.push((field, Hit::FindField));
     if show_counter {
         draw_baseline_label(
             draw,
@@ -1472,11 +1626,13 @@ fn draw_find_bar(
             draw,
             field2,
             &state.replace_text.clone(),
+            state.replace_edit,
             "Replace with…",
             state.focus == Focus::Replace,
             caret_on,
             composition,
         );
+        hits.push((field2, Hit::ReplaceField));
         let by = row2_y + row_h + draw.z(8.0);
         let mut bx = bar.right() - pad;
         for (label, hit, w) in [
@@ -1514,11 +1670,13 @@ fn draw_find_bar(
             draw,
             field2,
             &state.replace_text.clone(),
+            state.replace_edit,
             "Replace with…",
             state.focus == Focus::Replace,
             caret_on,
             composition,
         );
+        hits.push((field2, Hit::ReplaceField));
         let mut bx = bar.right() - pad;
         for (label, hit, w) in [
             ("Replace All", Hit::ReplaceAll, replace_all_w),
@@ -1560,20 +1718,50 @@ pub fn editor_rows(
     viewport: f32,
 ) -> (Vec<Row>, f32) {
     let line_height = line_height(font.size);
-    let starts = buffer::line_starts(content);
+    // Line starts and height estimates once per (revision, width,
+    // font): scanning the whole text for them every frame taxed
+    // typing and scrolling in long notes. Without a revision (a note
+    // not open for editing) the plan is rebuilt, as before.
+    let revision = cache.text_revision;
+    let plan_fresh = revision.is_some_and(|rev| {
+        cache.rows_plan.as_ref().is_some_and(|(r, w, f, _)| {
+            *r == rev && *w == width.to_bits() && *f == font.size.to_bits()
+        })
+    });
+    if !plan_fresh {
+        let starts = buffer::line_starts(content);
+        let mut plan = Vec::with_capacity(starts.len());
+        for (line, &start) in starts.iter().enumerate() {
+            let mut end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
+            // A Windows line ending (CR LF) ends the row at the CR:
+            // DirectWrite would break a second time on it and draw
+            // every line double.
+            if end > start && content.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let est_h =
+                estimated_line_rows(&content[start..end], width, font.size) as f32 * line_height;
+            plan.push((start, end, est_h));
+        }
+        cache.rows_plan = Some((
+            revision.unwrap_or(0),
+            width.to_bits(),
+            font.size.to_bits(),
+            plan,
+        ));
+    }
+    // Taken out for the walk (the line-layout cache is borrowed
+    // inside it) and put back after: no per-frame clone.
+    let plan = cache.rows_plan.take();
     let mut rows = Vec::new();
     let mut y = 0.0f32;
-    for (line, &start) in starts.iter().enumerate() {
-        let mut end = starts.get(line + 1).map_or(content.len(), |next| next - 1);
-        // A Windows line ending (CR LF) ends the row at the CR: DirectWrite
-        // would break a second time on it and draw every line double.
-        if end > start && content.as_bytes()[end - 1] == b'\r' {
-            end -= 1;
-        }
+    for (line, &(start, end, est_h)) in plan
+        .as_ref()
+        .map_or(&[][..], |(_, _, _, plan)| plan.as_slice())
+        .iter()
+        .enumerate()
+    {
         let text = &content[start..end];
-        // Estimate wrapped rows; exact layout only near the viewport.
-        let est_rows = estimated_line_rows(text, width, font.size);
-        let est_h = est_rows as f32 * line_height;
         let visible = y + est_h >= scroll - viewport && y <= scroll + viewport * 2.0;
         if visible {
             let key = row_key(text, width, font);
@@ -1610,6 +1798,7 @@ pub fn editor_rows(
             y += est_h;
         }
     }
+    cache.rows_plan = plan;
     (rows, y)
 }
 
@@ -1631,7 +1820,7 @@ fn draw_edit_pane(
         return;
     };
     let session = state.sessions.get(&note.key());
-    let in_trash = state.scope == Scope::Trash;
+    let in_trash = state.scope.read_only();
     // Banners inside the pane top for trash / load error / transcode.
     let mut top = pane.top();
     if in_trash {
@@ -1639,7 +1828,11 @@ fn draw_edit_pane(
             draw,
             pane,
             top,
-            "This note is in Trash — it is read-only here.",
+            if state.scope == Scope::Archive {
+                "This note is archived — unarchive it to edit."
+            } else {
+                "This note is in Trash — it is read-only here."
+            },
             t.danger,
         );
     } else if let Some(error) = session.and_then(|s| s.load_error.clone()) {
@@ -1650,6 +1843,7 @@ fn draw_edit_pane(
             "duplicate_name" => {
                 "Another note has this name — this copy is read-only so the file on disk stays untouched."
             }
+            "invalid_name" => "This file name can't be used on Windows. Repair renames it safely.",
             _ => {
                 "This note could not be read — it is read-only here so the file on disk stays untouched."
             }
@@ -1706,7 +1900,7 @@ fn draw_edit_pane(
     // instead of adding to it, so toggling numbers moves the text by
     // the number column only, not by a fixed slab plus padding.
     let gutter_w = if state.settings.line_numbers {
-        let lines = content.bytes().filter(|&b| b == b'\n').count() + 1;
+        let lines = cache.stats(content).lines;
         let widest = "8".repeat(line_number_digits(lines));
         gutter_width(draw.measure(&widest, draw.mono(11.0)), draw.zoom).min(body.width * 0.3)
     } else {
@@ -1936,7 +2130,7 @@ fn draw_edit_pane(
         let stats = cache.stats(content);
         (stats.words, stats.characters, stats.read_minutes)
     };
-    draw_footer(draw, state, pane, content, counts, in_trash);
+    draw_footer(draw, state, pane, content, counts, in_trash, cache);
 }
 
 /// Draw the IME composition string inline at the caret: the editor
@@ -2139,6 +2333,7 @@ fn draw_footer(
     content: &str,
     counts: (usize, usize, usize),
     in_trash: bool,
+    cache: &mut EditorCache,
 ) {
     let (words, characters, read_minutes) = counts;
     let t = draw.theme;
@@ -2154,15 +2349,45 @@ fn draw_footer(
         return;
     };
     let session = state.sessions.get(&note.key());
-    let (save_text, save_color) = match session.map(|s| &s.save) {
-        Some(SaveState::Saving) => ("Saving…", t.accent_text),
-        Some(SaveState::Failed(_)) => ("Couldn't save", t.danger),
-        Some(SaveState::Conflict) => ("Not saved — file changed", t.warn),
-        Some(SaveState::Orphan) => ("Not saved — file deleted", t.warn),
-        _ => ("Autosaved", t.ok),
+    // Truthful save state: Saving… while dirty or saving, Autosaved
+    // only once the text on screen is the text on disk, the exact
+    // reason when a save failed, nothing in Trash/Archive.
+    let kind = match session.map(|s| &s.save) {
+        Some(SaveState::Saving) => crate::ui::core::SaveKind::Saving,
+        Some(SaveState::Failed(_)) => crate::ui::core::SaveKind::Failed,
+        Some(SaveState::Conflict) => crate::ui::core::SaveKind::Conflict,
+        Some(SaveState::Orphan) => crate::ui::core::SaveKind::Orphan,
+        _ => crate::ui::core::SaveKind::Saved,
+    };
+    let dirty = session.is_some_and(|s| s.dirty());
+    let (save_text, save_color) = match crate::ui::core::save_label(kind, dirty, in_trash) {
+        crate::ui::core::SaveLabel::Autosaved => ("Autosaved".to_string(), t.ok),
+        crate::ui::core::SaveLabel::Saving => ("Saving…".to_string(), t.accent_text),
+        crate::ui::core::SaveLabel::Failed => {
+            let reason = match session.map(|s| &s.save) {
+                Some(SaveState::Failed(reason)) => reason.clone(),
+                _ => String::new(),
+            };
+            (format!("Couldn't save — {reason}"), t.danger)
+        }
+        crate::ui::core::SaveLabel::Conflict => ("Not saved — file changed".to_string(), t.warn),
+        crate::ui::core::SaveLabel::Orphan => ("Not saved — file deleted".to_string(), t.warn),
+        crate::ui::core::SaveLabel::Hidden => (String::new(), t.faint),
     };
     let caret = session.map_or(0, |s| s.buffer.caret());
-    let (line, col) = crate::model::caret::line_col(content, caret);
+    // Line/column cached per (revision, caret): counting newlines to
+    // the caret every frame taxed typing in long notes.
+    let revision = cache.text_revision.unwrap_or(0);
+    let (line, col) = match cache.line_col {
+        Some((rev, at, line, col)) if rev == revision && at == caret && revision != 0 => {
+            (line, col)
+        }
+        _ => {
+            let (line, col) = crate::model::caret::line_col(content, caret);
+            cache.line_col = Some((revision, caret, line, col));
+            (line, col)
+        }
+    };
     let font_label = match state.settings.editor_font_family.as_str() {
         "serif" => "Serif",
         "mono" => "Mono",
@@ -2173,7 +2398,7 @@ fn draw_footer(
     // then reading time, chars, words, font; save state and caret last.
     // An item is shown whole or not at all — never cut mid-number.
     let items: [(String, crate::model::theme::Rgb, u8, bool); 7] = [
-        (save_text.to_string(), save_color, 7, false),
+        (save_text, save_color, 7, false),
         (format!("Ln {line}, Col {col}"), t.muted, 6, false),
         (
             format!("{words} {}", if words == 1 { "word" } else { "words" }),
@@ -2193,7 +2418,13 @@ fn draw_footer(
         (format!("{read_minutes} min read"), t.faint, 2, false),
         (font_label.to_string(), t.faint, 5, true),
         (
-            if in_trash { "Read-only" } else { "Markdown" }.to_string(),
+            if state.scope == Scope::Archive {
+                "Archived".to_string()
+            } else if in_trash {
+                "Read-only".to_string()
+            } else {
+                "Markdown".to_string()
+            },
             t.faint,
             1,
             true,
@@ -2286,17 +2517,49 @@ fn draw_preview_pane(
         draw.painter.unclip();
         return;
     }
-    // The parsed preview is reused until the text changes. Comparing the
-    // text is a single memory compare, cheaper than hashing it, and the
-    // document is borrowed out of the cache rather than copied each frame.
-    let (source, document, mut heights) = match cache.preview.take() {
-        Some((source, document, heights)) if source == content => (source, document, heights),
-        _ => (
-            content.to_string(),
-            crate::model::markdown::parse(content),
-            None,
-        ),
+    // The parsed preview is keyed by the content revision, never by
+    // comparing the whole text each frame. While typing in split
+    // view the re-parse is debounced: the document on screen stays
+    // for a beat (at most PREVIEW_MAX_STALE_MS), so a keystroke does
+    // not re-parse and re-measure the whole note. A different note
+    // parses at once. The frame loop keeps asking while a re-parse
+    // is pending (see `preview_pending` in app::mod).
+    let note_key = state
+        .selected
+        .as_ref()
+        .map(|(folder, name)| format!("{folder}\n{name}"))
+        .unwrap_or_default();
+    let revision = cache.text_revision.unwrap_or(0);
+    let now = std::time::Instant::now();
+    let mut preview = match cache.preview.take() {
+        Some(old) if old.note_key == note_key && old.revision == revision && revision != 0 => old,
+        Some(old)
+            if old.note_key == note_key
+                && !crate::ui::core::preview_due(
+                    cache
+                        .last_edit
+                        .map_or(u64::MAX, |at| now.duration_since(at).as_millis() as u64),
+                    now.duration_since(old.shown_at).as_millis() as u64,
+                ) =>
+        {
+            old
+        }
+        _ => {
+            // A new document: block-address height caches must not
+            // outlive the blocks they name.
+            cache.block_heights.clear();
+            cache.table_heights.clear();
+            PreviewState {
+                note_key,
+                revision,
+                document: crate::model::markdown::parse(content),
+                heights: None,
+                shown_at: now,
+            }
+        }
     };
+    let document = &preview.document;
+    let mut heights = preview.heights.take();
     // Block heights for this width and size, measured once. They
     // travel with the parsed document, so a text change drops them
     // with it; a width, font size or zoom change remeasures.
@@ -2310,7 +2573,7 @@ fn draw_preview_pane(
         _ => document
             .blocks
             .iter()
-            .map(|block| block_height(draw, block, body.width, base))
+            .map(|block| block_height(draw, cache, block, body.width, base))
             .collect(),
     };
     let session = state
@@ -2338,11 +2601,8 @@ fn draw_preview_pane(
         }
         y += height;
     }
-    cache.preview = Some((
-        source,
-        document,
-        Some((heights_key.0, heights_key.1, heights_key.2, heights)),
-    ));
+    preview.heights = Some((heights_key.0, heights_key.1, heights_key.2, heights));
+    cache.preview = Some(preview);
     cache.preview_blocks = placed;
     draw.painter.unclip();
     let total = y + scroll - body.top() + top_pad * 2.0;
@@ -2407,25 +2667,114 @@ fn block_line_spacing(block: &Block, font: Font) -> f32 {
     }
 }
 
+/// A preview block layout from the cache, keyed by its text, font,
+/// width, spacing and run styles. Visible blocks used to be laid
+/// out again every frame; now a block lays out once per shape.
+fn cached_layout(
+    draw: &Draw,
+    cache: &mut EditorCache,
+    text: &str,
+    font: Font,
+    width: f32,
+    wrap: Wrap,
+    direction: Direction,
+    spacing: f32,
+    styles: &[RunStyle],
+) -> Option<Rc<Layout>> {
+    let mut key = crate::model::fnv::fnv1a(text.as_bytes());
+    let family = match font.family {
+        Family::Sans => 0u8,
+        Family::Serif => 1,
+        Family::Mono => 2,
+    };
+    let weight = match font.weight {
+        Weight::Regular => 0u8,
+        Weight::Semibold => 1,
+        Weight::Bold => 2,
+    };
+    key = crate::model::fnv::fnv1a_mix(
+        key,
+        &[
+            family,
+            weight,
+            matches!(wrap, Wrap::Off) as u8,
+            matches!(direction, Direction::RightToLeft) as u8,
+        ],
+    );
+    for value in [font.size, width, spacing] {
+        key = crate::model::fnv::fnv1a_mix(key, &value.to_bits().to_le_bytes());
+    }
+    for style in styles {
+        key = crate::model::fnv::fnv1a_mix(key, &style.start.to_le_bytes());
+        key = crate::model::fnv::fnv1a_mix(key, &style.len.to_le_bytes());
+        let flags = [
+            style.italic as u8,
+            style.underline as u8,
+            style.strike as u8,
+            match style.weight {
+                None => 0,
+                Some(Weight::Regular) => 1,
+                Some(Weight::Semibold) => 2,
+                Some(Weight::Bold) => 3,
+            },
+            match style.family {
+                None => 0,
+                Some(Family::Sans) => 1,
+                Some(Family::Serif) => 2,
+                Some(Family::Mono) => 3,
+            },
+        ];
+        key = crate::model::fnv::fnv1a_mix(key, &flags);
+        if let Some(size) = style.size {
+            key = crate::model::fnv::fnv1a_mix(key, &size.to_bits().to_le_bytes());
+        }
+        if let Some(rgb) = style.color {
+            key = crate::model::fnv::fnv1a_mix(key, &[rgb.r, rgb.g, rgb.b, rgb.a]);
+        }
+    }
+    if let Some(layout) = cache.block_layouts.get(&key) {
+        return Some(layout.clone());
+    }
+    if cache.block_layouts.len() > 2048 {
+        cache.block_layouts.clear();
+    }
+    let layout = draw
+        .text
+        .layout_styled(text, font, width, wrap, direction, Some(spacing), styles)
+        .ok()?;
+    let layout = Rc::new(layout);
+    cache.block_layouts.insert(key, layout.clone());
+    Some(layout)
+}
+
 /// The height of a block's own spans laid out at `width`, with no
 /// bottom margin. Zero when the block has no span text — a quote or
 /// a loose list item carries its words in child paragraphs, and
 /// measuring its own empty spans gave it one empty line.
-fn spans_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
+fn spans_height(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    width: f32,
+    base: f32,
+) -> f32 {
     let text = block_text(block);
     if text.is_empty() {
         return 0.0;
     }
     let font = block_font(block, base);
     let spacing = block_line_spacing(block, font);
-    let layout = draw.text.layout_styled(
+    let styles = run_styles(block, draw.theme, base);
+    let layout = cached_layout(
+        draw,
+        cache,
         &text,
         font,
         width,
         Wrap::AtWords,
         Direction::of(&text),
-        Some(spacing),
-        &run_styles(block, draw.theme, base),
+        spacing,
+        &styles,
     );
     layout.map_or(spacing, |l| l.size().1)
 }
@@ -2433,19 +2782,26 @@ fn spans_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
 /// One table cell laid out in its column: wrapped at the column's
 /// inner width, so a `<br>` break or a long word takes the lines it
 /// needs instead of clipping at the cell edge.
-fn cell_layout(draw: &Draw, cell: &Block, inner_w: f32, base: f32) -> Option<Layout> {
+fn cell_layout(
+    draw: &Draw,
+    cache: &mut EditorCache,
+    cell: &Block,
+    inner_w: f32,
+    base: f32,
+) -> Option<Rc<Layout>> {
     let text = block_text(cell);
-    draw.text
-        .layout_styled(
-            &text,
-            Font::new(Family::Sans, base),
-            inner_w.max(0.0),
-            Wrap::AtWords,
-            Direction::of(&text),
-            Some(base * 1.4),
-            &run_styles(cell, draw.theme, base),
-        )
-        .ok()
+    let styles = run_styles(cell, draw.theme, base);
+    cached_layout(
+        draw,
+        cache,
+        &text,
+        Font::new(Family::Sans, base),
+        inner_w.max(0.0),
+        Wrap::AtWords,
+        Direction::of(&text),
+        base * 1.4,
+        &styles,
+    )
 }
 
 /// A table row's height from its tallest cell: the old fixed row
@@ -2466,30 +2822,81 @@ fn table_columns(block: &Block) -> usize {
 
 /// Each table row's height at `width`, measured the way the cells
 /// are drawn.
-fn table_row_heights(draw: &mut Draw, block: &Block, width: f32, base: f32) -> Vec<f32> {
+fn table_row_heights(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    width: f32,
+    base: f32,
+) -> Vec<f32> {
+    let key = (
+        block as *const Block as usize,
+        width.to_bits(),
+        base.to_bits(),
+    );
+    if let Some(heights) = cache.table_heights.get(&key) {
+        return heights.clone();
+    }
     let col_w = width / table_columns(block) as f32;
     let inner_w = (col_w - draw.z(24.0)).max(0.0);
-    block
+    let heights: Vec<f32> = block
         .children
         .iter()
         .map(|row| {
             let tallest = row
                 .children
                 .iter()
-                .filter_map(|cell| cell_layout(draw, cell, inner_w, base))
+                .filter_map(|cell| cell_layout(draw, cache, cell, inner_w, base))
                 .map(|layout| layout.size().1)
                 .fold(0.0f32, f32::max);
             table_row_height(tallest, base)
         })
-        .collect()
+        .collect();
+    if cache.table_heights.len() > 256 {
+        cache.table_heights.clear();
+    }
+    cache.table_heights.insert(key, heights.clone());
+    heights
 }
 
-fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
+/// A block's height, memoised per (block, width, base) for the
+/// life of the parsed document. Children of lists, items and quotes
+/// used to be re-measured on every frame they were drawn.
+fn block_height(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    width: f32,
+    base: f32,
+) -> f32 {
+    let key = (
+        block as *const Block as usize,
+        width.to_bits(),
+        base.to_bits(),
+    );
+    if let Some(height) = cache.block_heights.get(&key) {
+        return *height;
+    }
+    let height = block_height_inner(draw, cache, block, width, base);
+    if cache.block_heights.len() > 8192 {
+        cache.block_heights.clear();
+    }
+    cache.block_heights.insert(key, height);
+    height
+}
+
+fn block_height_inner(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    width: f32,
+    base: f32,
+) -> f32 {
     match block.kind {
         BlockKind::Rule => draw.z(49.0),
         BlockKind::Paragraph if is_image_block(block) => draw.z(220.0),
         BlockKind::Table => {
-            table_row_heights(draw, block, width, base)
+            table_row_heights(draw, cache, block, width, base)
                 .iter()
                 .sum::<f32>()
                 + draw.z(12.0)
@@ -2501,7 +2908,7 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
             block
                 .children
                 .iter()
-                .map(|child| block_height(draw, child, width - draw.z(24.0), base))
+                .map(|child| block_height(draw, cache, child, width - draw.z(24.0), base))
                 .sum::<f32>()
                 + draw.z(6.0)
         }
@@ -2509,11 +2916,11 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
             // The words are in the child blocks; the quote's own
             // spans (raw HTML) come first when it has any.
             let inner_w = (width - draw.z(19.0)).max(0.0);
-            let own = spans_height(draw, block, inner_w, base);
+            let own = spans_height(draw, cache, block, inner_w, base);
             let children: f32 = block
                 .children
                 .iter()
-                .map(|child| block_height(draw, child, inner_w, base))
+                .map(|child| block_height(draw, cache, child, inner_w, base))
                 .sum();
             let total = if own > 0.0 && children > 0.0 {
                 own + draw.z(12.0) + children
@@ -2530,11 +2937,11 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
             // A tight item's words are its own spans; a loose item's
             // are child paragraphs, and either may carry a nested
             // list or quote after them.
-            let own = spans_height(draw, block, width, base);
+            let own = spans_height(draw, cache, block, width, base);
             let children: f32 = block
                 .children
                 .iter()
-                .map(|child| block_height(draw, child, width, base))
+                .map(|child| block_height(draw, cache, child, width, base))
                 .sum();
             match (own > 0.0, children > 0.0) {
                 (true, true) => own + children,
@@ -2552,13 +2959,15 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
             // a long line reserved height for wraps that never happen.
             let font = block_font(block, base);
             let text = block_text(block);
-            let layout = draw.text.layout_styled(
+            let layout = cached_layout(
+                draw,
+                cache,
                 &text,
                 font,
                 width,
                 Wrap::Off,
                 Direction::LeftToRight,
-                Some(block_line_spacing(block, font)),
+                block_line_spacing(block, font),
                 &[],
             );
             let h = layout.map_or(block_line_spacing(block, font), |l| l.size().1);
@@ -2567,10 +2976,10 @@ fn block_height(draw: &mut Draw, block: &Block, width: f32, base: f32) -> f32 {
         _ if !block.children.is_empty() && block_text(block).is_empty() => block
             .children
             .iter()
-            .map(|child| block_height(draw, child, width, base))
+            .map(|child| block_height(draw, cache, child, width, base))
             .sum(),
         _ => {
-            let h = spans_height(draw, block, width, base);
+            let h = spans_height(draw, cache, block, width, base);
             let h = if h > 0.0 {
                 h
             } else {
@@ -2641,7 +3050,7 @@ fn draw_children(
     in_quote: bool,
 ) -> f32 {
     for child in &block.children {
-        let h = block_height(draw, child, width, base);
+        let h = block_height(draw, cache, child, width, base);
         draw_block(
             draw,
             state,
@@ -2678,14 +3087,17 @@ fn draw_block(
         BlockKind::Heading => {
             let font = block_font(block, base);
             let text = block_text(block);
-            if let Ok(layout) = draw.text.layout_styled(
+            let styles = run_styles(block, t, base);
+            if let Some(layout) = cached_layout(
+                draw,
+                cache,
                 &text,
                 font,
                 rect.width,
                 Wrap::AtWords,
                 Direction::of(&text),
-                Some(block_line_spacing(block, font)),
-                &run_styles(block, t, base),
+                block_line_spacing(block, font),
+                &styles,
             ) {
                 if let Ok(brush) = draw.painter.brush(color(t.text)) {
                     layout.draw(draw.painter.context(), rect.left(), rect.top(), &brush);
@@ -2710,7 +3122,24 @@ fn draw_block(
             let font = block_font(block, base);
             let mut styles = Vec::new();
             let mut cursor = Utf16Cursor::default();
-            for (s, e, role) in crate::model::highlight::highlight(&text, &block.code_lang) {
+            // Highlighting cached per (text, language): it ran again
+            // on every frame the block was visible.
+            let hl_key = crate::model::fnv::fnv1a_mix(
+                crate::model::fnv::fnv1a(text.as_bytes()),
+                block.code_lang.as_bytes(),
+            );
+            let roles = match cache.highlights.get(&hl_key) {
+                Some(roles) => roles.clone(),
+                None => {
+                    let roles = crate::model::highlight::highlight(&text, &block.code_lang);
+                    if cache.highlights.len() > 512 {
+                        cache.highlights.clear();
+                    }
+                    cache.highlights.insert(hl_key, roles.clone());
+                    roles
+                }
+            };
+            for (s, e, role) in roles {
                 let rgb = match role {
                     crate::model::highlight::Role::Keyword => t.code_keyword,
                     crate::model::highlight::Role::String => t.code_string,
@@ -2731,13 +3160,15 @@ fn draw_block(
                     strike: false,
                 });
             }
-            if let Ok(layout) = draw.text.layout_styled(
+            if let Some(layout) = cached_layout(
+                draw,
+                cache,
                 &text,
                 font,
                 rect.width - draw.z(36.0),
                 Wrap::Off,
                 Direction::LeftToRight,
-                Some(block_line_spacing(block, font)),
+                block_line_spacing(block, font),
                 &styles,
             ) {
                 if let Ok(brush) = draw.painter.brush(color(t.text)) {
@@ -2774,9 +3205,10 @@ fn draw_block(
             // markdown quote empty.
             let mut y = inner.top();
             if !block_text(block).is_empty() {
-                let own = spans_height(draw, block, inner.width, base);
+                let own = spans_height(draw, cache, block, inner.width, base);
                 draw_spans(
                     draw,
+                    cache,
                     block,
                     Rect::new(inner.left(), y, inner.width, own),
                     base,
@@ -2804,7 +3236,7 @@ fn draw_block(
         BlockKind::List => {
             let mut y = rect.top() + draw.z(6.0);
             for (i, child) in block.children.iter().enumerate() {
-                let h = block_height(draw, child, rect.width - draw.z(24.0), base);
+                let h = block_height(draw, cache, child, rect.width - draw.z(24.0), base);
                 let marker = if let Some(task) = child.task {
                     // Centred on the item's first-line cap height and
                     // scaled with the text, not fixed at the line top.
@@ -2872,7 +3304,7 @@ fn draw_block(
             }
         }
         BlockKind::Table => {
-            draw_table(draw, block, rect, base, in_quote);
+            draw_table(draw, cache, block, rect, base, in_quote);
         }
         BlockKind::Paragraph if is_image_block(block) => {
             draw_image(draw, state, block, rect, base, cache);
@@ -2882,9 +3314,10 @@ fn draw_block(
             // paragraphs. Either may carry nested blocks after.
             let mut y = rect.top();
             if !block_text(block).is_empty() {
-                let own = spans_height(draw, block, rect.width, base);
+                let own = spans_height(draw, cache, block, rect.width, base);
                 draw_spans(
                     draw,
+                    cache,
                     block,
                     Rect::new(rect.left(), y, rect.width, own),
                     base,
@@ -2921,12 +3354,28 @@ fn draw_block(
             );
         }
         _ => {
-            draw_spans(draw, block, rect, base, body_rgb(t, in_quote), in_quote);
+            draw_spans(
+                draw,
+                cache,
+                block,
+                rect,
+                base,
+                body_rgb(t, in_quote),
+                in_quote,
+            );
         }
     }
 }
 
-fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, italic: bool) {
+fn draw_spans(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    rect: Rect,
+    base: f32,
+    rgb: Rgb,
+    italic: bool,
+) {
     let font = Font::new(Family::Sans, base);
     let text = block_text(block);
     let mut styles = run_styles(block, draw.theme, base);
@@ -2943,13 +3392,15 @@ fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, i
             strike: false,
         });
     }
-    if let Ok(layout) = draw.text.layout_styled(
+    if let Some(layout) = cached_layout(
+        draw,
+        cache,
         &text,
         font,
         rect.width,
         Wrap::AtWords,
         Direction::of(&text),
-        Some(line_height(base)),
+        line_height(base),
         &styles,
     ) {
         if let Ok(brush) = draw.painter.brush(color(rgb)) {
@@ -2958,7 +3409,14 @@ fn draw_spans(draw: &mut Draw, block: &Block, rect: Rect, base: f32, rgb: Rgb, i
     }
 }
 
-fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32, in_quote: bool) {
+fn draw_table(
+    draw: &mut Draw,
+    cache: &mut EditorCache,
+    block: &Block,
+    rect: Rect,
+    base: f32,
+    in_quote: bool,
+) {
     let t = draw.theme;
     let rows = &block.children;
     if rows.is_empty() {
@@ -2970,7 +3428,7 @@ fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32, in_quote: b
     // Row heights from the cells as drawn: a `<br>` break or a long
     // cell wraps to more lines and the row grows, instead of the
     // second line clipping under a fixed row height.
-    let heights = table_row_heights(draw, block, rect.width, base);
+    let heights = table_row_heights(draw, cache, block, rect.width, base);
     let mut y = rect.top();
     for (ri, row) in rows.iter().enumerate() {
         let row_h = heights.get(ri).copied().unwrap_or(base * 2.2);
@@ -2987,7 +3445,7 @@ fn draw_table(draw: &mut Draw, block: &Block, rect: Rect, base: f32, in_quote: b
             let Some(cell) = row.children.get(ci) else {
                 continue;
             };
-            let Some(layout) = cell_layout(draw, cell, inner_w, base) else {
+            let Some(layout) = cell_layout(draw, cache, cell, inner_w, base) else {
                 continue;
             };
             // The column alignment the markdown asked for, per line
@@ -3045,17 +3503,27 @@ fn draw_image(
         .unwrap_or("");
     let key = format!("{folder}\n{src}");
     if !cache.images.contains_key(&key) {
-        if cache.images.len() >= 64 {
-            cache.images.clear();
-        }
-        // A failed load is not cached: the file may appear later.
-        if let Some(loaded) = crate::app::load_preview_image(state, &src) {
-            cache.images.insert(key.clone(), Some(loaded));
+        // A failed load retries after a few seconds, not every
+        // frame: a broken link used to touch the filesystem (and
+        // decode) on every repaint.
+        let epoch = *cache.epoch.get_or_insert_with(std::time::Instant::now);
+        let now_ms = epoch.elapsed().as_millis() as u64;
+        if cache.image_failures.should_try(&key, now_ms) {
+            if cache.images.len() >= 64 {
+                cache.images.clear();
+            }
+            match crate::app::load_preview_image(state, &src) {
+                Some(loaded) => {
+                    cache.image_failures.mark_ok(&key);
+                    cache.images.insert(key.clone(), loaded);
+                }
+                None => cache.image_failures.mark_failed(&key, now_ms),
+            }
         }
     }
     let picture = cache.images.get_mut(&key);
     match picture {
-        Some(Some(picture)) => {
+        Some(picture) => {
             let (w, h) = picture.size();
             // Fitted inside the block keeping its shape; capping the
             // height after scaling by width stretched tall images.

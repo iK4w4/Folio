@@ -12,7 +12,8 @@ use crate::error::{Error, Kind, Result};
 use crate::model::decode::decode_note_bytes;
 use crate::model::fnv::fnv1a_hex;
 use crate::model::names::{
-    MAX_CONTENT_BYTES, created_moment_from_name, is_safe_bare_md_name, name_identity,
+    ARCHIVE_FOLDER, MAX_CONTENT_BYTES, clean_folder_name, created_moment_from_name,
+    is_safe_bare_md_name, name_identity,
 };
 use crate::model::registries::pin_matches;
 use crate::model::time::Moment;
@@ -33,9 +34,11 @@ pub struct Note {
     /// Hash of the content as read; handed back on save so a change
     /// underneath the editor is caught.
     pub content_hash: String,
-    /// Why the content could not be read: "unreadable",
-    /// "too_large" or "duplicate_name". A note with a load error is
-    /// shown read-only and never written into the backup.
+    /// Why the note cannot be edited as it stands: "unreadable",
+    /// "too_large", "duplicate_name" or "invalid_name" (an unsafe
+    /// bare name or folder, repaired by renaming). A note with a
+    /// load error is shown read-only and never written into the
+    /// backup.
     pub load_error: Option<String>,
     /// False when the bare name is unsafe or a duplicate; repairing
     /// the name fixes it.
@@ -58,6 +61,32 @@ impl Note {
     pub fn id(&self) -> (String, String) {
         (self.folder.clone(), self.file_name.clone())
     }
+
+    /// Read-only in the editor: any load error, including an
+    /// unsafe name or folder, blocks editing until it is fixed.
+    pub fn is_read_only(&self) -> bool {
+        self.load_error.is_some() || !self.name_valid
+    }
+
+    /// The name or folder is unsafe or duplicated and the Repair
+    /// action applies.
+    pub fn repair_needed(&self) -> bool {
+        !self.name_valid
+    }
+
+    /// In the Archive folder: hidden from the main scope, still
+    /// a plain note on disk.
+    pub fn is_archived(&self) -> bool {
+        self.folder.eq_ignore_ascii_case(ARCHIVE_FOLDER)
+    }
+}
+
+/// Is this folder label one Folio can save into? Empty (root) or
+/// a clean folder name that is not the reserved Root label.
+pub fn is_safe_folder_label(folder: &str) -> bool {
+    folder.is_empty()
+        || (!folder.eq_ignore_ascii_case("root")
+            && clean_folder_name(folder).as_deref() == Some(folder))
 }
 
 /// One folder row: its name and how many notes sit directly in it.
@@ -223,6 +252,15 @@ pub(crate) fn note_from_path(
         .and_then(|meta| meta.modified().ok())
         .map(moment_of)
         .unwrap_or_else(Moment::now);
+    let name_ok = is_safe_bare_md_name(file_name);
+    let folder_ok = is_safe_folder_label(&folder);
+    let mut load_error = read.load_error;
+    if (!name_ok || !folder_ok) && load_error.is_none() {
+        // Editable-but-unsaveable is the one state that loses
+        // text: an unsafe name or folder is read-only with a
+        // Repair path, exactly like a duplicate.
+        load_error = Some("invalid_name".to_string());
+    }
     Note {
         pinned: pin_matches(pins, &folder, file_name),
         content_hash: fnv1a_hex(read.content.as_bytes()),
@@ -234,8 +272,8 @@ pub(crate) fn note_from_path(
         created,
         modified,
         size_bytes: read.size_bytes,
-        load_error: read.load_error,
-        name_valid: is_safe_bare_md_name(file_name),
+        load_error,
+        name_valid: name_ok && folder_ok,
         needs_transcode: read.needs_transcode,
         trashed_at: None,
     }
@@ -287,6 +325,13 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
             }
         }
     }
+    // Sorted, so which identity twin is canonical never depends
+    // on directory order.
+    root_files.sort_by(|a, b| {
+        name_identity(&a.1)
+            .cmp(&name_identity(&b.1))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     for (path, file_name, metadata) in root_files {
         notes.push(note_from_path(
             &path,
@@ -310,7 +355,15 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
             }
         };
         let folder_label = folder_label_for(&folder_name);
-        for sub in sub_entries.flatten() {
+        let mut subs: Vec<_> = sub_entries.flatten().collect();
+        subs.sort_by_key(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .map(name_identity)
+                .unwrap_or_default()
+        });
+        for sub in subs {
             let sub_path = sub.path();
             if is_symlink_path(&sub_path) {
                 continue;
@@ -446,6 +499,147 @@ pub(crate) fn note_names_except(notes_dir: &Path, except_dir: &Path) -> HashSet<
         }
     }
     names
+}
+
+/// One note's listing facts, without its body: the cheap scan a
+/// large library can afford on every watcher tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteMeta {
+    pub folder: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub created: Moment,
+    pub modified: Moment,
+    pub pinned: bool,
+    pub name_valid: bool,
+    /// "too_large" or "invalid_name" when either is already
+    /// known from the name and size alone; readability is not
+    /// probed here.
+    pub load_error: Option<String>,
+}
+
+impl NoteMeta {
+    pub fn is_archived(&self) -> bool {
+        self.folder.eq_ignore_ascii_case(ARCHIVE_FOLDER)
+    }
+}
+
+/// List every note's metadata without reading a single body.
+/// Same order and duplicate flagging as [`collect_notes`].
+pub(crate) fn collect_note_metas(
+    notes_dir: &Path,
+    pins: &HashSet<String>,
+) -> Result<Vec<NoteMeta>> {
+    let mut metas: Vec<NoteMeta> = Vec::new();
+    let mut push =
+        |path: &Path, file_name: &str, folder: String, metadata: Option<fs::Metadata>| {
+            let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+            let created = created_moment_from_name(file_name)
+                .or_else(|| {
+                    metadata.as_ref().and_then(|meta| {
+                        meta.created()
+                            .ok()
+                            .or_else(|| meta.modified().ok())
+                            .map(moment_of)
+                    })
+                })
+                .unwrap_or_else(Moment::now);
+            let modified = metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
+                .map(moment_of)
+                .unwrap_or_else(Moment::now);
+            let name_valid = is_safe_bare_md_name(file_name) && is_safe_folder_label(&folder);
+            let load_error = if !name_valid {
+                Some("invalid_name".to_string())
+            } else if size_bytes > MAX_CONTENT_BYTES as u64 {
+                Some("too_large".to_string())
+            } else {
+                None
+            };
+            metas.push(NoteMeta {
+                pinned: pin_matches(pins, &folder, file_name),
+                folder,
+                file_name: file_name.to_string(),
+                size_bytes,
+                created,
+                modified,
+                name_valid,
+                load_error,
+            });
+            let _ = path;
+        };
+    let root_entries = fs::read_dir(notes_dir).map_err(|cause| {
+        Error::caused(Kind::Io, "Could not read the Notes folder", cause).with_path(notes_dir)
+    })?;
+    let mut root_files: Vec<(PathBuf, String, Option<fs::Metadata>)> = Vec::new();
+    for entry in root_entries.flatten() {
+        let path = entry.path();
+        if is_symlink_path(&path) {
+            continue;
+        }
+        if path.is_file()
+            && has_md_extension(&path)
+            && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        {
+            root_files.push((path.clone(), file_name.to_string(), entry.metadata().ok()));
+        }
+    }
+    root_files.sort_by(|a, b| {
+        name_identity(&a.1)
+            .cmp(&name_identity(&b.1))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (path, file_name, metadata) in root_files {
+        push(&path, &file_name, String::new(), metadata);
+    }
+    for (folder_name, dir_path) in sorted_subfolders(notes_dir) {
+        let Ok(sub_entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let folder_label = folder_label_for(&folder_name);
+        let mut subs: Vec<_> = sub_entries.flatten().collect();
+        subs.sort_by_key(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .map(name_identity)
+                .unwrap_or_default()
+        });
+        for sub in subs {
+            let sub_path = sub.path();
+            if is_symlink_path(&sub_path) {
+                continue;
+            }
+            if sub_path.is_file()
+                && has_md_extension(&sub_path)
+                && let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str())
+            {
+                let file_name = file_name.to_string();
+                push(
+                    &sub_path,
+                    &file_name,
+                    folder_label.clone(),
+                    sub.metadata().ok(),
+                );
+            }
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for meta in metas.iter_mut() {
+        if !seen.insert(name_identity(&meta.file_name)) {
+            meta.name_valid = false;
+            if meta.load_error.is_none() {
+                meta.load_error = Some("duplicate_name".to_string());
+            }
+        }
+    }
+    metas.sort_by(|a, b| {
+        b.created
+            .cmp(&a.created)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    Ok(metas)
 }
 
 #[cfg(test)]

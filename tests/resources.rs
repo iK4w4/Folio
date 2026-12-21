@@ -180,9 +180,34 @@ fn every_record_has_the_shape_the_linker_reads() {
             (3, 0x1010, 0),
             (14, 0x1030, 0),
             (16, 0x0030, 0),
+            (24, 0x1030, 0),
         ],
-        "icons, the group, the version; language neutral as the 1.1.0 exe"
+        "icons, the group, the version, the manifest; language neutral as the 1.1.0 exe"
     );
+}
+
+#[test]
+fn the_manifest_carries_the_needles_windows_reads() {
+    // The manifest is the reason the exe starts on a clean Windows
+    // with the right DPI and long-path behaviour. A regression here
+    // (a dropped flag) would ship silently: nothing else checks it.
+    let file = build(&small_icon(), "2.1.0", false);
+    let records = read_records(&file);
+    let manifest = records
+        .iter()
+        .find(|record| record.kind == 24 && record.id == 1)
+        .expect("the manifest record, at RT_MANIFEST id 1");
+    let text = String::from_utf8(manifest.data.clone()).expect("the manifest is UTF-8");
+    for needle in [
+        "longPathAware",
+        "PerMonitorV2",
+        "asInvoker",
+        "supportedOS",
+        "8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a",
+        "2.1.0.0",
+    ] {
+        assert!(text.contains(needle), "the manifest is missing {needle:?}");
+    }
 }
 
 #[test]

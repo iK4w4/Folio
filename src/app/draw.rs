@@ -184,6 +184,9 @@ pub struct LayoutKey {
     family: u8,
     weight: u8,
     wrap: u8,
+    /// Highlight identity (ranges + colour) for styled layouts;
+    /// 0 for a plain layout, so the two never share a cache slot.
+    style: u64,
 }
 
 pub type Layouts = HashMap<LayoutKey, Rc<Layout>>;
@@ -206,6 +209,8 @@ pub struct Draw<'a> {
     pub logos: &'a [(u32, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1)],
     /// Screen pixels per point.
     pub pixel: f32,
+    /// Caret blink phase this frame, for fields drawn in the scene.
+    pub caret_on: bool,
 }
 
 impl<'a> Draw<'a> {
@@ -238,6 +243,7 @@ impl<'a> Draw<'a> {
             family: font.family as u8,
             weight: font.weight as u8,
             wrap: wrap as u8,
+            style: 0,
         };
         if !self.layouts.contains_key(&key) {
             let direction = Direction::of(text);
@@ -245,6 +251,12 @@ impl<'a> Draw<'a> {
             self.layouts.insert(key.clone(), Rc::new(layout));
         }
         self.layouts.get(&key).cloned()
+    }
+
+    /// One line's layout, cached, for fields that draw their own
+    /// caret and selection from it.
+    pub fn text_layout(&mut self, text: &str, font: Font) -> Option<Rc<Layout>> {
+        self.layout(text, font, 0.0, Wrap::Off)
     }
 
     /// Width of one line of text, in points.
@@ -332,6 +344,93 @@ impl<'a> Draw<'a> {
     /// Draw wrapped text in `rect`, top aligned. Returns height used.
     pub fn paragraph(&mut self, rect: Rect, text: &str, font: Font, rgb: Rgb) -> f32 {
         let Some(layout) = self.layout(text, font, rect.width, Wrap::AtWords) else {
+            return 0.0;
+        };
+        let h = layout.size().1;
+        self.painter.clip(rect);
+        if let Ok(brush) = self.painter.brush(color(rgb)) {
+            let context = self.painter.context();
+            layout.draw(context, rect.left(), rect.top(), &brush);
+        }
+        self.painter.unclip();
+        h
+    }
+
+    /// Draw wrapped text in `rect` with the byte `ranges` picked
+    /// out in `highlight` and semibold: a search snippet's match,
+    /// shown where it matched. Ranges are clamped to the text and
+    /// to character boundaries; an empty set is a plain paragraph.
+    pub fn paragraph_highlighted(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        ranges: &[(usize, usize)],
+        font: Font,
+        rgb: Rgb,
+        highlight: Rgb,
+    ) -> f32 {
+        if ranges.is_empty() {
+            return self.paragraph(rect, text, font, rgb);
+        }
+        if self.layouts.len() > 4000 {
+            self.layouts.clear();
+        }
+        // The cache identity carries the ranges and the colour:
+        // the same snippet text under another query (or theme)
+        // must never reuse this layout's highlighting.
+        let mut style = crate::model::fnv::fnv1a(text.as_bytes());
+        for &(start, end) in ranges {
+            style = crate::model::fnv::fnv1a_mix(style, &start.to_le_bytes());
+            style = crate::model::fnv::fnv1a_mix(style, &end.to_le_bytes());
+        }
+        style = crate::model::fnv::fnv1a_mix(
+            style,
+            &[highlight.r, highlight.g, highlight.b, highlight.a],
+        );
+        let key = LayoutKey {
+            text: text.to_string(),
+            size: font.size.to_bits(),
+            width: rect.width.to_bits(),
+            family: font.family as u8,
+            weight: font.weight as u8,
+            wrap: Wrap::AtWords as u8,
+            style: style.max(1),
+        };
+        if !self.layouts.contains_key(&key) {
+            let utf16_len = |byte: usize| -> u32 {
+                text.get(..byte.min(text.len()))
+                    .map_or(0, |head| head.encode_utf16().count() as u32)
+            };
+            let styles: Vec<crate::sys::text::RunStyle> = ranges
+                .iter()
+                .filter(|&&(start, end)| start < end && start < text.len())
+                .map(|&(start, end)| {
+                    let start16 = utf16_len(start);
+                    crate::sys::text::RunStyle {
+                        start: start16,
+                        len: utf16_len(end).saturating_sub(start16),
+                        weight: Some(Weight::Semibold),
+                        color: Some(color(highlight)),
+                        ..Default::default()
+                    }
+                })
+                .filter(|run| run.len > 0)
+                .collect();
+            let direction = Direction::of(text);
+            let Ok(layout) = self.text.layout_styled(
+                text,
+                font,
+                rect.width,
+                Wrap::AtWords,
+                direction,
+                None,
+                &styles,
+            ) else {
+                return 0.0;
+            };
+            self.layouts.insert(key.clone(), Rc::new(layout));
+        }
+        let Some(layout) = self.layouts.get(&key).cloned() else {
             return 0.0;
         };
         let h = layout.size().1;
@@ -641,6 +740,140 @@ pub enum ButtonKind {
     DangerGhost,
 }
 
+/// Draw one single-line field's text inside `rect` (already inset to
+/// the text area): placeholder when empty, selection highlight, caret
+/// at the field's caret (not always the end), and a horizontal shift
+/// that keeps the caret visible when the text outgrows the field.
+/// `composition` is IME text shown after the caret's text, underlined.
+/// Returns nothing; the caller drew the field's surface and border.
+#[allow(clippy::too_many_arguments)]
+pub fn field_text(
+    draw: &mut Draw,
+    rect: Rect,
+    text: &str,
+    edit: crate::ui::core::FieldEdit,
+    placeholder: &str,
+    font: Font,
+    focused: bool,
+    caret_on: bool,
+    composition: Option<(&str, usize)>,
+) {
+    let t = draw.theme;
+    let composition = composition.filter(|(comp, _)| focused && !comp.is_empty());
+    let (shown, caret_byte, comp_range, placeholder_shown) = match composition {
+        Some((comp, cursor)) => {
+            let at = edit.caret.min(text.len());
+            let shown = format!("{}{comp}{}", &text[..at], &text[at..]);
+            (
+                shown,
+                Some(at + crate::textedit::buffer::snap(comp, cursor)),
+                Some((at, at + comp.len())),
+                false,
+            )
+        }
+        None if text.is_empty() => (placeholder.to_string(), None, None, true),
+        None => (
+            text.to_string(),
+            Some(edit.caret.min(text.len())),
+            None,
+            false,
+        ),
+    };
+    let Some(layout) = draw.text_layout(&shown, font) else {
+        return;
+    };
+    let (text_w, text_h) = layout.size();
+    let rtl = crate::sys::text::Direction::of(&shown) == crate::sys::text::Direction::RightToLeft;
+    // Caret x in layout space, so the shift can keep it in view.
+    let caret_layout_x = caret_byte.map(|caret| {
+        let pos16 = crate::textedit::buffer::byte_to_utf16(&shown, caret) as u32;
+        layout.caret(pos16).map_or(text_w, |c| c.x)
+    });
+    let mut shift = 0.0f32;
+    if text_w > rect.width {
+        // Shift left only as far as the caret needs, never past the
+        // text's end.
+        let caret_x = caret_layout_x.unwrap_or(text_w);
+        shift = (caret_x - rect.width + draw.z(8.0)).clamp(0.0, text_w - rect.width);
+        if caret_x - shift < 0.0 {
+            shift = caret_x.max(0.0);
+        }
+    }
+    let x = if rtl && shift == 0.0 && !placeholder_shown {
+        rect.right() - text_w
+    } else if placeholder_shown && focused {
+        crate::model::caret::placeholder_left(rect.left(), draw.zoom)
+    } else {
+        rect.left() - shift
+    };
+    let cap = draw
+        .text
+        .font_metrics(font)
+        .map_or(font.size * 0.69, |m| m.cap_height);
+    let baseline = rect.top() + rect.height / 2.0 + cap / 2.0;
+    let layout_baseline = layout.lines().first().map_or(text_h * 0.8, |l| l.baseline);
+    let y = crate::model::caret::baseline_aligned_top(baseline, layout_baseline);
+    draw.painter.clip(rect);
+    // Selection first, under the words.
+    if focused && edit.has_selection() && composition.is_none() {
+        let (start, end) = edit.selection();
+        let start16 = crate::textedit::buffer::byte_to_utf16(&shown, start) as u32;
+        let len16 = crate::textedit::buffer::byte_to_utf16(&shown, end) as u32 - start16;
+        if let Ok(rects) = layout.rectangles(start16, len16) {
+            for r in rects {
+                let _ = draw.painter.fill_rounded(
+                    Rect::new(
+                        x + r.left,
+                        rect.top() + (rect.height - draw.z(18.0)) / 2.0,
+                        (r.right - r.left).max(draw.z(2.0)),
+                        draw.z(18.0),
+                    ),
+                    draw.z(3.0),
+                    color(t.selection),
+                );
+            }
+        }
+    }
+    let rgb = if placeholder_shown { t.faint } else { t.text };
+    if let Ok(brush) = draw.painter.brush(color(rgb)) {
+        let context = draw.painter.context();
+        layout.draw(context, x, y, &brush);
+    }
+    if let Some((start, end)) = comp_range {
+        let start16 = crate::textedit::buffer::byte_to_utf16(&shown, start) as u32;
+        let len16 = crate::textedit::buffer::byte_to_utf16(&shown, end) as u32 - start16;
+        if let Ok(rects) = layout.rectangles(start16, len16) {
+            for r in rects {
+                let _ = draw.painter.fill(
+                    Rect::new(
+                        x + r.left,
+                        baseline + draw.z(2.0),
+                        r.right - r.left,
+                        draw.z(1.0),
+                    ),
+                    color(t.accent_text),
+                );
+            }
+        }
+    }
+    if focused && caret_on {
+        let boundary = match caret_layout_x {
+            None => rect.left(),
+            Some(cx) => x + cx,
+        };
+        let metrics = draw
+            .text
+            .font_metrics(font)
+            .unwrap_or_else(|| crate::model::caret::FontMetrics::fallback(font.size));
+        let bar = crate::model::caret::caret_bar(boundary, baseline, font.size, metrics, draw.zoom);
+        let _ = draw.painter.fill(
+            Rect::new(bar.left, bar.top, bar.width, bar.height),
+            color(t.accent_text),
+        );
+    }
+    draw.painter.unclip();
+}
+
 /// The liquid-glass backdrop: the window colour with four soft radial glows,
 /// static as in 1.1.0 (it never animates, so idle cost is zero).
 pub fn aurora(draw: &mut Draw, rect: Rect) -> Result<()> {
@@ -657,12 +890,14 @@ pub fn aurora(draw: &mut Draw, rect: Rect) -> Result<()> {
         let cx = rect.left() + rect.width * fx;
         let cy = rect.top() + rect.height * fy;
         // Concentric fills whose alpha accumulates to a soft falloff.
-        let steps = 24;
+        // 12 fills, each twice the alpha of the old 24: the same
+        // composite glow for half the fill count (ui::core proves
+        // the centre alpha matches).
+        let steps = crate::ui::core::AURORA_STEPS;
         for i in (0..steps).rev() {
             let frac = (i as f32 + 1.0) / steps as f32;
             let r = d / 2.0 * 0.65 * frac;
-            let alpha = (1.0 - frac) * (1.0 - frac);
-            let c = color(rgb).fade(alpha / steps as f32 * 2.2);
+            let c = color(rgb).fade(crate::ui::core::aurora_fill_alpha(i, steps));
             let _ = draw
                 .painter
                 .fill_rounded(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, c);

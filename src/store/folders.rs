@@ -75,6 +75,7 @@ impl Store {
     /// Create a folder: registered first, directory made when
     /// possible, so the folder exists either way.
     pub fn create_folder(&self, name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         if let Some(message) = validate_folder_name(name) {
             return Err(Error::new(Kind::InvalidName, message));
         }
@@ -112,7 +113,15 @@ impl Store {
         if !dir_ok {
             dir_ok = fs::create_dir_all(&path).is_ok();
         }
+        if registry_ok && dir_ok {
+            return Ok(true);
+        }
         if registry_ok || dir_ok {
+            // The folder exists one way; say so in the log
+            // instead of silently diverging registry and disk.
+            self.log_line(&format!(
+                "create_folder {clean_name}: registry_ok={registry_ok} dir_ok={dir_ok} ({registry_err})"
+            ));
             return Ok(true);
         }
         Err(Error::new(
@@ -127,6 +136,7 @@ impl Store {
     /// Rename a folder. Trash records, pins and drafts follow; a
     /// registry failure rolls the directory back.
     pub fn rename_folder(&self, old_name: &str, new_name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         if let Some(message) = validate_folder_name(new_name) {
             // The one plain-words rule, with the old wording kept
             // for the plain refusal the app already showed.
@@ -206,8 +216,12 @@ impl Store {
             names.push(clean_new.clone());
         }
         if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
-            if dir_renamed {
-                let _ = atomic::rename_with_retry_locked(&new_path, &old_path);
+            if dir_renamed
+                && let Err(rollback) = atomic::rename_with_retry_locked(&new_path, &old_path)
+            {
+                self.log_line(&format!(
+                    "rename_folder {clean_old} -> {clean_new}: registry write failed and rollback failed ({rollback}); folder is on disk as {clean_new}"
+                ));
             }
             return Err(cause);
         }
@@ -246,10 +260,94 @@ impl Store {
         }
     }
 
+    /// Repair an unsafe folder name (trailing dot, reserved,
+    /// overlong, spoofing characters): rename the directory to
+    /// a safe derived name, register it, and retag pins, trash
+    /// records and drafts. Returns the new folder name.
+    pub fn repair_folder(&self, folder: &str) -> Result<String> {
+        self.check_top_dirs()?;
+        let _guard = self.lock_registry();
+        let notes_dir = self.notes_dir();
+        let old_path = crate::model::notes::sorted_subfolders(&notes_dir)
+            .into_iter()
+            .find(|(name, _)| name == folder || name_identity(name) == name_identity(folder))
+            .map(|(_, path)| path)
+            .ok_or_else(|| Error::new(Kind::NotFound, "Folder not found."))?;
+        if validate_folder_name(folder).is_none()
+            && !folder.eq_ignore_ascii_case("root")
+            && clean_folder_name(folder).as_deref() == Some(folder.trim())
+        {
+            return Ok(folder.trim().to_string());
+        }
+        // Derived safe name: cleaned, or "Folder" when nothing
+        // usable remains; suffixed until free.
+        let base = clean_folder_name(folder)
+            .filter(|name| !name.eq_ignore_ascii_case("root"))
+            .unwrap_or_else(|| {
+                let cleaned: String = folder
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                            || c.is_control()
+                            || crate::model::names::is_spoofing_char(c)
+                        {
+                            '-'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+                let cleaned: String = cleaned.chars().take(80).collect();
+                if cleaned.is_empty()
+                    || cleaned.eq_ignore_ascii_case("root")
+                    || crate::model::names::is_reserved_device_name(
+                        cleaned.split('.').next().unwrap_or(""),
+                    )
+                {
+                    format!("Folder-{cleaned}")
+                        .trim_end_matches('-')
+                        .to_string()
+                } else {
+                    cleaned
+                }
+            });
+        let mut candidate = base.clone();
+        let mut n = 2u32;
+        while notes_dir.join(&candidate).symlink_metadata().is_ok() {
+            candidate = format!("{base} {n}");
+            n += 1;
+        }
+        let new_path = notes_dir.join(&candidate);
+        atomic::rename_with_retry_locked(&old_path, &new_path).map_err(|cause| {
+            Error::caused(Kind::Io, "cannot rename the folder", cause).with_path(&old_path)
+        })?;
+        let mut names = registries::read_folders(&self.folders_path());
+        names.retain(|name| name_identity(name) != name_identity(folder));
+        if !names
+            .iter()
+            .any(|name| name_identity(name) == name_identity(&candidate))
+        {
+            names.push(candidate.clone());
+        }
+        if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
+            self.log_line(&format!(
+                "repair_folder {folder} -> {candidate}: registry write failed: {}",
+                cause.message
+            ));
+        }
+        self.rename_trash_folder(folder, &candidate);
+        self.rename_pins_folder(folder, &candidate);
+        self.retag_folder_drafts(folder, &candidate);
+        self.mark_changed();
+        Ok(candidate)
+    }
+
     /// Delete a folder, moving its notes to the root under free
     /// names. Non-note leftovers keep the folder and are reported,
     /// never deleted.
     pub fn delete_folder(&self, name: &str) -> Result<bool> {
+        self.check_top_dirs()?;
         let clean = clean_folder_name(name.trim())
             .filter(|clean| clean == name.trim())
             .filter(|clean| !clean.eq_ignore_ascii_case("root"))
@@ -328,7 +426,7 @@ impl Store {
         }
         let mut names = registries::read_folders(&self.folders_path());
         let before = names.len();
-        names.retain(|n| !n.eq_ignore_ascii_case(&clean));
+        names.retain(|n| name_identity(n) != name_identity(&clean));
         if names.len() != before {
             registries::write_folders(&self.folders_path(), &names)?;
             self.mark_changed();

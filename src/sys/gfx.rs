@@ -1,5 +1,21 @@
 //! The drawing device. Direct3D 11 owns the buffers the window shows;
 //! Direct2D draws into them.
+//!
+//! A graphics device can be lost under a running program: a driver
+//! update or reset (TDR), an RDP session switch, a dock or eGPU
+//! change, some sleep-resume paths. Draw, present and resize then
+//! fail with `DXGI_ERROR_DEVICE_REMOVED` and friends, forever, until
+//! everything device-bound is rebuilt. [`is_device_lost`] tells that
+//! failure from an ordinary one, [`Gfx::device_removed_reason`] asks
+//! the device itself, and the rebuild is: drop the swap chain,
+//! surfaces, frost, icon set and cached bitmaps (all made from the
+//! old device), make a fresh [`Gfx::new`], and remake them — exactly
+//! the set `opened` builds. [`crate::sys::pure::RecoveryBudget`]
+//! bounds the attempts so a dying driver ends in one clear message
+//! (`dialog::device_lost`) instead of a rebuild loop, and the text
+//! stays safe because autosave and drafts never depended on drawing.
+//! The rebuild itself is the app's to drive: only it owns the full
+//! set of device-bound things.
 
 use windows::Win32::Foundation::{E_POINTER, HMODULE};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -43,6 +59,7 @@ pub struct SwapChain {
     swap: IDXGISwapChain1,
     target: Option<ID2D1Image>,
     size: PixelSize,
+    window: Window,
 }
 
 /// A picture in memory to draw on: the scene behind the glass surfaces.
@@ -119,6 +136,26 @@ impl Gfx {
         &self.context
     }
 
+    /// Why this device was removed, when it was: the HRESULT
+    /// `GetDeviceRemovedReason` answers, or `None` while the device
+    /// is healthy. Asked after a failed draw/present/resize, this is
+    /// the ground truth [`is_device_lost`] approximates from the
+    /// failure alone.
+    pub fn device_removed_reason(&self) -> Option<i32> {
+        // SAFETY: plain query on the device this Gfx owns.
+        let reason = unsafe { self.device.GetDeviceRemovedReason() };
+        match reason {
+            Ok(()) => None,
+            Err(error) => Some(error.code().0),
+        }
+    }
+
+    /// Whether this device is gone and must be rebuilt.
+    pub fn is_lost(&self) -> bool {
+        self.device_removed_reason()
+            .is_some_and(crate::sys::pure::is_device_lost_hresult)
+    }
+
     /// The buffers a window shows.
     pub fn swap_chain(&self, window: Window, size: PixelSize) -> Result<SwapChain> {
         let description = DXGI_SWAP_CHAIN_DESC1 {
@@ -144,6 +181,7 @@ impl Gfx {
             swap,
             target: None,
             size,
+            window,
         };
         chain.bind(self)?;
         Ok(chain)
@@ -172,6 +210,9 @@ impl Gfx {
     /// The pixels a texture holds: rows of blue, green, red, alpha, packed.
     pub fn pixels(&self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
         let mut source = D3D11_TEXTURE2D_DESC::default();
+        // GetDesc returns nothing to check: a failed query leaves a
+        // zeroed desc, and the width/height guard below turns that
+        // into an empty result rather than a bad read.
         unsafe { texture.GetDesc(&mut source) };
         let readable = D3D11_TEXTURE2D_DESC {
             Width: source.Width,
@@ -292,11 +333,30 @@ impl SwapChain {
         }
     }
 
-    /// Show what was drawn. It appears with the screen's next refresh, and
-    /// a frame already waiting is replaced rather than queued, so typing
-    /// never lags behind.
+    /// Show what was drawn. Sync interval 0: the frame is handed to
+    /// the Desktop Window Manager at once and appears with the next
+    /// refresh it composites — windowed flip-model presentation does
+    /// not tear — and a frame already waiting is replaced rather
+    /// than queued, so typing never lags behind a vsync wait. The
+    /// animation timer paces frames, so interval 0 does not spin the
+    /// GPU between refreshes.
     pub fn present(&self) -> Result<()> {
+        // HRESULT::ok() turns the status into a Result: a present
+        // that fails with DXGI_ERROR_DEVICE_REMOVED reaches the
+        // caller, which is how the recovery path learns the device
+        // is gone. (The earlier audit read `.ok()` as swallowing
+        // the error; it does not — it is the conversion.)
         unsafe { self.swap.Present(0, DXGI_PRESENT(0)) }.ok()
+    }
+
+    /// Remake this chain on a fresh device after device loss, for the
+    /// same window and size. The old chain and its target are dropped
+    /// first; everything else device-bound (surfaces, frost, icons,
+    /// cached bitmaps) is the caller's to remake on the new device.
+    pub fn rebuild(&mut self, gfx: &Gfx) -> Result<()> {
+        self.target = None;
+        *self = gfx.swap_chain(self.window, self.size)?;
+        Ok(())
     }
 }
 
@@ -328,6 +388,18 @@ impl Surface {
         let texture: ID3D11Texture2D = surface.cast()?;
         gfx.pixels(&texture)
     }
+}
+
+/// Whether a failed draw, present or resize means the graphics
+/// device is gone (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`/`HUNG`,
+/// driver-internal, `D2DERR_RECREATE_TARGET`) and the device-bound
+/// set must be rebuilt, as against an ordinary error worth only
+/// logging. The app's frame path asks this on every failure; on
+/// `true` it saves the draft, rebuilds within
+/// `pure::RecoveryBudget`, and redraws — or, budget spent, shows
+/// `dialog::device_lost` and keeps the text safe in drafts.
+pub fn is_device_lost(error: &windows::core::Error) -> bool {
+    crate::sys::pure::is_device_lost_hresult(error.code().0)
 }
 
 #[cfg(test)]

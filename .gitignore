@@ -32,3 +32,7 @@ All Notes.previous.txt
 folio.log
 folio.log.old
 folio-startup-error.txt
+folio-window.txt
+folio-timing.log
+All Notes.before-heal.txt
+*.corrupt-*

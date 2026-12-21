@@ -6,6 +6,9 @@
 //! remaining stripped lines joined by spaces and cut to 120
 //! characters.
 
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::model::markdown::strip_front_matter;
 use crate::model::time::Moment;
 
 /// Replace every non-overlapping match of a paired-marker pattern,
@@ -208,6 +211,20 @@ fn strip_line_markers(line: &str) -> String {
             s = s[digits + 1..].trim_start();
         }
     }
+    // A task checkbox after the list marker (or standing alone)
+    // is structure, not title text: `- [ ] buy milk` titles as
+    // "buy milk", not "[ ] buy milk".
+    {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'['
+            && matches!(bytes[1], b' ' | b'x' | b'X')
+            && bytes[2] == b']'
+            && (bytes.len() == 3 || s[3..].chars().next().is_some_and(|c| c.is_whitespace()))
+        {
+            s = s[3..].trim_start();
+        }
+    }
     // ^```.*$
     if s.starts_with("```") {
         return String::new();
@@ -215,64 +232,94 @@ fn strip_line_markers(line: &str) -> String {
     s.to_string()
 }
 
-fn display_parts(content: &str) -> (String, String, bool) {
-    if content.trim().is_empty() {
-        return (
-            "Empty note".to_string(),
-            "No additional text".to_string(),
-            true,
-        );
-    }
-    let lines: Vec<&str> = content.split('\n').collect();
-    let Some(first) = lines.iter().position(|l| !l.trim().is_empty()) else {
-        return (
-            "Empty note".to_string(),
-            "No additional text".to_string(),
-            true,
-        );
+/// The first non-empty line of the body (front matter stripped,
+/// as the preview strips it — a `title:` line is not the title
+/// and `---` never is), with its index among body lines.
+fn title_line(content: &str) -> Option<(usize, &str)> {
+    let (body, _) = strip_front_matter(content);
+    body.split('\n')
+        .enumerate()
+        .find(|(_, l)| !l.trim().is_empty())
+}
+
+fn display_title(content: &str) -> String {
+    let Some((_, line)) = title_line(content) else {
+        return "Empty note".to_string();
     };
-    let raw_title = lines[first].trim();
+    let raw_title = line.trim();
     let stripped = strip_inline_markdown(&strip_line_markers(raw_title));
-    let title = {
-        let t = stripped.trim();
-        if t.is_empty() {
-            raw_title.to_string()
-        } else {
-            t.to_string()
-        }
+    let t = stripped.trim();
+    if t.is_empty() {
+        raw_title.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Cut to at most 120 grapheme clusters, never splitting a ZWJ
+/// emoji or a combining sequence.
+fn truncate_preview(text: &str) -> String {
+    let mut out = String::new();
+    for grapheme in text.graphemes(true).take(120) {
+        out.push_str(grapheme);
+    }
+    out
+}
+
+fn display_preview(content: &str) -> String {
+    let Some((first, _)) = title_line(content) else {
+        return "No additional text".to_string();
     };
-    let remaining: Vec<String> = lines[first + 1..]
-        .iter()
-        .map(|l| {
-            strip_inline_markdown(&strip_line_markers(l.trim()))
-                .trim()
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .collect();
-    let preview = if remaining.is_empty() {
+    let (body, _) = strip_front_matter(content);
+    // Stop as soon as the preview is full instead of stripping
+    // every line of a large note for 120 characters. Each line's
+    // stripped form is bounded too: only its first stretch can
+    // reach the preview.
+    let mut preview = String::new();
+    for line in body.split('\n').skip(first + 1) {
+        if preview.graphemes(true).count() >= 120 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bounded: String = trimmed.chars().take(1024).collect();
+        let stripped = strip_inline_markdown(&strip_line_markers(&bounded));
+        let stripped = stripped.trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !preview.is_empty() {
+            preview.push(' ');
+        }
+        preview.push_str(stripped);
+    }
+    if preview.is_empty() {
         "No additional text".to_string()
     } else {
-        remaining.join(" ").chars().take(120).collect()
-    };
-    (title, preview, false)
+        truncate_preview(&preview)
+    }
 }
 
-/// The note's display title: first non-empty line, markers stripped;
-/// "Empty note" for an empty note.
+/// The note's display title: first non-empty line (after any
+/// front matter), markers stripped; "Empty note" for an empty
+/// note.
 pub fn title(content: &str) -> String {
-    display_parts(content).0
+    display_title(content)
 }
 
-/// The preview under the title: remaining lines joined, cut to 120
-/// characters; "No additional text" when there are none.
+/// The preview under the title: remaining lines joined, cut to
+/// 120 grapheme clusters; "No additional text" when there are
+/// none.
 pub fn preview(content: &str) -> String {
-    display_parts(content).1
+    display_preview(content)
 }
 
-/// Whether the note has no title of its own (it is empty).
+/// Whether the note has no title of its own (it is empty, or
+/// only front matter).
 pub fn is_untitled(content: &str) -> bool {
-    display_parts(content).2
+    title_line(content).is_none()
 }
 
 const MONTHS: [&str; 12] = [
@@ -283,11 +330,22 @@ const MONTHS: [&str; 12] = [
 /// six days), else the short month and day ("Nov 14"), with the year
 /// when it differs from the current one. Future dates (clock skew)
 /// count as "Just now".
+/// Days since the civil epoch for a calendar date (Howard
+/// Hinnant's algorithm), for calendar-day differences.
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from((month + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe
+}
+
 pub fn date_label(modified: Moment, now: Moment) -> String {
     let diff_units = now.0.saturating_sub(modified.0);
     let diff_mins = diff_units / (60 * 10_000_000);
     let diff_hours = diff_mins / 60;
-    let diff_days = diff_hours / 24;
     if diff_mins < 1 {
         return "Just now".to_string();
     }
@@ -297,14 +355,18 @@ pub fn date_label(modified: Moment, now: Moment) -> String {
     if diff_hours < 24 {
         return format!("{diff_hours}h ago");
     }
-    if diff_days == 1 {
-        return "Yesterday".to_string();
-    }
-    if diff_days < 7 {
-        return format!("{diff_days}d ago");
-    }
+    // Calendar days in local time: "Yesterday" means the previous
+    // calendar day, not merely 24-47 hours ago.
     let then = modified.local();
     let today = now.local();
+    let day_diff = days_from_civil(today.year, today.month, today.day)
+        - days_from_civil(then.year, then.month, then.day);
+    if day_diff == 1 {
+        return "Yesterday".to_string();
+    }
+    if (2..7).contains(&day_diff) {
+        return format!("{day_diff}d ago");
+    }
     let month = MONTHS[(then.month.clamp(1, 12) - 1) as usize];
     if then.year != today.year {
         format!("{month} {}, {}", then.day, then.year)
@@ -369,5 +431,68 @@ mod tests {
         assert!(old.contains(", 20"), "{old}");
         let recent = date_label(mins(30 * 24 * 60), now);
         assert!(!recent.contains(','), "{recent}");
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    #[test]
+    fn front_matter_and_tasks_do_not_leak_into_titles() {
+        let note = "---\ntitle: Hello\nauthor: x\n---\nReal title\nBody text";
+        assert_eq!(title(note), "Real title");
+        assert_eq!(preview(note), "Body text");
+        assert!(!is_untitled(note));
+        let only_fm = "---\ntitle: Hello\n---\n";
+        assert_eq!(title(only_fm), "Empty note");
+        assert!(is_untitled(only_fm));
+        assert_eq!(title("- [ ] buy milk"), "buy milk");
+        assert_eq!(title("- [x] done thing"), "done thing");
+        assert_eq!(title("1. [ ] numbered task"), "numbered task");
+        assert_eq!(preview("Title\n- [ ] first task"), "first task");
+        // A bracketed word that is not a checkbox stays.
+        assert_eq!(title("[Draft] plan"), "[Draft] plan");
+    }
+
+    #[test]
+    fn preview_truncation_never_splits_a_grapheme() {
+        let family = "👨‍👩‍👧‍👦";
+        let note = format!("Title\n{}", family.repeat(200));
+        let p = preview(&note);
+        assert_eq!(p.graphemes(true).count(), 120);
+        assert!(p.ends_with(family));
+        // Combining sequence at the cut.
+        let note = format!("Title\n{}", "e\u{301}".repeat(200));
+        let p = preview(&note);
+        assert_eq!(p.graphemes(true).count(), 120);
+        assert!(p.ends_with("e\u{301}"));
+    }
+
+    #[test]
+    fn yesterday_means_the_previous_calendar_day() {
+        // Built from local civil times so the test holds in any
+        // timezone the suite runs in.
+        use crate::model::time::Civil;
+        let local = |day: u8, hour: u8| {
+            Moment::from_local(Civil {
+                year: 2026,
+                month: 1,
+                day,
+                hour,
+                minute: 0,
+                second: 0,
+                tick: 0,
+                offset: 0,
+            })
+            .expect("valid civil time")
+        };
+        let now = local(7, 3);
+        // Previous day, 25h ago.
+        assert_eq!(date_label(local(6, 2), now), "Yesterday");
+        // 30h ago but two calendar days back.
+        assert_eq!(date_label(local(5, 21), now), "2d ago");
+        // Exactly 24h ago is yesterday.
+        assert_eq!(date_label(local(6, 3), now), "Yesterday");
     }
 }

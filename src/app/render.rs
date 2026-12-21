@@ -8,10 +8,10 @@
 //! with a reserved lane, and hit rects are intersected with their
 //! viewport so nothing invisible can be clicked.
 
-use crate::app::actions::visible_indices;
+use crate::app::actions::{card_key, visible_indices};
 use crate::app::draw::{
-    ButtonKind, Draw, aurora, blend, caret_rect, centred_in, color, dim, field_caret,
-    icon_label_group, inner_stroke,
+    ButtonKind, Draw, aurora, blend, centred_in, color, dim, field_text, icon_label_group,
+    inner_stroke,
 };
 use crate::app::motion::{self, dur, half};
 use crate::app::state::*;
@@ -44,6 +44,11 @@ pub enum Hit {
     ScopeNoFolder,
     ScopeFolder(String),
     ScopeTrash,
+    ScopeArchive,
+    EmptyTrash,
+    Tag(String),
+    ToastUndo,
+    ToolbarOverflow,
     NoteCard(String, String),
     Repair(String, String),
     EmptyAction,
@@ -61,6 +66,8 @@ pub enum Hit {
     FindOpen,
     FocusMode,
     Toolbar(usize),
+    FindField,
+    ReplaceField,
     FindClose,
     FindPrev,
     FindNext,
@@ -439,38 +446,19 @@ fn draw_sidebar(
         (search_rect.width - draw.z(32.0) - draw.z(34.0)).max(0.0),
         search_rect.height,
     );
-    let typed_w = if state.search.is_empty() {
-        0.0
-    } else {
-        draw.measure(&state.search, draw.font(12.0))
-    };
-    // One origin for typed text and placeholder; while empty and
-    // focused the placeholder steps right of the caret by a gap
-    // that is the same at every zoom (see `field_caret`).
-    let (placeholder_x, caret_x, caret_w) = field_caret(text_rect.left(), typed_w, draw.zoom);
-    if focused {
-        let _ = draw.painter.fill(
-            caret_rect(text_rect, caret_x, caret_w, draw.z(12.0)),
-            color(t.accent_text),
-        );
-    }
+    // Caret, selection and horizontal shift like every other field.
+    field_text(
+        draw,
+        text_rect,
+        &state.search.clone(),
+        state.search_edit,
+        "Search notes",
+        draw.font(12.0),
+        focused,
+        draw.caret_on,
+        None,
+    );
     if state.search.is_empty() {
-        let shown_x = if focused {
-            placeholder_x
-        } else {
-            text_rect.left()
-        };
-        draw.label(
-            Rect::new(
-                shown_x,
-                text_rect.top(),
-                (text_rect.right() - shown_x).max(0.0),
-                text_rect.height,
-            ),
-            "Search notes",
-            draw.font(12.0),
-            t.faint,
-        );
         if !focused {
             // The shortcut as a key cap, where the clear button will be.
             let font = draw.mono(10.0);
@@ -500,8 +488,6 @@ fn draw_sidebar(
                 );
             }
         }
-    } else {
-        draw.label(text_rect, &state.search.clone(), draw.font(12.0), t.text);
     }
     // Field first, clear after: the clear button must win its own rect.
     hits.add(search_rect.intersect(inner), Hit::SearchField);
@@ -670,7 +656,7 @@ fn draw_sidebar(
     // Folder drawer: desired height from its rows, capped so the list
     // keeps a usable minimum; the rows scroll inside what remains.
     if state.drawer_open {
-        let rows = 3 + state.folders.len();
+        let rows = 4 + state.folders.len();
         let header_h = draw.z(36.0);
         let desired = header_h + rows as f32 * draw.z(36.0);
         let min_list = draw.z(96.0);
@@ -696,6 +682,22 @@ fn draw_sidebar(
             regions.push(region);
         }
         y = drawer.bottom() + draw.z(GAP);
+    }
+    // Empty Trash lives in the Trash scope, where the trash is.
+    if state.scope == Scope::Trash && !state.trash.is_empty() {
+        let btn = Rect::new(inner.left(), y, inner.width, draw.z(34.0));
+        let label = format!(
+            "Empty Trash ({} {})",
+            state.trash.len(),
+            if state.trash.len() == 1 {
+                "note"
+            } else {
+                "notes"
+            }
+        );
+        let _ = draw.button(btn, &label, ButtonKind::DangerGhost, true);
+        hits.add(btn.intersect(inner), Hit::EmptyTrash);
+        y = btn.bottom() + draw.z(GAP);
     }
     // Notes list takes whatever height is left, never negative.
     let list = Rect::new(
@@ -758,7 +760,7 @@ fn draw_drawer(
 
     // Scrolling rows under the header.
     let row_h = draw.z(36.0);
-    let rows = 3 + state.folders.len();
+    let rows = 4 + state.folders.len();
     let viewport = Rect::new(
         drawer.left(),
         drawer.top() + header_h,
@@ -851,7 +853,7 @@ fn draw_drawer(
     row(
         draw,
         hits,
-        Icon::Archive,
+        Icon::Files,
         "scope-all",
         "All notes",
         Some(state.notes.len()),
@@ -859,14 +861,13 @@ fn draw_drawer(
         Hit::ScopeAll,
         t.accent_text,
     );
-    let root_count = state.notes.iter().filter(|n| n.folder.is_empty()).count();
     row(
         draw,
         hits,
         Icon::Inbox,
         "scope-no-folder",
         "No folder",
-        Some(root_count),
+        Some(state.root_count),
         state.scope == Scope::NoFolder,
         Hit::ScopeNoFolder,
         t.pin,
@@ -877,7 +878,7 @@ fn draw_drawer(
             draw,
             hits,
             Icon::Folder,
-            &format!("scope-folder:{}", folder.name),
+            &folder.name.clone(),
             &folder.name.clone(),
             Some(folder.count),
             selected,
@@ -885,6 +886,17 @@ fn draw_drawer(
             t.faint,
         );
     }
+    row(
+        draw,
+        hits,
+        Icon::Archive,
+        "scope-archive",
+        "Archive",
+        Some(state.archive.len()),
+        state.scope == Scope::Archive,
+        Hit::ScopeArchive,
+        t.muted,
+    );
     row(
         draw,
         hits,
@@ -923,11 +935,7 @@ fn draw_list(
         draw_empty(draw, state, list, hits);
         return None;
     }
-    let pool = if state.scope == Scope::Trash {
-        &state.trash
-    } else {
-        &state.notes
-    };
+    let pool = state.pool();
     let card_h = draw.z(84.0);
     let gap = draw.z(GAP);
     let content_h = visible.len() as f32 * (card_h + gap) - gap;
@@ -954,6 +962,7 @@ fn draw_list(
             crate::ui::anim::Ease::Linear,
         );
     let mut on_screen = 0usize;
+    let mut pending_tag_hits: Vec<(Rect, Hit)> = Vec::new();
     draw.painter.clip(list);
     for (pos, &index) in visible.iter().enumerate() {
         let top = list.top() + pos as f32 * (card_h + gap) - scroll.offset;
@@ -1027,7 +1036,7 @@ fn draw_list(
         let pad = draw.z(CARD_PAD);
         let (title_centre, meta_centre) = card_centres(shown, draw.zoom);
         let mut text_x = shown.left() + pad;
-        if note.pinned && state.scope != Scope::Trash {
+        if note.pinned && !state.scope.read_only() {
             // Centred on the title line's middle (title rect top+8,
             // height 18), not a point below it.
             let badge = Rect::new(
@@ -1046,7 +1055,18 @@ fn draw_list(
             );
             text_x += draw.z(22.0);
         }
-        let title = display::title(&note.content);
+        // Title, preview and tags from the per-revision card cache:
+        // scanning the body for them every frame taxed scrolling.
+        let card = state
+            .card_cache
+            .borrow_mut()
+            .get(card_key(note), || crate::ui::core::CardText {
+                title: display::title(&note.content),
+                preview: display::preview(&note.content),
+                tags: stats::tags(&note.content),
+            })
+            .clone();
+        let title = card.title.clone();
         // One weight in every state, so the title never jumps width.
         let title_font = draw.font_weight(12.0, Weight::Semibold);
         let title_color = blend(t.text, t.accent_text, on);
@@ -1063,10 +1083,19 @@ fn draw_list(
         );
         // Preview: matching snippet while searching, else the preview lines.
         let query = state.search_applied.trim();
-        let preview = if query.is_empty() {
-            display::preview(&note.content)
+        let (preview, preview_ranges) = if query.is_empty() {
+            (card.preview.clone(), Vec::new())
         } else {
-            search::snippet(&note.content, query).unwrap_or_else(|| display::preview(&note.content))
+            let snippet_key = crate::model::fnv::fnv1a_mix(card_key(note), query.as_bytes());
+            state
+                .card_cache
+                .borrow_mut()
+                .snippet(snippet_key, || {
+                    search::snippet_with_ranges(&note.content, query)
+                        .map(|snippet| (snippet.text, snippet.ranges))
+                        .unwrap_or_else(|| (card.preview.clone(), Vec::new()))
+                })
+                .clone()
         };
         let preview_rect = Rect::new(
             shown.left() + pad,
@@ -1074,7 +1103,18 @@ fn draw_list(
             (shown.width - pad * 2.0).max(0.0),
             draw.z(30.0),
         );
-        draw.paragraph(preview_rect, &preview, draw.font(11.0), t.muted);
+        if preview_ranges.is_empty() {
+            draw.paragraph(preview_rect, &preview, draw.font(11.0), t.muted);
+        } else {
+            draw.paragraph_highlighted(
+                preview_rect,
+                &preview,
+                &preview_ranges,
+                draw.font(11.0),
+                t.muted,
+                t.accent_text,
+            );
+        }
         // Meta line. A Repair button, when the card has one, takes
         // its width out of the meta line instead of covering it.
         let repair_w = if note.load_error.is_some() && !note.name_valid {
@@ -1087,17 +1127,21 @@ fn draw_list(
         } else {
             0.0
         };
-        let mut meta = display::date_label(note.modified, now);
+        // Meta segments laid out left to right; tag segments are
+        // clickable and set the tag: filter.
+        let mut meta_segments: Vec<(String, Option<String>)> =
+            vec![(display::date_label(note.modified, now), None)];
         if !note.folder.is_empty() {
-            meta.push_str(&format!("  ·  {}", note.folder));
+            meta_segments.push((note.folder.clone(), None));
         }
-        for tag in stats::tags(&note.content).into_iter().take(3) {
-            meta.push_str(&format!("  ·  #{tag}"));
+        for tag in card.tags.iter().take(3) {
+            meta_segments.push((format!("#{tag}"), Some(tag.clone())));
         }
         if let Some(error) = &note.load_error {
             let label = match error.as_str() {
                 "too_large" => "Too large to open",
                 "duplicate_name" => "Duplicate name",
+                "invalid_name" => "Name can't be used on Windows",
                 _ => "Could not be read",
             };
             draw.icon(
@@ -1122,17 +1166,59 @@ fn draw_list(
                 t.danger,
             );
         } else {
-            draw.label(
-                Rect::new(
-                    shown.left() + pad,
+            let meta_font = draw.font(10.0);
+            let sep = "  ·  ";
+            let sep_w = draw.measure(sep, meta_font);
+            let meta_right = shown.right() - pad - meta_reserve;
+            let mut mx = shown.left() + pad;
+            for (i, (segment, tag)) in meta_segments.iter().enumerate() {
+                if i > 0 {
+                    if mx + sep_w > meta_right {
+                        break;
+                    }
+                    draw.label(
+                        Rect::new(mx, meta_centre - draw.z(8.0), sep_w, draw.z(16.0)),
+                        sep,
+                        meta_font,
+                        t.faint,
+                    );
+                    mx += sep_w;
+                }
+                let w = draw.measure(segment, meta_font);
+                if mx + w > meta_right && i > 0 {
+                    break;
+                }
+                let seg_rect = Rect::new(
+                    mx,
                     meta_centre - draw.z(8.0),
-                    (shown.width - pad * 2.0 - meta_reserve).max(0.0),
+                    w.min((meta_right - mx).max(0.0)),
                     draw.z(16.0),
-                ),
-                &meta,
-                draw.font(10.0),
-                t.faint,
-            );
+                );
+                let rgb = if tag.is_some() {
+                    blend(
+                        t.faint,
+                        t.accent_text,
+                        draw.hover("card-tag", seg_rect, true),
+                    )
+                } else {
+                    t.faint
+                };
+                draw.label(seg_rect, segment, meta_font, rgb);
+                if let Some(tag) = tag {
+                    // Tag hits register after the card hit below, so
+                    // they win their own small rect.
+                    pending_tag_hits.push((
+                        Rect::new(
+                            rect.left() + (seg_rect.left() - shown.left()),
+                            card_centres(rect, draw.zoom).1 - draw.z(10.0),
+                            seg_rect.width,
+                            draw.z(20.0),
+                        ),
+                        Hit::Tag(tag.clone()),
+                    ));
+                }
+                mx += w;
+            }
         }
         // A note whose name is unsafe or duplicated gets a Repair
         // button on its card, as in 1.1.0.
@@ -1175,6 +1261,12 @@ fn draw_list(
                 );
             }
         }
+        for (tag_rect, tag_hit) in pending_tag_hits.drain(..) {
+            let tag_rect = tag_rect.intersect(list);
+            if !tag_rect.is_empty() {
+                hits.add(tag_rect, tag_hit);
+            }
+        }
     }
     draw.painter.unclip();
     if scroll.scrolls() {
@@ -1214,6 +1306,8 @@ fn draw_empty(draw: &mut Draw, state: &State, list: Rect, hits: &mut Hits) {
         match &state.scope {
             Scope::Trash => (Icon::Trash2, "Trash is empty".into(),
                 "Deleted notes land here and can be restored. Anything in Trash is kept until you delete it forever.".into(), None),
+            Scope::Archive => (Icon::Archive, "Archive is empty".into(),
+                "Archived notes land here, out of the way but kept. Unarchive one to bring it back.".into(), None),
             Scope::Folder(name) => (Icon::Folder, format!("“{name}” is empty"),
                 format!("Write a note in “{name}” or drag notes here to organize."), Some("New note")),
             _ => (Icon::FileText, "No notes yet".into(),

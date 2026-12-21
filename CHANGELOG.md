@@ -5,6 +5,58 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-21
+
+## What's different since 2.0.4
+
+### Added
+- **Archive** — archive a note to put it out of the list without deleting it; archived notes stay plain files in `Notes/Archive/`
+- **Import folder** — import a folder of `.md` and `.txt` files as notes, with duplicates skipped and existing notes never overwritten
+- **HTML export** — export one note or the whole collection as standalone HTML files
+- **Daily note** — one command opens today's note, named by its date, or creates it
+- **Command palette** — Ctrl+O also runs commands by name, not only notes
+- **Picture paste and drop** — paste a screenshot or drop a picture file onto the window and it is kept in `Notes/assets/` and linked in the note; drop a `.md` or `.txt` file to import it
+- **Search filters** — `tag:`, `folder:`, `after:` and `before:` narrow a search, and the matching words are highlighted in the note list
+- **Settings export, import and reset** — move settings between copies or back to the defaults, with the previous settings kept
+- **Window memory** — size, position and maximized state are restored on the next start (`folio-window.txt`)
+- **Two copies can run** — portable copies in different folders run side by side, each with its own notes
+- Keyboard access to Preferences, sort, folders and scopes, tooltips on icon buttons, and an Empty Trash button that can be reached
+- Page Up and Page Down move ten lines in the search, find and dialog fields, with Shift selecting
+
+### Changed
+- **Persian and Arabic search** — spelling variants now match each other, including text typed without the zero-width joiner
+- Notes up to 32 MB open, edit, export and back up whole; larger files stay read-only and untouched
+- Search, replace-all, cards and the preview do far less repeated work, so large libraries and large notes stay responsive
+- The exe no longer needs the Visual C++ runtime installed; it runs on a clean Windows as one portable file
+- A graphics driver reset no longer leaves a dead window: Folio rebuilds its window and keeps your text
+- Long file paths work when Windows long paths are enabled, through the app manifest
+- Sort order and the open scope are remembered between starts
+- The formatting toolbar's lit buttons cost a fraction of a caret move in a long note
+- Opening many notes in a row drops the least recently used one first, so the note you just left keeps its place
+- **About** — remade: live library counts and size, the Notes folder with an Open button, and shortcuts and Preferences one click away, with no duplicate support button
+
+### Fixed
+- **Top borders are back in light mode** — the inner light line now sits inside the border instead of painting over it, so buttons, cards and panels show all four sides
+- A note whose file name can't be used on Windows now says so plainly and offers Repair instead of opening unsaveable
+- A crash between writing a recovery draft and recording it no longer loses the draft
+- Damaged pins, folders, trash or drafts files are preserved and reported instead of being silently wiped
+- Backup and export no longer drop large, duplicate-named or unreadable notes without saying so
+- Deeply nested or unclosed HTML in a note can no longer crash or hang the preview
+- Formatting no longer deletes text on single-tilde strikethrough or nests inside links
+- Starting Folio from a folder it cannot write to now explains the problem instead of doing nothing
+- Opening Folio a second time can no longer hang when the first copy is busy
+- Rewriting the backup or the settings can no longer leave a moment with neither the new file nor the old one
+- Saving a note no longer deletes a newer recovery draft parked by another window
+- **Closing Folio now ends the process** — everything typed is flushed first, then Folio exits outright instead of depending on background threads and graphics teardown finishing, so no windowless copy can stay behind using CPU
+- Text parked for a note is no longer deleted before its record is written
+- A note changed outside Folio while you had unsaved text in it now says so at once instead of at the next failed save
+- Pasting a picture that cannot be kept still pastes the text on the clipboard
+- A note that could not be moved back out of Trash is now recorded in the log instead of disappearing
+- The window's remembered place is now written atomically, so a power cut cannot tear it
+- Clicking a tag with punctuation now filters by it instead of matching nothing
+- A launch argument is checked before it touches the disk
+- The app manifest is now covered by a test, so a dropped long-path or DPI setting cannot ship silently
+
 ## [2.0.4] - 2026-12-13
 
 ### Added

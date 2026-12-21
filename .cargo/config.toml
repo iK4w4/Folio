@@ -3,3 +3,10 @@
 # default target is.
 [build]
 target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+# The C runtime travels inside the exe. Without this a portable Folio
+# depends on VCRUNTIME140.dll and the api-ms-win-crt-* set, which a clean
+# Windows without the VC redistributable may not have — the exe then
+# does not start at all, with no Folio window to explain why.
+rustflags = ["-C", "target-feature=+crt-static"]

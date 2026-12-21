@@ -6,7 +6,10 @@
 //! share a kind (typing never merges with deletion), land adjacent to
 //! the previous step's region, and arrive within 700 ms; a newline or
 //! a >50-character edit always starts a fresh step, and callers can
-//! force one (Tab, cut/paste, formatting, Enter continuation).
+//! force one (Tab, cut/paste, formatting, Enter continuation). A
+//! burst is also bounded as a whole — two seconds from its first
+//! edit, or 100 characters merged — so steady typing without a
+//! pause or a newline cannot become one giant undo step.
 //!
 //! Units: 1.1.0 counted UTF-16 code units; 2.0.0 counts Unicode
 //! scalar values for the caps and the 50-character rule, while caret
@@ -40,6 +43,10 @@ struct Step {
 }
 
 const BURST_THRESHOLD_MS: f64 = 700.0;
+/// Longest a coalesced burst may run from its first edit.
+const MAX_BURST_MS: f64 = 2_000.0;
+/// Most characters one coalesced step may merge.
+const MAX_BURST_CHARS: usize = 100;
 const MAX_STORED_CHARS: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 500;
 
@@ -114,6 +121,9 @@ pub struct History {
     present: String,
     last_kind: Option<Kind>,
     last_record_ms: f64,
+    /// When the current coalescing burst started, so its total
+    /// duration can be bounded, not just the gap between edits.
+    burst_start_ms: f64,
 }
 
 impl History {
@@ -124,6 +134,7 @@ impl History {
             present: text.to_string(),
             last_kind: None,
             last_record_ms: 0.0,
+            burst_start_ms: 0.0,
         }
     }
 
@@ -134,6 +145,7 @@ impl History {
         self.present = text.to_string();
         self.last_kind = None;
         self.last_record_ms = 0.0;
+        self.burst_start_ms = 0.0;
     }
 
     /// The content the history currently tracks.
@@ -219,12 +231,22 @@ impl History {
             start <= last.start + last.inserted.chars().count()
                 && start + removed.chars().count() >= last.start
         });
+        // The merged step's size if this edit joins the burst:
+        // what the last step already holds plus this edit.
+        let merged_chars = self.steps.last().map_or(0, |last| {
+            last.inserted.chars().count()
+                + last.removed.chars().count()
+                + inserted.chars().count()
+                + removed.chars().count()
+        });
         let can_coalesce = !force
             && !self.steps.is_empty()
             && self.redo_steps.is_empty()
             && self.last_kind == Some(kind)
             && kind != Kind::Other
             && now_ms - self.last_record_ms < BURST_THRESHOLD_MS
+            && now_ms - self.burst_start_ms < MAX_BURST_MS
+            && merged_chars <= MAX_BURST_CHARS
             && !involves_newline
             && !paste_like
             && adjacent;
@@ -271,6 +293,9 @@ impl History {
         // nothing before it, and nothing after it merges into it.
         self.last_kind = if force { None } else { Some(kind) };
         self.last_record_ms = now_ms;
+        if !can_coalesce {
+            self.burst_start_ms = now_ms;
+        }
     }
 
     /// Undo one step: the restored text and the caret before it.
@@ -294,6 +319,7 @@ impl History {
         // The next record must never merge across an undo.
         self.last_kind = None;
         self.last_record_ms = 0.0;
+        self.burst_start_ms = 0.0;
         Some((self.present.clone(), anchor, cursor))
     }
 
@@ -317,6 +343,7 @@ impl History {
         self.steps.push(step);
         self.last_kind = None;
         self.last_record_ms = 0.0;
+        self.burst_start_ms = 0.0;
         Some((self.present.clone(), anchor, cursor))
     }
 
@@ -602,5 +629,54 @@ mod caret_unit_tests {
         assert_eq!(caret, 16);
         let (_, caret) = h.redo().unwrap();
         assert_eq!(caret, 17);
+    }
+}
+
+#[cfg(test)]
+mod lane_b_tests {
+    use super::*;
+
+    #[test]
+    fn steady_typing_is_bounded_by_burst_duration() {
+        // 200 chars at 600 ms gaps, no newline: used to be one
+        // step, one Ctrl+Z back to empty.
+        let mut h = History::new("", 0);
+        let mut text = String::new();
+        for i in 0..200 {
+            text.push('a');
+            h.record_at(&text, i, i + 1, Kind::Type, false, i as f64 * 600.0);
+        }
+        let mut steps = 0;
+        while h.undo().is_some() {
+            steps += 1;
+        }
+        assert!(steps > 10, "steps: {steps}");
+    }
+
+    #[test]
+    fn fast_typing_is_bounded_by_merged_size() {
+        // 300 chars inside the burst window: the 100-char cap
+        // splits it even though no pause ever happens.
+        let mut h = History::new("", 0);
+        let mut text = String::new();
+        for i in 0..300 {
+            text.push('a');
+            h.record_at(&text, i, i + 1, Kind::Type, false, i as f64 * 5.0);
+        }
+        let (after_one_undo, _) = h.undo().expect("undo");
+        assert!(
+            after_one_undo.chars().count() >= 200,
+            "one undo ate {} chars",
+            300 - after_one_undo.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_short_burst_still_coalesces() {
+        let mut h = History::new("", 0);
+        h.record_at("hello", 0, 5, Kind::Type, false, 0.0);
+        h.record_at("hello world", 5, 11, Kind::Type, false, 100.0);
+        assert_eq!(h.undo(), Some((String::new(), 0)));
+        assert!(!h.can_undo());
     }
 }
