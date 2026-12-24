@@ -578,7 +578,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lane_b_tests {
+mod extra_tests {
     use super::*;
 
     fn entered(text: &str, caret: usize) -> (String, usize) {

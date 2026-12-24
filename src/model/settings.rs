@@ -181,6 +181,217 @@ impl Settings {
     }
 }
 
+/// One appearance preset: a named bundle of existing settings.
+/// Applying one changes only these fields; every other setting
+/// (spell check, view mode, unknown keys) is left exactly as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub theme: &'static str,
+    pub palette: &'static str,
+    pub zoom: i32,
+    pub glassiness: i32,
+    pub editor_font_family: &'static str,
+    pub editor_font_size: i32,
+    pub line_numbers: bool,
+    pub ui_bold: bool,
+}
+
+impl Preset {
+    /// Write this bundle into `settings`, nothing else.
+    pub fn apply(&self, settings: &mut Settings) {
+        settings.theme = self.theme.to_string();
+        settings.palette = self.palette.to_string();
+        settings.zoom = self.zoom;
+        settings.glassiness = self.glassiness;
+        settings.editor_font_family = self.editor_font_family.to_string();
+        settings.editor_font_size = self.editor_font_size;
+        settings.line_numbers = self.line_numbers;
+        settings.ui_bold = self.ui_bold;
+    }
+
+    /// Every bundled field in `settings` already equals this preset.
+    pub fn matches(&self, settings: &Settings) -> bool {
+        settings.theme == self.theme
+            && settings.palette == self.palette
+            && settings.zoom == self.zoom
+            && settings.glassiness == self.glassiness
+            && settings.editor_font_family == self.editor_font_family
+            && settings.editor_font_size == self.editor_font_size
+            && settings.line_numbers == self.line_numbers
+            && settings.ui_bold == self.ui_bold
+    }
+}
+
+/// The twelve presets, in Preferences order. Defaults is the factory
+/// bundle, field for field.
+pub const PRESETS: [Preset; 12] = [
+    Preset {
+        id: "focus",
+        name: "Focus",
+        description: "True-black, low glare for long writing",
+        theme: "dark",
+        palette: "graphite",
+        zoom: 100,
+        glassiness: 25,
+        editor_font_family: "system",
+        editor_font_size: 15,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "emerald",
+        name: "Emerald",
+        description: "True-black with a green glow",
+        theme: "dark",
+        palette: "emerald",
+        zoom: 100,
+        glassiness: 85,
+        editor_font_family: "system",
+        editor_font_size: 15,
+        line_numbers: false,
+        ui_bold: true,
+    },
+    Preset {
+        id: "reading",
+        name: "Reading",
+        description: "Light paper, serif, larger text",
+        theme: "light",
+        palette: "mist",
+        zoom: 110,
+        glassiness: 40,
+        editor_font_family: "serif",
+        editor_font_size: 17,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "present",
+        name: "Present",
+        description: "Big text for sharing your screen",
+        theme: "dark",
+        palette: "royal",
+        zoom: 140,
+        glassiness: 70,
+        editor_font_family: "system",
+        editor_font_size: 20,
+        line_numbers: false,
+        ui_bold: true,
+    },
+    Preset {
+        id: "code",
+        name: "Code",
+        description: "Mono font, line numbers for code notes",
+        theme: "dark",
+        palette: "lagoon",
+        zoom: 100,
+        glassiness: 50,
+        editor_font_family: "mono",
+        editor_font_size: 13,
+        line_numbers: true,
+        ui_bold: false,
+    },
+    Preset {
+        id: "terminal",
+        name: "Terminal",
+        description: "Mono green on black, solid panels",
+        theme: "dark",
+        palette: "emerald",
+        zoom: 100,
+        glassiness: 0,
+        editor_font_family: "mono",
+        editor_font_size: 13,
+        line_numbers: true,
+        ui_bold: false,
+    },
+    Preset {
+        id: "compact",
+        name: "Compact",
+        description: "Smallest text, most notes on a small screen",
+        theme: "dark",
+        palette: "tangerine",
+        zoom: 90,
+        glassiness: 70,
+        editor_font_family: "system",
+        editor_font_size: 12,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "large-print",
+        name: "Large print",
+        description: "Big light text for low vision or tired eyes",
+        theme: "light",
+        palette: "royal",
+        zoom: 150,
+        glassiness: 30,
+        editor_font_family: "system",
+        editor_font_size: 22,
+        line_numbers: false,
+        ui_bold: true,
+    },
+    Preset {
+        id: "sunset",
+        name: "Sunset",
+        description: "Warm amber evening, serif text",
+        theme: "dark",
+        palette: "ember",
+        zoom: 105,
+        glassiness: 80,
+        editor_font_family: "serif",
+        editor_font_size: 16,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "ocean",
+        name: "Ocean",
+        description: "Calm light blue for daytime",
+        theme: "light",
+        palette: "lagoon",
+        zoom: 105,
+        glassiness: 60,
+        editor_font_family: "system",
+        editor_font_size: 15,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "paper",
+        name: "Paper",
+        description: "Warm paper, serif, low glass",
+        theme: "light",
+        palette: "bronze",
+        zoom: 110,
+        glassiness: 20,
+        editor_font_family: "serif",
+        editor_font_size: 16,
+        line_numbers: false,
+        ui_bold: false,
+    },
+    Preset {
+        id: "defaults",
+        name: "Defaults",
+        description: "Back to the factory look",
+        theme: "dark",
+        palette: "tangerine",
+        zoom: 100,
+        glassiness: 70,
+        editor_font_family: "system",
+        editor_font_size: 14,
+        line_numbers: false,
+        ui_bold: false,
+    },
+];
+
+/// The preset the current settings exactly match, if any. No match
+/// means the look is custom: a preset was tweaked, or never applied.
+pub fn active_preset(settings: &Settings) -> Option<&'static Preset> {
+    PRESETS.iter().find(|preset| preset.matches(settings))
+}
+
 /// A non-negative whole number, as 1.1.0's unsigned fields required:
 /// a negative or fractional value refuses the whole file.
 fn whole_number(value: &Value) -> Option<i32> {
@@ -281,5 +492,69 @@ mod default_palette_tests {
             Settings::from_json(&Settings::default().to_json()),
             Some(Settings::default())
         );
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn every_preset_applies_and_then_matches() {
+        for preset in PRESETS {
+            let mut settings = Settings::default();
+            preset.apply(&mut settings);
+            assert_eq!(active_preset(&settings).map(|p| p.id), Some(preset.id));
+            let mut check = settings.clone();
+            check.sanitize();
+            assert_eq!(check, settings, "{} stays inside allowed ranges", preset.id);
+        }
+    }
+
+    #[test]
+    fn defaults_preset_is_the_factory_bundle() {
+        let mut settings = Settings {
+            theme: "light".into(),
+            palette: "forest".into(),
+            zoom: 140,
+            glassiness: 5,
+            editor_font_family: "mono".into(),
+            editor_font_size: 24,
+            line_numbers: true,
+            ui_bold: true,
+            ..Settings::default()
+        };
+        PRESETS
+            .iter()
+            .find(|p| p.id == "defaults")
+            .unwrap()
+            .apply(&mut settings);
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn tweaking_after_applying_reads_as_custom() {
+        let mut settings = Settings::default();
+        PRESETS[0].apply(&mut settings);
+        settings.zoom += 5;
+        assert_eq!(active_preset(&settings), None);
+    }
+
+    #[test]
+    fn applying_preserves_unrelated_settings() {
+        let mut settings = Settings {
+            spell_check: false,
+            view_mode: "split".into(),
+            version: 999,
+            extra_keys: vec![("futureKey".into(), "true".into())],
+            ..Settings::default()
+        };
+        for preset in PRESETS {
+            preset.apply(&mut settings);
+            assert!(!settings.spell_check);
+            assert_eq!(settings.view_mode, "split");
+            assert_eq!(settings.version, 999);
+            assert_eq!(settings.extra_keys.len(), 1);
+        }
     }
 }

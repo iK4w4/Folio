@@ -633,7 +633,7 @@ mod caret_unit_tests {
 }
 
 #[cfg(test)]
-mod lane_b_tests {
+mod extra_tests {
     use super::*;
 
     #[test]

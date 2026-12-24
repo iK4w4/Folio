@@ -2770,7 +2770,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lane_b_tests {
+mod extra_tests {
     use super::*;
 
     fn run(text: &str, anchor: usize, caret: usize, cmd: Command) -> (String, usize, usize) {

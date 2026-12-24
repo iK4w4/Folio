@@ -37,8 +37,8 @@ pub fn is_spoofing_char(c: char) -> bool {
         | '\u{feff}')
 }
 
-/// The sixteen palette ids, in 1.1.0's order.
-pub const PALETTE_IDS: [&str; 16] = [
+/// The seventeen palette ids: 1.1.0's sixteen in order, then Emerald.
+pub const PALETTE_IDS: [&str; 17] = [
     "forest",
     "ember",
     "sage",
@@ -55,6 +55,7 @@ pub const PALETTE_IDS: [&str; 16] = [
     "tangerine",
     "amethyst",
     "rose",
+    "emerald",
 ];
 
 /// The identity key for a name: composed (NFC) and lowercased, so

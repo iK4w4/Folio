@@ -617,7 +617,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lane_a_tests {
+mod extra_tests {
     use super::*;
     use crate::model::scratch::Scratch;
 

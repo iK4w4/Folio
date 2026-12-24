@@ -2731,7 +2731,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lane_b_tests {
+mod extra_tests {
     use super::*;
 
     fn roles<'a>(code: &'a str, lang: &str) -> Vec<(&'a str, Role)> {

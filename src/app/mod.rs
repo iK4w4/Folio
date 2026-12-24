@@ -2145,6 +2145,18 @@ impl App {
         let h = size.height as f32 / k;
         let edge = 6.0;
         let maximized = window::is_maximized(window);
+        // Caption buttons win over the resize edges: the close
+        // button meets the window's top-right corner, and a flick
+        // into that corner must close, not start a resize. The
+        // 6-point edge zones used to steal exactly that corner.
+        if p.y < render::TITLE_H * self.zoom()
+            && matches!(
+                self.hits.at(p),
+                Some(Hit::Close) | Some(Hit::Maximize) | Some(Hit::Minimize)
+            )
+        {
+            return Some(LRESULT(HTCLIENT as isize));
+        }
         if !maximized {
             let (left, right, top, bottom) = resize_edges(p.x, p.y, w, h, edge);
             let code = match (left, right, top, bottom) {
@@ -2526,6 +2538,18 @@ impl App {
             self.ask_frame();
             return;
         }
+        // Caption buttons are never modal: Close, Minimize and
+        // Maximize work with a dialog or menu open, as Windows' own
+        // caption does. Swallowing them left a window whose X did
+        // nothing while Preferences was open.
+        if matches!(
+            press_hit(self.hits.at(self.mouse)),
+            Some(Hit::Close) | Some(Hit::Maximize) | Some(Hit::Minimize)
+        ) {
+            self.down_hit = press_hit(self.hits.at(self.mouse));
+            self.ask_frame();
+            return;
+        }
         // Menu layer: its scrollbar lanes first, then its items; a press
         // anywhere else closes it (handled by the hit match below).
         if self.state.menu.is_some() && self.try_scroll_drag(self.mouse) {
@@ -2652,7 +2676,11 @@ impl App {
             }
         }
         if !self.dragging
-            && self.state.dialog.is_none()
+            && (self.state.dialog.is_none()
+                || matches!(
+                    self.down_hit,
+                    Some(Hit::Close) | Some(Hit::Maximize) | Some(Hit::Minimize)
+                ))
             && let Some(pressed) = self.down_hit.clone()
             && acts_on_release(&pressed)
             && press_hit(self.hits.at(self.mouse)).as_ref() == Some(&pressed)
@@ -4594,6 +4622,13 @@ impl App {
             // A text field act only takes keyboard focus (set by the
             // press or by Tab); there is nothing to activate.
             DlgAct::Field => {}
+            DlgAct::Preset(index) => {
+                if let Some(preset) = crate::model::settings::PRESETS.get(index) {
+                    preset.apply(&mut self.state.settings);
+                    self.cache.lines.clear();
+                    self.mark_settings_dirty();
+                }
+            }
             DlgAct::Palette(id) => {
                 self.state.settings.palette = id.to_string();
                 self.mark_settings_dirty();
@@ -5907,6 +5942,7 @@ impl App {
             DlgAct::Palette(_) => Some(1),
             DlgAct::Mode(_) => Some(2),
             DlgAct::EditorFont(_) => Some(3),
+            DlgAct::Preset(_) => Some(4),
             _ => None,
         }
     }

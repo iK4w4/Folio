@@ -127,8 +127,8 @@ impl Scroll {
         }
     }
     /// Thumb rect inside a lane at the viewport's right edge. The thumb
-    /// is 5 points wide in a 12-point lane at zoom 1 and scales with the
-    /// lane the caller passes (`12 * zoom`): a fixed 5 left it skinny
+    /// is 7 points wide in a 12-point lane at zoom 1 and scales with the
+    /// lane the caller passes (`12 * zoom`): a fixed width left it skinny
     /// and off-centre-looking at zoom 150 and fat at zoom 90.
     pub fn thumb(&self, lane: f32, min_thumb: f32) -> Rect {
         let track_h = self.viewport.height;
@@ -143,7 +143,7 @@ impl Scroll {
         let travel = track_h - thumb_h;
         let y = self.viewport.top() + travel * (self.offset / self.max_offset());
         let lane = lane.max(0.0);
-        let thumb_w = (lane * 5.0 / space::SCROLL_LANE).min(lane);
+        let thumb_w = (lane * 7.0 / space::SCROLL_LANE).min(lane);
         Rect::new(
             self.viewport.right() - lane + (lane - thumb_w) / 2.0,
             y,
@@ -1092,7 +1092,7 @@ mod tests {
                 let s = Scroll::new(viewport, 1000.0 * zoom, offset);
                 let thumb = s.thumb(lane, 30.0 * zoom);
                 assert!(
-                    (thumb.width - 5.0 * zoom).abs() < 0.001,
+                    (thumb.width - 7.0 * zoom).abs() < 0.001,
                     "thumb {} at z{zoom}",
                     thumb.width
                 );
@@ -1104,6 +1104,13 @@ mod tests {
             }
             // Drag mapping is the inverse of thumb placement at the ends
             // and the middle.
+            // End alignment: at max offset the thumb's bottom is the
+            // viewport's bottom; at zero its top is the top. A huge
+            // content height still gets the minimum thumb.
+            let end = Scroll::new(viewport, 1000.0 * zoom, 800.0 * zoom);
+            assert!((end.thumb(lane, 30.0 * zoom).bottom() - viewport.bottom()).abs() < 0.001);
+            let huge = Scroll::new(viewport, 1_000_000.0 * zoom, 0.0);
+            assert!((huge.thumb(lane, 30.0 * zoom).height - 30.0 * zoom).abs() < 0.001);
             let s = Scroll::new(viewport, 1000.0 * zoom, 0.0);
             let travel = viewport.height - s.thumb(lane, 30.0 * zoom).height;
             assert!((s.drag_offset(0.0, travel / 2.0, 30.0 * zoom) - 400.0 * zoom).abs() < 0.01);

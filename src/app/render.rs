@@ -911,7 +911,7 @@ fn draw_drawer(
     draw.painter.unclip();
     if scroll.scrolls() {
         let thumb = scroll.thumb(lane, draw.z(30.0));
-        let _ = crate::ui::paint::thumb(&mut draw.painter, thumb, color(t.faint.fade(0.45)));
+        draw.scrollbar(viewport, thumb);
         Some(ScrollRegion {
             viewport,
             max: scroll.max_offset(),
@@ -1271,7 +1271,7 @@ fn draw_list(
     draw.painter.unclip();
     if scroll.scrolls() {
         let thumb = scroll.thumb(lane, draw.z(30.0));
-        let _ = crate::ui::paint::thumb(&mut draw.painter, thumb, color(t.faint.fade(0.45)));
+        draw.scrollbar(list, thumb);
         Some(ScrollRegion {
             viewport: list,
             max: scroll.max_offset(),

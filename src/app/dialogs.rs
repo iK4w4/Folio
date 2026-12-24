@@ -15,7 +15,8 @@ use crate::app::draw::{
 };
 use crate::app::render::Hit;
 use crate::app::state::*;
-use crate::model::theme::PALETTES;
+use crate::model::settings::{PRESETS, active_preset};
+use crate::model::theme::{PALETTES, palette};
 use crate::sys::blur::Frost;
 use crate::sys::text::{Family, Font, Weight};
 use crate::ui::geom::{Point, Rect};
@@ -25,7 +26,7 @@ use crate::ui::layout::{
     check_row_geometry, focus_ring, slider_row_geometry, slider_track_from_hit,
     versions_row_geometry,
 };
-use crate::ui::paint::{self, Style};
+use crate::ui::paint::Style;
 
 /// What a dialog control does when clicked. The app stores the last frame's
 /// list beside the hit regions.
@@ -38,6 +39,7 @@ pub enum DlgAct {
     Field,
     Page(usize),
     Palette(&'static str),
+    Preset(usize),
     Mode(bool),
     Toggle(ToggleKind),
     EditorFont(&'static str),
@@ -164,17 +166,8 @@ fn scrollbar(draw: &mut Draw, scroll: &Scroll) {
         return;
     }
     let lane = draw.z(space::SCROLL_LANE);
-    let track = Rect::new(
-        scroll.viewport.right() - lane,
-        scroll.viewport.top(),
-        lane,
-        scroll.viewport.height,
-    );
-    let _ = draw
-        .painter
-        .fill_rounded(track, lane / 2.0, color(draw.theme.text.fade(0.06)));
     let thumb = scroll.thumb(lane, draw.z(MIN_THUMB));
-    let _ = paint::thumb(&mut draw.painter, thumb, color(draw.theme.muted.fade(0.55)));
+    draw.scrollbar(scroll.viewport, thumb);
 }
 
 fn view_of(scroll: &Scroll, submenu: bool) -> ScrollView {
@@ -621,6 +614,137 @@ fn preferences_nav(body_height: f32, zoom: f32) -> (f32, f32) {
     (step, (step - 4.0 * zoom).max(0.0))
 }
 
+/// Preferences section-card padding and the title block inside a
+/// card (18-point label plus the gap under it), logical points.
+const CARD_PAD: f32 = 14.0;
+const CARD_HEAD: f32 = 28.0;
+/// Gap between section cards on a Preferences page.
+const CARD_GAP: f32 = 16.0;
+
+/// One Preferences section card: quiet raised surface, title inside
+/// at the top. Content starts at `y + CARD_PAD + CARD_HEAD`.
+fn pref_card(draw: &mut Draw, x: f32, y: f32, width: f32, height: f32, title: &str) {
+    let t = draw.theme;
+    let rect = Rect::new(x, y, width, height);
+    draw.surface_scaled(
+        rect,
+        &Style::setting_row(
+            color(t.raised.fade(0.55)),
+            color(t.border_strong),
+            color(t.glass_highlight),
+        ),
+    );
+    draw.label(
+        Rect::new(
+            x + draw.z(CARD_PAD),
+            y + draw.z(CARD_PAD),
+            (width - draw.z(CARD_PAD * 2.0)).max(0.0),
+            draw.z(18.0),
+        ),
+        title,
+        draw.font_weight(11.0, Weight::Semibold),
+        t.muted,
+    );
+}
+
+/// A left-aligned action button for the Backup page grids: icon and
+/// label share a left edge across the grid, unlike centred choice
+/// buttons whose labels wander with their length.
+fn action_button(
+    draw: &mut Draw,
+    rect: Rect,
+    clip: Rect,
+    label: &str,
+    icon: Icon,
+    act: DlgAct,
+    acts: &mut Vec<DlgHit>,
+) {
+    let visible = rect.intersect(clip);
+    let h = draw.hover("action", visible, !visible.is_empty());
+    let p = draw.press("action-press", visible, !visible.is_empty());
+    let fg = draw.choice_surface(rect, 0.0, h, p);
+    let pressed = rect.offset(0.0, p * draw.z(0.5));
+    let icon_rect = Rect::new(
+        pressed.left() + draw.z(14.0),
+        pressed.top() + (pressed.height - draw.z(16.0)) / 2.0,
+        draw.z(16.0),
+        draw.z(16.0),
+    );
+    draw.icon(icon, icon_rect, fg);
+    draw.label(
+        Rect::new(
+            icon_rect.right() + draw.z(10.0),
+            pressed.top(),
+            (pressed.right() - icon_rect.right() - draw.z(24.0)).max(0.0),
+            pressed.height,
+        ),
+        label,
+        draw.font_weight(12.0, Weight::Semibold),
+        fg,
+    );
+    push(acts, rect, act, clip);
+}
+
+/// One Preferences nav row: icon plus label, accent-tinted pill and
+/// a left accent bar when chosen. `labelled` is false only in the
+/// narrow top row when a cell cannot hold its word.
+fn pref_nav_row(draw: &mut Draw, row: Rect, name: &str, icon: Icon, chosen: bool, labelled: bool) {
+    let t = draw.theme;
+    let h = draw.hover("pref-nav", row, true);
+    let on = draw.spring(
+        crate::app::motion::key_of("pref-nav-on", name),
+        if chosen { 1.0 } else { 0.0 },
+        crate::app::motion::half::SLIDE,
+    );
+    let fill = blend(t.raised.fade(0.6 * f64::from(h)), t.accent.fade(0.16), on);
+    if fill.a > 0 {
+        let _ = draw.painter.fill_rounded(row, draw.z(10.0), color(fill));
+    }
+    if on > 0.01 {
+        let (ring_rect, ring_radius) = inner_stroke(row, draw.z(10.0), 1.0);
+        let _ = draw.painter.stroke_rounded(
+            ring_rect,
+            ring_radius,
+            1.0,
+            color(t.accent.fade(0.45 * f64::from(on))),
+        );
+        let bar = Rect::new(
+            row.left() + draw.z(4.0),
+            row.top() + draw.z(9.0),
+            draw.z(3.0),
+            (row.height - draw.z(18.0)).max(0.0),
+        );
+        let _ = draw
+            .painter
+            .fill_rounded(bar, draw.z(1.5), color(t.accent.fade(f64::from(on))));
+    }
+    let fg = blend(t.text, t.accent_text, on);
+    let icon_rect = if labelled {
+        Rect::new(
+            row.left() + draw.z(14.0),
+            row.top() + (row.height - draw.z(16.0)) / 2.0,
+            draw.z(16.0),
+            draw.z(16.0),
+        )
+    } else {
+        centred_in(row, draw.z(16.0), draw.z(16.0))
+    };
+    draw.icon(icon, icon_rect, fg);
+    if labelled {
+        draw.label(
+            Rect::new(
+                icon_rect.right() + draw.z(10.0),
+                row.top(),
+                (row.right() - icon_rect.right() - draw.z(20.0)).max(0.0),
+                row.height,
+            ),
+            name,
+            draw.font_weight(12.0, Weight::Semibold),
+            fg,
+        );
+    }
+}
+
 fn preferences(
     draw: &mut Draw,
     state: &State,
@@ -642,59 +766,53 @@ fn preferences(
         Some("Color theme, mode, zoom, glass, editor, and backup"),
         acts,
     );
-    // Category nav pinned left of the body; the page beside it scrolls.
+    // Category nav: a pinned rail beside the page, or a top row of
+    // four when the window is too narrow for a rail plus content.
     let body = bands.body;
-    let nav_w =
-        layout::clamp(body.width * 0.24, draw.z(88.0), draw.z(132.0)).min(body.width.max(0.0));
-    let pages = ["Appearance", "Display", "Editor", "Backup"];
-    let (nav_step, nav_row_h) = preferences_nav(body.height, draw.zoom);
-    let mut nav_y = body.top();
-    for (i, name) in pages.iter().enumerate() {
-        let row = Rect::new(body.left(), nav_y, nav_w, nav_row_h);
-        let chosen = i == page;
-        // Fill, ring and text all ease with one value; the weight stays
-        // put so the label never changes width.
-        let h = draw.hover("pref-nav", row, true);
-        let on = draw.spring(
-            crate::app::motion::key_of("pref-nav-on", i),
-            if chosen { 1.0 } else { 0.0 },
-            crate::app::motion::half::SLIDE,
-        );
-        let fill = t.raised.fade(f64::from((0.6 * h).max(on)));
-        if fill.a > 0 {
-            let _ = draw.painter.fill_rounded(row, draw.z(10.0), color(fill));
-        }
-        if on > 0.01 {
-            let (ring_rect, ring_radius) = inner_stroke(row, draw.z(10.0), 1.0);
-            let _ = draw.painter.stroke_rounded(
-                ring_rect,
-                ring_radius,
-                1.0,
-                color(t.accent.fade(0.40 * f64::from(on))),
+    let pages = [
+        ("Appearance", Icon::Palette),
+        ("Display", Icon::Eye),
+        ("Editor", Icon::Type),
+        ("Backup", Icon::HardDrive),
+    ];
+    let narrow = body.width < draw.z(540.0);
+    let page_view = if narrow {
+        let nav_h = draw.z(38.0).min(body.height.max(0.0));
+        let cell_w = ((body.width - draw.z(24.0)) / 4.0).max(0.0);
+        for (i, (name, icon)) in pages.iter().enumerate() {
+            let row = Rect::new(
+                body.left() + i as f32 * (cell_w + draw.z(8.0)),
+                body.top(),
+                cell_w,
+                nav_h,
             );
+            pref_nav_row(draw, row, name, *icon, i == page, cell_w >= draw.z(96.0));
+            push(acts, row, DlgAct::Page(i), rect);
         }
-        let fg = blend(t.text, t.accent_text, on);
-        let font = draw.font_weight(12.0, Weight::Semibold);
-        draw.label(
-            Rect::new(
-                row.left() + draw.z(14.0),
-                row.top(),
-                (row.width - draw.z(20.0)).max(0.0),
-                row.height,
-            ),
-            name,
-            font,
-            fg,
-        );
-        push(acts, row, DlgAct::Page(i), rect);
-        nav_y += nav_step;
-    }
-    let page_view = Rect::new(
-        body.left() + nav_w + draw.z(24.0),
-        body.top(),
-        (body.width - nav_w - draw.z(24.0)).max(0.0),
-        body.height,
-    );
+        Rect::new(
+            body.left(),
+            body.top() + nav_h + draw.z(12.0),
+            body.width,
+            (body.height - nav_h - draw.z(12.0)).max(0.0),
+        )
+    } else {
+        let nav_w =
+            layout::clamp(body.width * 0.24, draw.z(120.0), draw.z(156.0)).min(body.width.max(0.0));
+        let (nav_step, nav_row_h) = preferences_nav(body.height, draw.zoom);
+        let mut nav_y = body.top();
+        for (i, (name, icon)) in pages.iter().enumerate() {
+            let row = Rect::new(body.left(), nav_y, nav_w, nav_row_h);
+            pref_nav_row(draw, row, name, *icon, i == page, true);
+            push(acts, row, DlgAct::Page(i), rect);
+            nav_y += nav_step;
+        }
+        Rect::new(
+            body.left() + nav_w + draw.z(20.0),
+            body.top(),
+            (body.width - nav_w - draw.z(20.0)).max(0.0),
+            body.height,
+        )
+    };
     // Two passes: full width first; if the page is taller than the
     // viewport, the scrollbar lane comes out of the content width.
     let lane = draw.z(space::SCROLL_LANE);
@@ -715,7 +833,20 @@ fn preferences(
     }
     draw.painter.unclip();
     scrollbar(draw, &scroll);
-    // Done pinned in the footer, clear of the scrolling page.
+    // Done pinned in the footer, clear of the scrolling page. The
+    // hint says why there is no Save button: every change applies
+    // and saves as it is made.
+    draw.label(
+        Rect::new(
+            bands.footer.left(),
+            bands.footer.top(),
+            (bands.footer.width - draw.z(112.0)).max(0.0),
+            bands.footer.height,
+        ),
+        "Changes apply and save right away.",
+        draw.font(11.0),
+        t.muted,
+    );
     let done = Rect::new(
         bands.footer.right() - draw.z(96.0),
         bands.footer.top(),
@@ -738,7 +869,8 @@ struct PrefPlan {
     grid2: Option<layout::Grid>,
 }
 
-const APPEARANCE_INTRO: &str = "Folio's sixteen palettes. Pick one — it colors the whole app, and it is saved with your other settings.";
+const APPEARANCE_INTRO: &str = "Seventeen palettes. Pick one — it colors the whole app.";
+const PRESETS_INTRO: &str = "One tap sets palette, mode, zoom, glass and editor together. Tweak anything after and the look is Custom.";
 const ZOOM_NOTE: &str = "Bigger text and controls across the whole app.";
 const GLASS_NOTE: &str =
     "How frosted the glass panels look. The preview updates live across the whole app.";
@@ -747,39 +879,35 @@ const BACKUP_TEXT: &str = "Folio keeps a copy of every note in one file, All Not
 fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
     let zoom = draw.zoom;
     let z = |v: f32| v * zoom;
+    // Content inside a card is narrower than the page by its pads.
+    let inner = (width - z(CARD_PAD * 2.0)).max(0.0);
+    let card = |content: f32| z(CARD_PAD + CARD_HEAD) + content + z(CARD_PAD);
     match page {
         0 => {
-            let intro = para_h(draw, APPEARANCE_INTRO, width);
-            let grid = layout::grid(width, PALETTES.len(), z(118.0), z(48.0), z(8.0));
-            let mode = layout::grid(width, 2, z(140.0), z(38.0), z(8.0));
-            let total = z(SECTION_H)
-                + intro
-                + z(12.0)
-                + grid.content_h
-                + z(24.0)
-                + z(SECTION_H)
-                + mode.content_h;
+            let presets_intro = para_h(draw, PRESETS_INTRO, inner);
+            let presets = layout::grid(inner, PRESETS.len(), z(148.0), z(68.0), z(8.0));
+            let intro = para_h(draw, APPEARANCE_INTRO, inner);
+            let grid = layout::grid(inner, PALETTES.len(), z(104.0), z(46.0), z(8.0));
+            let total = card(presets_intro + z(12.0) + presets.content_h)
+                + z(CARD_GAP)
+                + card(intro + z(12.0) + grid.content_h)
+                + z(CARD_GAP)
+                + card(z(40.0));
             PrefPlan {
                 total,
-                paras: vec![intro],
-                grid: Some(grid),
-                grid2: Some(mode),
+                paras: vec![presets_intro, intro],
+                grid: Some(presets),
+                grid2: Some(grid),
             }
         }
         1 => {
-            let zoom_note = para_h(draw, ZOOM_NOTE, width);
-            let glass_note = para_h(draw, GLASS_NOTE, width);
-            let total = z(SECTION_H)
-                + z(66.0)
-                + z(8.0)
-                + zoom_note
-                + z(16.0)
-                + z(66.0)
-                + z(8.0)
-                + glass_note
-                + z(24.0)
-                + z(SECTION_H)
-                + z(52.0);
+            let zoom_note = para_h(draw, ZOOM_NOTE, inner);
+            let glass_note = para_h(draw, GLASS_NOTE, inner);
+            let total =
+                card(z(66.0) + z(8.0) + zoom_note + z(16.0) + z(66.0) + z(8.0) + glass_note)
+                    + z(CARD_GAP)
+                    + z(SECTION_H)
+                    + z(52.0);
             PrefPlan {
                 total,
                 paras: vec![zoom_note, glass_note],
@@ -788,15 +916,11 @@ fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
             }
         }
         2 => {
-            let fonts = layout::grid(width, 3, z(96.0), z(48.0), z(8.0));
-            let total = z(SECTION_H)
-                + z(66.0)
-                + z(24.0)
-                + z(SECTION_H)
-                + fonts.content_h
-                + z(12.0)
-                + z(60.0)
-                + z(24.0)
+            let fonts = layout::grid(inner, 3, z(96.0), z(44.0), z(8.0));
+            let total = card(z(66.0))
+                + z(CARD_GAP)
+                + card(fonts.content_h + z(12.0) + z(56.0))
+                + z(CARD_GAP)
                 + z(SECTION_H)
                 + z(52.0)
                 + z(8.0)
@@ -809,24 +933,19 @@ fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
             }
         }
         _ => {
-            let text = para_h(draw, BACKUP_TEXT, width);
-            let total = z(SECTION_H)
-                + text
-                + z(16.0)
-                + z(44.0) * 6.0
-                + z(8.0) * 5.0
-                + z(24.0)
-                + z(SECTION_H)
-                + z(44.0) * 3.0
-                + z(8.0) * 2.0
-                + z(24.0)
-                + z(SECTION_H)
+            let text = para_h(draw, BACKUP_TEXT, inner);
+            let actions = layout::grid(inner, 6, z(190.0), z(40.0), z(8.0));
+            let settings = layout::grid(inner, 3, z(150.0), z(40.0), z(8.0));
+            let total = card(text + z(14.0) + actions.content_h)
+                + z(CARD_GAP)
+                + card(settings.content_h)
+                + z(CARD_GAP)
                 + z(44.0);
             PrefPlan {
                 total,
                 paras: vec![text],
-                grid: None,
-                grid2: None,
+                grid: Some(actions),
+                grid2: Some(settings),
             }
         }
     }
@@ -843,22 +962,138 @@ fn pref_appearance(
 ) {
     let t = draw.theme;
     let x = view.left();
-    let mut y = y;
-    section(draw, x, y, width, "COLOR THEME");
-    y += draw.z(SECTION_H);
+    let inner_x = x + draw.z(CARD_PAD);
+    let inner_w = (width - draw.z(CARD_PAD * 2.0)).max(0.0);
+    // Presets first: compact cards, one tap for the whole look.
+    // The card header says which preset is live, or Custom when the
+    // current settings match none of them.
+    let presets_grid = plan.grid.expect("presets grid");
+    let presets_h = draw.z(CARD_PAD + CARD_HEAD)
+        + plan.paras[0]
+        + draw.z(12.0)
+        + presets_grid.content_h
+        + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, presets_h, "PRESETS");
+    let active = active_preset(&state.settings);
+    let status = match active {
+        Some(preset) => preset.name,
+        None => "Custom",
+    };
+    let status_font = draw.font_weight(11.0, Weight::Semibold);
+    let status_w = draw.measure(status, status_font);
+    draw.label(
+        Rect::new(
+            x + width - draw.z(CARD_PAD) - status_w,
+            y + draw.z(CARD_PAD),
+            status_w,
+            draw.z(18.0),
+        ),
+        status,
+        status_font,
+        t.accent_text,
+    );
+    let mut py = y + draw.z(CARD_PAD + CARD_HEAD);
     draw.paragraph(
-        Rect::new(x, y, width, plan.paras[0]),
+        Rect::new(inner_x, py, inner_w, plan.paras[0]),
+        PRESETS_INTRO,
+        draw.font(11.0),
+        t.muted,
+    );
+    py += plan.paras[0] + draw.z(12.0);
+    for (i, preset) in PRESETS.iter().enumerate() {
+        let cell = presets_grid.cell(inner_x, py, i);
+        let chosen = active.map(|p| p.id) == Some(preset.id);
+        let visible = cell.intersect(view);
+        let hover = draw.hover("preset", visible, !visible.is_empty());
+        let on = draw.spring(
+            crate::app::motion::key_of("preset-on", preset.id),
+            if chosen { 1.0 } else { 0.0 },
+            crate::app::motion::half::SLIDE,
+        );
+        let fill = blend(
+            blend(t.glass_solid, t.glass_solid.mix(t.accent, 0.08), hover),
+            t.raised,
+            on,
+        );
+        draw.surface_scaled(
+            cell,
+            &Style::setting_row(
+                color(fill),
+                color(blend(t.border_strong, t.accent.fade(0.55), on)),
+                color(t.glass_highlight),
+            ),
+        );
+        // Preview swatch: the preset palette's own colours.
+        let bar = Rect::new(
+            cell.left() + draw.z(10.0),
+            cell.top() + draw.z(8.0),
+            (cell.width - draw.z(20.0)).max(0.0),
+            draw.z(8.0),
+        );
+        let slot_w = bar.width / 6.0;
+        for (j, slot) in palette(preset.palette).slots.iter().enumerate() {
+            let seg = Rect::new(
+                bar.left() + j as f32 * slot_w + draw.z(1.0),
+                bar.top(),
+                (slot_w - draw.z(2.0)).max(0.0),
+                bar.height,
+            );
+            let _ = draw.painter.fill_rounded(seg, draw.z(3.0), color(*slot));
+        }
+        draw.label(
+            Rect::new(
+                cell.left() + draw.z(10.0),
+                cell.top() + draw.z(20.0),
+                (cell.width - draw.z(36.0)).max(0.0),
+                draw.z(16.0),
+            ),
+            preset.name,
+            draw.font_weight(12.0, Weight::Semibold),
+            blend(t.text, t.accent_text, on),
+        );
+        if chosen {
+            draw.icon(
+                Icon::Check,
+                Rect::new(
+                    cell.right() - draw.z(26.0),
+                    cell.top() + draw.z(20.0),
+                    draw.z(16.0),
+                    draw.z(16.0),
+                ),
+                t.accent_text,
+            );
+        }
+        draw.paragraph(
+            Rect::new(
+                cell.left() + draw.z(10.0),
+                cell.top() + draw.z(38.0),
+                (cell.width - draw.z(20.0)).max(0.0),
+                draw.z(26.0),
+            ),
+            preset.description,
+            draw.font(10.0),
+            t.muted,
+        );
+        push(acts, cell, DlgAct::Preset(i), view);
+    }
+    let y = y + presets_h + draw.z(CARD_GAP);
+    let grid = plan.grid2.expect("appearance grid");
+    let card_h = draw.z(CARD_PAD + CARD_HEAD)
+        + plan.paras[1]
+        + draw.z(12.0)
+        + grid.content_h
+        + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, card_h, "COLOR THEME");
+    let mut cy = y + draw.z(CARD_PAD + CARD_HEAD);
+    draw.paragraph(
+        Rect::new(inner_x, cy, inner_w, plan.paras[1]),
         APPEARANCE_INTRO,
         draw.font(11.0),
         t.muted,
     );
-    y += plan.paras[0] + draw.z(12.0);
-    // The grid solves its columns from the page width: four across at
-    // the standard size, fewer when narrow, scrolling when short. It
-    // can never outgrow the page the way the fixed two columns did.
-    let grid = plan.grid.expect("appearance grid");
+    cy += plan.paras[1] + draw.z(12.0);
     for (i, palette) in PALETTES.iter().enumerate() {
-        let cell = grid.cell(x, y, i);
+        let cell = grid.cell(inner_x, cy, i);
         let chosen = state.settings.palette == palette.id;
         let visible = cell.intersect(view);
         let hover = draw.hover("palette", visible, !visible.is_empty());
@@ -880,7 +1115,6 @@ fn pref_appearance(
                 color(t.glass_highlight),
             ),
         );
-        // Six colour slots as a bar.
         let (bar, name_rect, check_rect) = palette_geometry(cell, draw.zoom);
         let slot_w = bar.width / 6.0;
         for (j, slot) in palette.slots.iter().enumerate() {
@@ -898,13 +1132,26 @@ fn pref_appearance(
         }
         push(acts, cell, DlgAct::Palette(palette.id), view);
     }
-    y += grid.content_h + draw.z(24.0);
-    // Dark/Light is its own section after the grid — never clamped
-    // into it when space runs short; the page scrolls instead.
-    section(draw, x, y, width, "MODE");
-    y += draw.z(SECTION_H);
-    let mode_grid = plan.grid2.expect("mode grid");
+    // Mode as one segmented control in its own card: a track with
+    // the chosen half filled, standard for a two-way choice.
+    let y = y + card_h + draw.z(CARD_GAP);
+    let mode_h = draw.z(CARD_PAD + CARD_HEAD + 40.0 + CARD_PAD);
+    pref_card(draw, x, y, width, mode_h, "MODE");
+    let track = Rect::new(
+        inner_x,
+        y + draw.z(CARD_PAD + CARD_HEAD),
+        inner_w,
+        draw.z(40.0),
+    );
+    let _ = draw
+        .painter
+        .fill_rounded(track, draw.z(12.0), color(t.text.fade(0.08)));
+    let (track_ring, track_radius) = inner_stroke(track, draw.z(12.0), 1.0);
+    let _ = draw
+        .painter
+        .stroke_rounded(track_ring, track_radius, 1.0, color(t.border_strong));
     let dark = state.settings.theme != "light";
+    let half_w = ((track.width - draw.z(8.0)) / 2.0).max(0.0);
     for (i, (label, icon, is_dark)) in [
         ("Dark (Default)", Icon::Moon, true),
         ("Light", Icon::Sun, false),
@@ -912,18 +1159,31 @@ fn pref_appearance(
     .into_iter()
     .enumerate()
     {
-        let cell = mode_grid.cell(x, y, i);
-        choice_button(
-            draw,
-            cell,
-            view,
-            label,
-            draw.font_weight(12.0, Weight::Semibold),
-            Some(icon),
-            dark == is_dark,
-            DlgAct::Mode(is_dark),
-            acts,
+        let seg = Rect::new(
+            track.left() + draw.z(4.0) + i as f32 * half_w,
+            track.top() + draw.z(4.0),
+            half_w,
+            draw.z(32.0),
         );
+        let chosen = dark == is_dark;
+        let visible = seg.intersect(view);
+        let h = draw.hover("mode-seg", visible, !visible.is_empty());
+        let on = draw.spring(
+            crate::app::motion::key_of("mode-on", label),
+            if chosen { 1.0 } else { 0.0 },
+            crate::app::motion::half::SLIDE,
+        );
+        let fill = blend(t.raised.fade(0.5 * f64::from(h)), t.accent, on);
+        if fill.a > 0 {
+            let _ = draw.painter.fill_rounded(seg, draw.z(9.0), color(fill));
+        }
+        let fg = blend(t.text, t.on_accent, on);
+        let font = draw.font_weight(12.0, Weight::Semibold);
+        let text_w = draw.measure(label, font);
+        let (icon_rect, label_rect) = icon_label_group(seg, draw.z(16.0), draw.z(8.0), text_w);
+        draw.icon(icon, icon_rect, fg);
+        draw.label(label_rect, label, font, fg);
+        push(acts, seg, DlgAct::Mode(is_dark), view);
     }
 }
 
@@ -938,65 +1198,70 @@ fn pref_display(
 ) {
     let s = &state.settings;
     let x = view.left();
-    let mut y = y;
-    section(draw, x, y, width, "SIZE AND GLASS");
-    y += draw.z(SECTION_H);
-    y += slider_row(
+    let inner_x = x + draw.z(CARD_PAD);
+    let inner_w = (width - draw.z(CARD_PAD * 2.0)).max(0.0);
+    let card_h = draw.z(CARD_PAD + CARD_HEAD + 66.0 + 8.0)
+        + plan.paras[0]
+        + draw.z(16.0 + 66.0 + 8.0)
+        + plan.paras[1]
+        + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, card_h, "SIZE AND GLASS");
+    let mut cy = y + draw.z(CARD_PAD + CARD_HEAD);
+    cy += slider_row(
         draw,
-        x,
-        y,
-        width,
+        inner_x,
+        cy,
+        inner_w,
         view,
         "Interface Zoom",
         &format!("{}%", s.zoom),
-        slider_at(draw, x, y, width, 90.0, 150.0),
+        slider_at(draw, inner_x, cy, inner_w, 90.0, 150.0),
         s.zoom as f32,
         ("90% (Compact)", "150% (Comfortable)"),
         DlgAct::SliderZoom,
         acts,
     );
-    y += draw.z(8.0);
+    cy += draw.z(8.0);
     draw.paragraph(
-        Rect::new(x, y, width, plan.paras[0]),
+        Rect::new(inner_x, cy, inner_w, plan.paras[0]),
         ZOOM_NOTE,
         draw.font(11.0),
         draw.theme.muted,
     );
-    y += plan.paras[0] + draw.z(16.0);
+    cy += plan.paras[0] + draw.z(16.0);
     let word = match s.glassiness {
         0..=20 => "Solid",
         21..=55 => "Soft frost",
         56..=85 => "Frosted",
         _ => "Full frost",
     };
-    y += slider_row(
+    cy += slider_row(
         draw,
-        x,
-        y,
-        width,
+        inner_x,
+        cy,
+        inner_w,
         view,
         "Glassiness",
         &format!("{}% · {}", s.glassiness, word),
-        slider_at(draw, x, y, width, 0.0, 100.0),
+        slider_at(draw, inner_x, cy, inner_w, 0.0, 100.0),
         s.glassiness as f32,
         ("0% (Solid)", "100% (Full frost)"),
         DlgAct::SliderGlass,
         acts,
     );
-    y += draw.z(8.0);
+    cy += draw.z(8.0);
     draw.paragraph(
-        Rect::new(x, y, width, plan.paras[1]),
+        Rect::new(inner_x, cy, inner_w, plan.paras[1]),
         GLASS_NOTE,
         draw.font(11.0),
         draw.theme.muted,
     );
-    y += plan.paras[1] + draw.z(24.0);
+    let y = y + card_h + draw.z(CARD_GAP);
     section(draw, x, y, width, "INTERFACE TEXT");
-    y += draw.z(SECTION_H);
     check_row(
         draw,
         x,
-        y,
+        y + draw.z(SECTION_H),
         width,
         view,
         "Bold interface text",
@@ -1018,27 +1283,36 @@ fn pref_editor(
 ) {
     let s = &state.settings;
     let x = view.left();
-    let mut y = y;
-    section(draw, x, y, width, "TEXT SIZE");
-    y += draw.z(SECTION_H);
-    y += slider_row(
+    let inner_x = x + draw.z(CARD_PAD);
+    let inner_w = (width - draw.z(CARD_PAD * 2.0)).max(0.0);
+    let size_h = draw.z(CARD_PAD + CARD_HEAD + 66.0 + CARD_PAD);
+    pref_card(draw, x, y, width, size_h, "TEXT SIZE");
+    slider_row(
         draw,
-        x,
-        y,
-        width,
+        inner_x,
+        y + draw.z(CARD_PAD + CARD_HEAD),
+        inner_w,
         view,
         "Editor text size",
         &format!("{}px", s.editor_font_size),
-        slider_at(draw, x, y, width, 12.0, 26.0),
+        slider_at(
+            draw,
+            inner_x,
+            y + draw.z(CARD_PAD + CARD_HEAD),
+            inner_w,
+            12.0,
+            26.0,
+        ),
         s.editor_font_size as f32,
         ("12px", "26px"),
         DlgAct::SliderSize,
         acts,
     );
-    y += draw.z(24.0);
-    section(draw, x, y, width, "FONT");
-    y += draw.z(SECTION_H);
+    let y = y + size_h + draw.z(CARD_GAP);
     let fonts = plan.grid.expect("font grid");
+    let font_h = draw.z(CARD_PAD + CARD_HEAD) + fonts.content_h + draw.z(12.0 + 56.0 + CARD_PAD);
+    pref_card(draw, x, y, width, font_h, "FONT");
+    let fy = y + draw.z(CARD_PAD + CARD_HEAD);
     for (i, (label, id, family)) in [
         ("System", "system", Family::Sans),
         ("Serif", "serif", Family::Serif),
@@ -1047,7 +1321,7 @@ fn pref_editor(
     .into_iter()
     .enumerate()
     {
-        let cell = fonts.cell(x, y, i);
+        let cell = fonts.cell(inner_x, fy, i);
         choice_button(
             draw,
             cell,
@@ -1060,14 +1334,17 @@ fn pref_editor(
             acts,
         );
     }
-    y += fonts.content_h + draw.z(12.0);
-    // Live preview at the chosen font and size, so the page shows what
-    // the settings do instead of leaving a dead half.
-    let preview = Rect::new(x, y, width, draw.z(60.0));
+    // Live preview at the chosen font and size, inside the card.
+    let preview = Rect::new(
+        inner_x,
+        fy + fonts.content_h + draw.z(12.0),
+        inner_w,
+        draw.z(56.0),
+    );
     draw.surface_scaled(
         preview,
         &Style::setting_row(
-            color(draw.theme.raised),
+            color(draw.theme.glass_solid),
             color(draw.theme.border_strong),
             color(draw.theme.glass_highlight),
         ),
@@ -1088,13 +1365,13 @@ fn pref_editor(
         Font::new(family, draw.z(s.editor_font_size as f32)),
         draw.theme.text,
     );
-    y += draw.z(60.0) + draw.z(24.0);
+    let y = y + font_h + draw.z(CARD_GAP);
     section(draw, x, y, width, "HELPERS");
-    y += draw.z(SECTION_H);
-    y += check_row(
+    let mut cy = y + draw.z(SECTION_H);
+    cy += check_row(
         draw,
         x,
-        y,
+        cy,
         width,
         view,
         "Spell check",
@@ -1103,11 +1380,11 @@ fn pref_editor(
         DlgAct::Toggle(ToggleKind::SpellCheck),
         acts,
     );
-    y += draw.z(8.0);
+    cy += draw.z(8.0);
     check_row(
         draw,
         x,
-        y,
+        cy,
         width,
         view,
         "Line numbers",
@@ -1127,16 +1404,23 @@ fn pref_backup(
     acts: &mut Vec<DlgHit>,
 ) {
     let x = view.left();
-    let mut y = y;
-    section(draw, x, y, width, "BACKUP COPY");
-    y += draw.z(SECTION_H);
+    let inner_x = x + draw.z(CARD_PAD);
+    let inner_w = (width - draw.z(CARD_PAD * 2.0)).max(0.0);
+    let actions = plan.grid.expect("backup actions grid");
+    let card_h = draw.z(CARD_PAD + CARD_HEAD)
+        + plan.paras[0]
+        + draw.z(14.0)
+        + actions.content_h
+        + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, card_h, "BACKUP COPY");
+    let mut cy = y + draw.z(CARD_PAD + CARD_HEAD);
     draw.paragraph(
-        Rect::new(x, y, width, plan.paras[0]),
+        Rect::new(inner_x, cy, inner_w, plan.paras[0]),
         BACKUP_TEXT,
         draw.font(11.0),
         draw.theme.muted,
     );
-    y += plan.paras[0] + draw.z(16.0);
+    cy += plan.paras[0] + draw.z(14.0);
     let buttons = [
         (
             "Restore Missing from Backup",
@@ -1149,56 +1433,31 @@ fn pref_backup(
         ("Import folder…", Icon::FolderInput, DlgAct::ImportFolder),
         ("Open data folder", Icon::FolderOpen, DlgAct::OpenDataFolder),
     ];
-    for (label, icon, act) in buttons {
-        let btn = Rect::new(x, y, width, draw.z(44.0));
-        choice_button(
-            draw,
-            btn,
-            view,
-            label,
-            draw.font_weight(12.0, Weight::Semibold),
-            Some(icon),
-            false,
-            act,
-            acts,
-        );
-        y += draw.z(52.0);
+    for (i, (label, icon, act)) in buttons.into_iter().enumerate() {
+        let cell = actions.cell(inner_x, cy, i);
+        action_button(draw, cell, view, label, icon, act, acts);
     }
-    y += draw.z(16.0);
-    section(draw, x, y, width, "SETTINGS");
-    y += draw.z(SECTION_H);
+    let y = y + card_h + draw.z(CARD_GAP);
+    let settings = plan.grid2.expect("settings grid");
+    let settings_h = draw.z(CARD_PAD + CARD_HEAD) + settings.content_h + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, settings_h, "SETTINGS");
+    let sy = y + draw.z(CARD_PAD + CARD_HEAD);
     let settings_buttons = [
         ("Export settings…", Icon::Upload, DlgAct::SettingsExport),
         ("Import settings…", Icon::Download, DlgAct::SettingsImport),
         ("Reset settings…", Icon::RotateCcw, DlgAct::SettingsReset),
     ];
-    for (label, icon, act) in settings_buttons {
-        let btn = Rect::new(x, y, width, draw.z(44.0));
-        choice_button(
-            draw,
-            btn,
-            view,
-            label,
-            draw.font_weight(12.0, Weight::Semibold),
-            Some(icon),
-            false,
-            act,
-            acts,
-        );
-        y += draw.z(52.0);
+    for (i, (label, icon, act)) in settings_buttons.into_iter().enumerate() {
+        let cell = settings.cell(inner_x, sy, i);
+        action_button(draw, cell, view, label, icon, act, acts);
     }
-    y += draw.z(16.0);
-    section(draw, x, y, width, "SUPPORT");
-    y += draw.z(SECTION_H);
-    let support = Rect::new(x, y, width, draw.z(44.0));
-    choice_button(
+    let y = y + settings_h + draw.z(CARD_GAP);
+    action_button(
         draw,
-        support,
+        Rect::new(x, y, width, draw.z(44.0)),
         view,
         "Support: @AskKawaBot",
-        draw.font_weight(12.0, Weight::Semibold),
-        Some(Icon::Send),
-        false,
+        Icon::Send,
         DlgAct::Support,
         acts,
     );

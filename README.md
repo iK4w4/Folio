@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-3.6_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-3.7_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/preferences-appearance.png" alt="Preferences, choosing one of the sixteen color palettes">
+  <img src="screenshots/preferences-appearance.png" alt="Preferences, choosing one of the seventeen color palettes">
 </p>
 
 ## Download
@@ -71,7 +71,7 @@ download.
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
 | **Text encodings** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters and convert to UTF-8 when saved |
 | **Backup file** | `All Notes.txt` next to the exe holds the whole collection and is rewritten after every change. The previous copy is kept, and every backup carries an integrity check |
-| **Themes** | Dark and Light mode, sixteen color palettes, an adjustable glass effect, zoom 90–150% |
+| **Themes** | Dark and Light mode, seventeen color palettes, twelve one-tap presets, an adjustable glass effect, zoom 90–150% |
 | **Motion** | Dialogs, menus, cards, and panes fade and slide in. Follows the Windows "Show animations" setting |
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Right-to-left text** | Persian, Arabic, and Hebrew notes shape and edit correctly, including mixed-direction lines |

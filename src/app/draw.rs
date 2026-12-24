@@ -530,6 +530,51 @@ impl<'a> Draw<'a> {
         rect.contains(self.mouse)
     }
 
+    /// The one scrollbar every surface draws: a quiet track lane at
+    /// the viewport's right edge and a rounded, accent-tinted thumb
+    /// inside it. Hovering the lane widens and brightens the thumb.
+    /// `thumb` comes from `layout::Scroll::thumb`, so size and
+    /// position math lives in one tested place; this only paints.
+    pub fn scrollbar(&mut self, viewport: Rect, thumb: Rect) {
+        if thumb.is_empty() || viewport.is_empty() {
+            return;
+        }
+        let t = self.theme;
+        let lane_w = crate::ui::layout::space::SCROLL_LANE * self.zoom;
+        let lane = Rect::new(
+            viewport.right() - lane_w,
+            viewport.top(),
+            lane_w,
+            viewport.height,
+        );
+        let h = self.hover("scrollbar", lane, true);
+        let track_w = self.z(7.0) + self.z(3.0) * h;
+        let track = Rect::new(
+            lane.left() + (lane.width - track_w) / 2.0,
+            lane.top() + self.z(2.0),
+            track_w,
+            (lane.height - self.z(4.0)).max(0.0),
+        );
+        let _ = self.painter.fill_rounded(
+            track,
+            track.width / 2.0,
+            color(t.text.fade(0.07 + 0.05 * f64::from(h))),
+        );
+        let grow = self.z(1.5) * h;
+        let thumb = Rect::new(
+            thumb.left() - grow,
+            thumb.top(),
+            thumb.width + grow * 2.0,
+            thumb.height,
+        );
+        let fill = blend(
+            t.muted.mix(t.accent, 0.35).fade(0.72),
+            t.accent.fade(0.9),
+            h,
+        );
+        let _ = paint::thumb(&mut self.painter, thumb, color(fill));
+    }
+
     /// How hovered the control at `rect` is, 0..=1, easing in and out.
     pub fn hover(&mut self, tag: &str, rect: Rect, enabled: bool) -> f32 {
         let target = if enabled && self.hovered(rect) {

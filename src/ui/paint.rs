@@ -3,7 +3,7 @@
 //! effects in order — shadows first, then the fill, the border, a light line
 //! inside the top edge and a dark one inside the bottom.
 //!
-//! Colours are arguments here. The palette that derives them from the sixteen
+//! Colours are arguments here. The palette that derives them from the seventeen
 //! colours and a mode belongs to the theme layer; this module only knows how
 //! a surface is built once its colours are known.
 

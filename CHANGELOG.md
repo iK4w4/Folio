@@ -5,6 +5,20 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-24
+
+## What's different since 2.1.0
+
+### Added
+- **Presets** — twelve one-tap looks at the top of Preferences, Appearance (Focus, Emerald, Reading, Present, Code, Terminal, Compact, Large print, Sunset, Ocean, Paper and Defaults), plus a new Emerald palette: true-black with a green glow; one tap sets palette, mode, zoom, glass and editor together, the live preset is marked, and tweaking anything after reads as Custom
+
+### Changed
+- **Preferences** — remade: icon navigation with a clear chosen pill, settings grouped in cards, Dark/Light as one segmented control, backup actions in a two-column grid, and a top navigation row on narrow windows
+- **Scrollbars** — one shared design everywhere: a quiet track lane with a wider, accent-tinted thumb that brightens and widens under the pointer, in the list, editor, preview, split view, menus and dialogs
+
+### Fixed
+- **Window buttons always work** — Close, Minimize and Maximize now respond with a dialog or menu open, and the close button owns the window's top-right corner instead of the resize edge
+
 ## [2.1.0] - 2026-12-21
 
 ## What's different since 2.0.4

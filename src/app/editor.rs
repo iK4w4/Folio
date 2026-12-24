@@ -2315,15 +2315,9 @@ pub fn scroll_bar(draw: &mut Draw, area: Rect, scroll: f32, total: f32) {
     if !region.scrolls() {
         return;
     }
-    let t = draw.theme;
     let lane = layout::space::SCROLL_LANE * draw.zoom;
     let thumb = region.thumb(lane, draw.z(30.0));
-    let fill = if draw.hovered(thumb.inflate(draw.z(4.0))) {
-        t.accent.fade(0.6)
-    } else {
-        t.faint.fade(0.45)
-    };
-    let _ = crate::ui::paint::thumb(&mut draw.painter, thumb, color(fill));
+    draw.scrollbar(area, thumb);
 }
 
 fn draw_footer(

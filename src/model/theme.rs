@@ -1,4 +1,4 @@
-//! The 16 palettes and every colour derived from them.
+//! The 17 palettes and every colour derived from them.
 //!
 //! Ported function for function from 1.1.0 `src/lib/themes.ts`: a palette
 //! is six colours in stack order, and [`Theme::derive`] turns a palette,
@@ -271,7 +271,7 @@ pub struct Palette {
     pub second_accent_slot6: bool,
 }
 
-pub const PALETTES: [Palette; 16] = [
+pub const PALETTES: [Palette; 17] = [
     Palette {
         id: "forest",
         name: "Forest",
@@ -479,6 +479,19 @@ pub const PALETTES: [Palette; 16] = [
             Rgb::rgb(0xFB, 0xC8, 0xE4),
         ],
         second_accent_slot6: false,
+    },
+    Palette {
+        id: "emerald",
+        name: "Emerald",
+        slots: [
+            Rgb::rgb(0x03, 0x0A, 0x05),
+            Rgb::rgb(0x0A, 0x1F, 0x12),
+            Rgb::rgb(0x16, 0xA3, 0x4A),
+            Rgb::rgb(0x4A, 0xDE, 0x80),
+            Rgb::rgb(0xDC, 0xFC, 0xE7),
+            Rgb::rgb(0xA3, 0xE6, 0x35),
+        ],
+        second_accent_slot6: true,
     },
 ];
 
@@ -1213,6 +1226,27 @@ mod tests {
         theme_derivation_contrast_guarantees_forest_dark_code_keyword_and_function_colors_keep_a_visible_distance
     );
     theme_tests!(
+        "emerald", Mode::Dark,
+        theme_derivation_contrast_guarantees_emerald_dark_text_muted_and_faint_clear_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_dark_accent_button_text_clears_4_5_1_on_both_gradient_ends,
+        theme_derivation_contrast_guarantees_emerald_dark_accent_as_text_clears_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_dark_danger_ok_and_warn_clear_4_5_1_on_bg_and_differ_from_each_other,
+        theme_derivation_contrast_guarantees_emerald_dark_danger_ok_and_warn_clear_4_5_1_on_the_modal_surfaces_too,
+        theme_derivation_contrast_guarantees_emerald_dark_danger_button_text_clears_4_5_1_on_danger,
+        theme_derivation_contrast_guarantees_emerald_dark_selection_pair_clears_4_5_1,
+        theme_derivation_contrast_guarantees_emerald_dark_code_colors_clear_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_dark_muted_and_faint_clear_4_5_1_on_raised_and_solid_glass_too,
+        theme_derivation_contrast_guarantees_emerald_dark_all_five_code_colors_clear_4_5_1_on_the_pre_background_mix,
+        theme_derivation_contrast_guarantees_emerald_dark_muted_faint_and_accent_as_text_clear_4_5_1_on_the_full_frost_modal_surface,
+        theme_derivation_contrast_guarantees_emerald_dark_muted_faint_and_accent_as_text_clear_4_5_1_on_the_raised_underlay_modal_and_the_solid_strong_fill,
+        theme_derivation_contrast_guarantees_emerald_dark_accent_as_text_clears_4_5_1_on_raised_and_solid_glass_too,
+        theme_derivation_contrast_guarantees_emerald_dark_focus_ring_clears_3_1_on_bg_raised_and_solid_glass,
+        theme_derivation_contrast_guarantees_emerald_dark_focus_ring_clears_3_1_on_the_modal_surfaces_too,
+        theme_derivation_contrast_guarantees_emerald_dark_strong_border_clears_3_1_on_bg_and_raised,
+        theme_derivation_contrast_guarantees_emerald_dark_code_keyword_and_function_colors_keep_a_visible_distance
+    );
+
+    theme_tests!(
         "forest", Mode::Light,
         theme_derivation_contrast_guarantees_forest_light_text_muted_and_faint_clear_4_5_1_on_bg,
         theme_derivation_contrast_guarantees_forest_light_accent_button_text_clears_4_5_1_on_both_gradient_ends,
@@ -1232,6 +1266,27 @@ mod tests {
         theme_derivation_contrast_guarantees_forest_light_strong_border_clears_3_1_on_bg_and_raised,
         theme_derivation_contrast_guarantees_forest_light_code_keyword_and_function_colors_keep_a_visible_distance
     );
+    theme_tests!(
+        "emerald", Mode::Light,
+        theme_derivation_contrast_guarantees_emerald_light_text_muted_and_faint_clear_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_light_accent_button_text_clears_4_5_1_on_both_gradient_ends,
+        theme_derivation_contrast_guarantees_emerald_light_accent_as_text_clears_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_light_danger_ok_and_warn_clear_4_5_1_on_bg_and_differ_from_each_other,
+        theme_derivation_contrast_guarantees_emerald_light_danger_ok_and_warn_clear_4_5_1_on_the_modal_surfaces_too,
+        theme_derivation_contrast_guarantees_emerald_light_danger_button_text_clears_4_5_1_on_danger,
+        theme_derivation_contrast_guarantees_emerald_light_selection_pair_clears_4_5_1,
+        theme_derivation_contrast_guarantees_emerald_light_code_colors_clear_4_5_1_on_bg,
+        theme_derivation_contrast_guarantees_emerald_light_muted_and_faint_clear_4_5_1_on_raised_and_solid_glass_too,
+        theme_derivation_contrast_guarantees_emerald_light_all_five_code_colors_clear_4_5_1_on_the_pre_background_mix,
+        theme_derivation_contrast_guarantees_emerald_light_muted_faint_and_accent_as_text_clear_4_5_1_on_the_full_frost_modal_surface,
+        theme_derivation_contrast_guarantees_emerald_light_muted_faint_and_accent_as_text_clear_4_5_1_on_the_raised_underlay_modal_and_the_solid_strong_fill,
+        theme_derivation_contrast_guarantees_emerald_light_accent_as_text_clears_4_5_1_on_raised_and_solid_glass_too,
+        theme_derivation_contrast_guarantees_emerald_light_focus_ring_clears_3_1_on_bg_raised_and_solid_glass,
+        theme_derivation_contrast_guarantees_emerald_light_focus_ring_clears_3_1_on_the_modal_surfaces_too,
+        theme_derivation_contrast_guarantees_emerald_light_strong_border_clears_3_1_on_bg_and_raised,
+        theme_derivation_contrast_guarantees_emerald_light_code_keyword_and_function_colors_keep_a_visible_distance
+    );
+
     theme_tests!(
         "graphite", Mode::Dark,
         theme_derivation_contrast_guarantees_graphite_pink_dark_text_muted_and_faint_clear_4_5_1_on_bg,

@@ -2322,7 +2322,7 @@ mod typo_tests {
 }
 
 #[cfg(test)]
-mod lane_b_tests {
+mod extra_tests {
     use super::*;
 
     fn doc(file_name: &str, folder: &str, content: &str, unix: i64) -> Doc {
