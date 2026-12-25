@@ -23,6 +23,7 @@ pub mod settings;
 pub mod stats;
 pub mod theme;
 pub mod time;
+pub mod update;
 
 /// A throwaway folder for one test. Nothing here touches a real Folio
 /// folder: each test gets its own, under the system's temp folder, and it

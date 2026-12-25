@@ -297,6 +297,11 @@ pub enum Banner {
         title: String,
         error: String,
     },
+    /// A newer Folio is on GitHub: View opens About (notes +
+    /// Install), Later dismisses this version's banner.
+    Update {
+        version: String,
+    },
 }
 
 /// An action a toast offers beside its words (Undo after trashing).
@@ -349,6 +354,7 @@ pub struct State {
     /// Settings file could not be read at start: defaults are in
     /// use and saves are held so the file is not overwritten.
     pub settings_corrupt: bool,
+    pub update: crate::model::update::UpdateStatus,
     /// Cached visible-note order for its key: searching cloned
     /// every note body and re-ran the search on every frame.
     pub visible_cache: std::cell::RefCell<Option<(u64, Vec<usize>)>>,
@@ -405,6 +411,7 @@ impl State {
             folder_name: String::new(),
             pending_draft: None,
             settings_corrupt: false,
+            update: crate::model::update::UpdateStatus::Idle,
             visible_cache: std::cell::RefCell::new(None),
             card_cache: std::cell::RefCell::new(CardCache::default()),
             quick_cache: std::cell::RefCell::new(QuickCache::default()),

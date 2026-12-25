@@ -11,8 +11,13 @@ when the report is confirmed.
 
 ## Scope notes
 
-Folio is a fully offline app: it makes no network calls, has no accounts,
-and stores notes as plain Markdown files next to the exe. The most
+Folio has no accounts and stores notes as plain Markdown files next to
+the exe. Its only network use is the update check: a GET of the public
+latest-release data from api.github.com, plus the Folio.exe asset from
+GitHub's release hosts when the user clicks Install. The download must
+match GitHub's SHA-256 digest or it is refused; the previous exe is kept
+beside the new one until the new copy has started successfully, and a
+failed start rolls back. The check can be turned off in Preferences. The most
 sensitive thing Folio handles is the content of your own notes on your
 own machine.
 
@@ -32,6 +37,6 @@ Reports that matter most:
 ## Verifying a download
 
 Release executables are published on the
-[Releases](https://github.com/iK4w4/Folio/releases) page with a SHA-256
-checksum in the release notes. Compare it with the file you downloaded
-before running it.
+[Releases](https://github.com/iK4w4/Folio/releases) page; GitHub lists
+the SHA-256 digest beside each asset. Compare it with the file you
+downloaded before running it.

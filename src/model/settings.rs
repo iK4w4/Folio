@@ -1,4 +1,4 @@
-//! The settings file: eleven keys in a fixed order, defaults for
+//! The settings file: thirteen keys in a fixed order, defaults for
 //! anything missing, and validation that clamps or falls back
 //! instead of trusting a hand-edited file. Loading with recovery
 //! from the previous copy lives in the store.
@@ -20,6 +20,12 @@ pub struct Settings {
     pub editor_font_size: i32,
     pub view_mode: String,
     pub version: i32,
+    /// Check GitHub for a newer Folio on start (check only; install
+    /// is always the user's click). Older Folio keeps this key
+    /// verbatim as an unknown key, so toggling never breaks it.
+    pub update_check: bool,
+    /// Update version the banner was dismissed for ("" = none).
+    pub update_dismissed: String,
     /// Keys this version does not know, kept verbatim (key and
     /// compact JSON value) so saving never destroys a newer
     /// version's settings. Written back after the known keys.
@@ -43,6 +49,8 @@ impl Default for Settings {
             editor_font_size: 14,
             view_mode: "edit".to_string(),
             version: SETTINGS_VERSION,
+            update_check: true,
+            update_dismissed: String::new(),
             extra_keys: Vec::new(),
         }
     }
@@ -74,7 +82,7 @@ impl Settings {
         }
     }
 
-    /// The file content: eleven keys in 1.1.0's order, pretty
+    /// The file content: thirteen keys in 1.1.0's order, pretty
     /// printed with two-space indents.
     pub fn to_json(&self) -> String {
         let mut pairs = vec![
@@ -98,6 +106,11 @@ impl Settings {
             ),
             ("viewMode".into(), Value::String(self.view_mode.clone())),
             ("version".into(), Value::Number(f64::from(self.version))),
+            ("updateCheck".into(), Value::Bool(self.update_check)),
+            (
+                "updateDismissed".into(),
+                Value::String(self.update_dismissed.clone()),
+            ),
         ];
         for (key, compact) in &self.extra_keys {
             let value = json::parse(compact).unwrap_or(Value::String(compact.clone()));
@@ -147,6 +160,8 @@ impl Settings {
                     | "editorFontSize"
                     | "viewMode"
                     | "version"
+                    | "updateCheck"
+                    | "updateDismissed"
             );
             if seen.contains(&key.as_str()) {
                 return None;
@@ -170,6 +185,10 @@ impl Settings {
                 "editorFontSize" => settings.editor_font_size = whole_number(item)?,
                 "viewMode" => settings.view_mode = item.as_str()?.to_string(),
                 "version" => settings.version = whole_number(item)?,
+                "updateCheck" => settings.update_check = item.as_bool()?,
+                "updateDismissed" => {
+                    settings.update_dismissed = item.as_str()?.chars().take(32).collect()
+                }
                 _ => unreachable!(),
             }
         }
@@ -437,11 +456,11 @@ mod tests {
     }
 
     #[test]
-    fn the_file_holds_eleven_keys_in_order() {
+    fn the_file_holds_thirteen_keys_in_order() {
         let text = Settings::default().to_json();
         assert_eq!(
             text,
-            "{\n  \"theme\": \"dark\",\n  \"palette\": \"tangerine\",\n  \"zoom\": 100,\n  \"editorFontFamily\": \"system\",\n  \"uiBold\": false,\n  \"spellCheck\": true,\n  \"lineNumbers\": false,\n  \"glassiness\": 70,\n  \"editorFontSize\": 14,\n  \"viewMode\": \"edit\",\n  \"version\": 1\n}"
+            "{\n  \"theme\": \"dark\",\n  \"palette\": \"tangerine\",\n  \"zoom\": 100,\n  \"editorFontFamily\": \"system\",\n  \"uiBold\": false,\n  \"spellCheck\": true,\n  \"lineNumbers\": false,\n  \"glassiness\": 70,\n  \"editorFontSize\": 14,\n  \"viewMode\": \"edit\",\n  \"version\": 1,\n  \"updateCheck\": true,\n  \"updateDismissed\": \"\"\n}"
         );
         assert_eq!(Settings::from_json(&text), Some(Settings::default()));
     }

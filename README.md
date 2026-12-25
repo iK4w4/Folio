@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Folio/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Folio" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/download_size-3.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-3.9_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Folio/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Folio/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -45,8 +45,8 @@ Download `Folio.exe` from the
 [Releases](https://github.com/iK4w4/Folio/releases) page and run it.
 Windows 10 or 11. One portable file, no installer — put it in any
 folder or on a USB drive. Everything it needs lives next to the exe.
-Each release lists the SHA-256 of the exe so you can verify the
-download.
+GitHub lists the SHA-256 digest of the exe beside the asset, so
+you can verify the download.
 
 ## Features
 
@@ -76,7 +76,8 @@ download.
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Right-to-left text** | Persian, Arabic, and Hebrew notes shape and edit correctly, including mixed-direction lines |
 | **One copy per folder** | Opening Folio again from the same folder focuses the running window. Two portable copies in different folders can run at the same time, each with its own notes |
-| **Offline** | No account, no cloud, no tracking, no network calls |
+| **Updates** | Folio checks GitHub for a newer release on start and shows the release notes in About; installing is always your click, the download is verified against GitHub's SHA-256 digest, and the previous exe is kept until the new copy starts, so a failed update rolls back. The check can be turned off in Preferences |
+| **Private** | No account, no cloud, no tracking; the only network use is the optional update check against GitHub releases, which can be turned off in Preferences |
 
 ## Where your data lives
 
@@ -102,6 +103,7 @@ All Notes.previous.txt  the previous backup, kept in case the newest is lost
 folio.log         written only when something goes wrong
 folio.log.old     the previous log, kept when a new one starts
 folio-window.txt  window size and position, restored on the next start
+Folio.exe.old     the previous exe, kept only until an update starts cleanly
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
@@ -111,7 +113,7 @@ like.
 
 ## Security
 
-Folio is fully offline and stores everything as plain files.
+Folio stores everything as plain files. Its only network use is checking GitHub for a newer release (Preferences, Backup can turn it off); installing an update is always your click, and the download is verified against GitHub's SHA-256 digest before anything is replaced.
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 **Plain files means no encryption.** Your notes are readable by

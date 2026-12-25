@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A fast, portable, liquid-glass notes app for Windows"
@@ -38,6 +38,7 @@ windows = { version = "=0.101.0", features = [
     "Win32_Graphics_Imaging",
     "Win32_Graphics_DirectWrite",
     "Win32_Globalization",
+    "Win32_Networking_WinHttp",
     # CreateMutexW/CreateFileW/CreateEventW are gated on this in the
     # windows crate (their SECURITY_ATTRIBUTES parameter), even
     # though no security type is named in Folio.

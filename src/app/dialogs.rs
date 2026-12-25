@@ -59,6 +59,10 @@ pub enum DlgAct {
     Github,
     QuickPick(usize),
     VersionRestore(usize),
+    UpdateCheck,
+    UpdateInstall,
+    UpdateCancel,
+    UpdateViewRelease,
     SliderZoom,
     SliderGlass,
     SliderSize,
@@ -72,6 +76,7 @@ pub enum ToggleKind {
     UiBold,
     SpellCheck,
     LineNumbers,
+    UpdateCheck,
 }
 
 /// A scrollable region the app can wheel, drag, and keyboard-scroll.
@@ -829,7 +834,7 @@ fn preferences(
         0 => pref_appearance(draw, state, page_view, origin_y, content_w, &plan, acts),
         1 => pref_display(draw, state, page_view, origin_y, content_w, &plan, acts),
         2 => pref_editor(draw, state, page_view, origin_y, content_w, &plan, acts),
-        _ => pref_backup(draw, page_view, origin_y, content_w, &plan, acts),
+        _ => pref_backup(draw, state, page_view, origin_y, content_w, &plan, acts),
     }
     draw.painter.unclip();
     scrollbar(draw, &scroll);
@@ -939,6 +944,8 @@ fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
             let total = card(text + z(14.0) + actions.content_h)
                 + z(CARD_GAP)
                 + card(settings.content_h)
+                + z(CARD_GAP)
+                + card(z(52.0) + z(12.0) + z(36.0))
                 + z(CARD_GAP)
                 + z(44.0);
             PrefPlan {
@@ -1397,6 +1404,7 @@ fn pref_editor(
 
 fn pref_backup(
     draw: &mut Draw,
+    state: &State,
     view: Rect,
     y: f32,
     width: f32,
@@ -1452,6 +1460,27 @@ fn pref_backup(
         action_button(draw, cell, view, label, icon, act, acts);
     }
     let y = y + settings_h + draw.z(CARD_GAP);
+    let updates_h = draw.z(CARD_PAD + CARD_HEAD)
+        + draw.z(52.0)
+        + draw.z(12.0)
+        + draw.z(36.0)
+        + draw.z(CARD_PAD);
+    pref_card(draw, x, y, width, updates_h, "UPDATES");
+    let uy = y + draw.z(CARD_PAD + CARD_HEAD);
+    check_row(
+        draw,
+        inner_x,
+        uy,
+        inner_w,
+        view,
+        "Check for updates",
+        "On start, ask GitHub for a newer Folio. Install is always your click.",
+        state.settings.update_check,
+        DlgAct::Toggle(ToggleKind::UpdateCheck),
+        acts,
+    );
+    update_controls(draw, state, inner_x, uy + draw.z(64.0), inner_w, view, acts);
+    let y = y + updates_h + draw.z(CARD_GAP);
     action_button(
         draw,
         Rect::new(x, y, width, draw.z(44.0)),
@@ -1463,6 +1492,67 @@ fn pref_backup(
     );
 }
 
+/// Update status line plus its buttons, shared by About and
+/// Preferences: Check / Install / Cancel by state, View release
+/// whenever a newer release is known.
+fn update_controls(
+    draw: &mut Draw,
+    state: &State,
+    x: f32,
+    y: f32,
+    width: f32,
+    clip: Rect,
+    acts: &mut Vec<DlgHit>,
+) {
+    use crate::model::update::UpdateStatus;
+    let t = draw.theme;
+    let font = draw.font_weight(12.0, Weight::Semibold);
+    let (primary, act) = match &state.update {
+        UpdateStatus::Checking => ("Checking…".to_string(), DlgAct::UpdateCheck),
+        // No exe asset on the release: nothing to self-install,
+        // so the button goes to the release page instead of
+        // failing an install that cannot start.
+        UpdateStatus::Available(r) if r.asset.is_none() => {
+            ("View release".to_string(), DlgAct::UpdateViewRelease)
+        }
+        UpdateStatus::Available(r) => (
+            format!("Install Folio {}", r.version),
+            DlgAct::UpdateInstall,
+        ),
+        UpdateStatus::Downloading { .. }
+        | UpdateStatus::Verifying { .. }
+        | UpdateStatus::Installing { .. } => ("Cancel".to_string(), DlgAct::UpdateCancel),
+        _ => ("Check for updates".to_string(), DlgAct::UpdateCheck),
+    };
+    let btn_w = draw.z(170.0).min(width);
+    let view_w = if state.update.release().is_some() && act != DlgAct::UpdateViewRelease {
+        draw.z(110.0)
+    } else {
+        0.0
+    };
+    let btn = Rect::new(x + width - btn_w, y, btn_w, draw.z(36.0));
+    let _ = draw.button(
+        btn,
+        &primary,
+        ButtonKind::Accent,
+        !state.update.busy() || act == DlgAct::UpdateCancel,
+    );
+    push(acts, btn, act, clip);
+    if view_w > 0.0 {
+        let view = Rect::new(btn.left() - draw.z(8.0) - view_w, y, view_w, draw.z(36.0));
+        let _ = draw.button(view, "View release", ButtonKind::Ghost, true);
+        push(acts, view, DlgAct::UpdateViewRelease, clip);
+    }
+    let label_w = (width - btn_w - view_w - draw.z(20.0)).max(0.0);
+    draw.paragraph(
+        Rect::new(x, y + draw.z(4.0), label_w, draw.z(28.0)),
+        &state.update.label(),
+        draw.font(12.0),
+        t.text,
+    );
+    let _ = font;
+}
+
 const ABOUT_INTRO: &str =
     "Fast, portable notes for Windows — plain .md files, Folio themes, frosted glass.";
 const ABOUT_LINES: [(Icon, &str); 3] = [
@@ -1472,7 +1562,7 @@ const ABOUT_LINES: [(Icon, &str); 3] = [
     ),
     (
         Icon::Lock,
-        "100% offline and private. No accounts, nothing leaves this computer.",
+        "Private by default. No accounts; the only network use is the update check you can turn off.",
     ),
     (
         Icon::Zap,
@@ -1569,8 +1659,17 @@ fn about(
     // gap under the last line, and scrolling only when the window
     // itself is too short for the content.
     let card_w = draw.z(480.0).min((window.width - draw.z(32.0)).max(0.0));
+    let notes_text = state
+        .update
+        .release()
+        .map(|r| crate::model::update::notes_plain(&r.notes))
+        .filter(|n| !n.is_empty());
     let plan = |draw: &mut Draw, width: f32| {
         let text_w = (width - draw.z(72.0)).max(0.0);
+        let notes_h = notes_text
+            .as_deref()
+            .map(|n| draw.measure_paragraph(n, draw.font(11.0), width) + draw.z(12.0))
+            .unwrap_or(0.0);
         let intro_h = draw.measure_paragraph(ABOUT_INTRO, draw.font(12.0), text_w);
         let identity_h = (draw.z(24.0) + draw.z(20.0) + intro_h).max(draw.z(56.0));
         let (_, stat_rows) = stat_grid(width, draw.zoom);
@@ -1595,9 +1694,13 @@ fn about(
             + draw.z(18.0)
             + draw.z(36.0) // quick actions
             + draw.z(18.0)
+            + draw.z(SECTION_H) // updates
+            + draw.z(36.0)
+            + notes_h
+            + draw.z(18.0)
             + lines_h
             - draw.z(10.0);
-        (total, identity_h, intro_h, stat_h, line_hs)
+        (total, identity_h, intro_h, stat_h, line_hs, notes_h)
     };
     let lane = draw.z(space::SCROLL_LANE);
     let body_w = (card_w - draw.z(48.0)).max(0.0);
@@ -1612,7 +1715,7 @@ fn about(
         width = (body_w - lane).max(0.0);
         measured = plan(draw, width);
     }
-    let (total, identity_h, intro_h, stat_h, line_hs) = measured;
+    let (total, identity_h, intro_h, stat_h, line_hs, notes_h) = measured;
     let rect = layout::centred(window, card_w, card_h, draw.z(16.0));
     card(draw, glass, rect, 1.25);
     let inner = rect.inset(draw.z(24.0));
@@ -1812,6 +1915,25 @@ fn about(
         acts,
     );
     y += draw.z(36.0) + draw.z(18.0);
+    section(draw, x, y, width, "UPDATES");
+    y += draw.z(SECTION_H);
+    update_controls(draw, state, x, y, width, body, acts);
+    y += draw.z(36.0);
+    if let Some(notes) = &notes_text {
+        draw.paragraph(
+            Rect::new(
+                x,
+                y + draw.z(12.0),
+                width,
+                (notes_h - draw.z(12.0)).max(0.0),
+            ),
+            notes,
+            draw.font(11.0),
+            t.muted,
+        );
+        y += notes_h;
+    }
+    y += draw.z(18.0);
     for ((icon, line), h) in ABOUT_LINES.into_iter().zip(line_hs) {
         draw.icon(
             icon,

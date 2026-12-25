@@ -227,10 +227,26 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| folder.to_path_buf());
+    // Update relaunch/rollback, before claiming: a new exe that
+    // never reached a first frame rolls back after a few launches.
+    let updated_launch = args.iter().any(|a| a == crate::model::update::UPDATED_ARG);
     // One Folio per data folder: a second launch from this folder
     // hands its note file to the first; a copy in another folder
     // claims its own mutex and runs beside it.
-    let _guard = match single_instance::claim_for_folder(folder) {
+    // The updated copy spawns while the old one is still closing:
+    // wait for its claim to free instead of handing over to a dying
+    // window. Bounded, then the normal already-running path.
+    let mut claim = single_instance::claim_for_folder(folder);
+    if updated_launch {
+        for _ in 0..50 {
+            if !matches!(claim, single_instance::Claim::AlreadyRunning) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            claim = single_instance::claim_for_folder(folder);
+        }
+    }
+    let guard = match claim {
         single_instance::Claim::First(guard) => guard,
         single_instance::Claim::AlreadyRunning => {
             if !single_instance::send_to_first_in(folder, &args, &cwd) {
@@ -252,6 +268,17 @@ fn start(folder: &Path, log: &Arc<Log>) -> Result<()> {
             )));
         }
     };
+    // Rollback accounting only for the copy that claimed the
+    // folder: a second launch handing over to a running Folio is
+    // not a failed start and must not bump the attempt count.
+    if let Ok(exe) = std::env::current_exe() {
+        if crate::model::update::update_launch_attempt(&exe) {
+            drop(guard);
+            let _ = crate::model::update::relaunch_updated(&exe);
+            return Ok(());
+        }
+    }
+    let _guard = guard;
     crate::sys::com::init()?;
     window::sharp_on_every_screen()?;
     let store = Arc::new(Store::open(folder.to_path_buf(), log.clone())?);
@@ -602,6 +629,15 @@ struct App {
     /// When the watcher last caused a rescan, for coalescing a
     /// burst of folder changes into at most one rescan per 250 ms.
     last_reconcile: Option<Instant>,
+    update_rx: Option<Receiver<UpdateMsg>>,
+    update_cancel: Arc<std::sync::atomic::AtomicBool>,
+    update_progress: Arc<std::sync::Mutex<Option<crate::model::update::UpdateProgress>>>,
+    update_manual: bool,
+}
+
+enum UpdateMsg {
+    Checked(std::result::Result<crate::model::update::Release, String>),
+    Installed(std::result::Result<std::path::PathBuf, String>),
 }
 
 impl App {
@@ -688,6 +724,10 @@ impl App {
             shown_backup_warning: None,
             present_error_logged: false,
             last_reconcile: None,
+            update_rx: None,
+            update_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_progress: Arc::new(std::sync::Mutex::new(None)),
+            update_manual: false,
         }
     }
 
@@ -825,6 +865,9 @@ impl Events for App {
             self.open_launch_arg(&arg, &cwd);
         }
         self.ask_frame();
+        if self.state.settings.update_check {
+            self.start_update_check(false);
+        }
         Ok(())
     }
 
@@ -1087,6 +1130,17 @@ impl App {
         if self.closing.get() {
             return;
         }
+        // The exe swap itself must never be cut by process exit:
+        // it takes a moment, then Folio reopens on the new copy.
+        if matches!(
+            self.state.update,
+            crate::model::update::UpdateStatus::Installing { .. }
+        ) {
+            self.toast("Installing the update — Folio will reopen in a moment");
+            return;
+        }
+        self.update_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.closing.set(true);
         self.frame_pending.set(false);
         // Both timers die first: no heartbeat or animation frame
@@ -1383,9 +1437,194 @@ impl App {
         if self.preview_pending() {
             redraw = true;
         }
+        if self.poll_update() {
+            redraw = true;
+        }
         if redraw {
             self.ask_frame();
         }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        use crate::model::update::UpdateStatus;
+        if self.state.update.busy() {
+            return;
+        }
+        self.update_manual = manual;
+        self.state.update = UpdateStatus::Checking;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMsg::Checked(crate::model::update::check_latest()));
+        });
+        self.ask_frame();
+    }
+
+    fn start_update_install(&mut self) {
+        use crate::model::update::UpdateStatus;
+        let Some(release) = self.state.update.release().cloned() else {
+            return;
+        };
+        if self.state.update.busy() {
+            return;
+        }
+        // Flush before the swap: notes/settings are saved by the
+        // normal paths, and the restart must not lose a keystroke.
+        self.actions().flush_current();
+        if !self.state.settings_corrupt {
+            let _ = self.store.save_settings(&self.state.settings);
+        }
+        self.update_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut slot) = self.update_progress.lock() {
+            *slot = None;
+        }
+        self.state.update = UpdateStatus::Downloading {
+            release: release.clone(),
+            done: 0,
+            total: release.asset.as_ref().map(|a| a.size).unwrap_or(0),
+        };
+        let cancel = self.update_cancel.clone();
+        let progress = self.update_progress.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result =
+                crate::model::update::download_and_install_progress(&release, &mut |phase| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = Some(phase);
+                    }
+                    !cancel.load(std::sync::atomic::Ordering::SeqCst)
+                });
+            let _ = tx.send(UpdateMsg::Installed(result));
+        });
+        self.ask_frame();
+    }
+
+    /// Poll the update thread; true when the UI changed.
+    fn poll_update(&mut self) -> bool {
+        use crate::model::update::{UpdateProgress, UpdateStatus};
+        let mut changed = false;
+        if let Ok(slot) = self.update_progress.lock() {
+            if let Some(phase) = *slot {
+                if let Some(release) = self.state.update.release().cloned() {
+                    let next = match phase {
+                        UpdateProgress::Downloading { done, total } => UpdateStatus::Downloading {
+                            release,
+                            done,
+                            total,
+                        },
+                        UpdateProgress::Verifying => UpdateStatus::Verifying { release },
+                        UpdateProgress::Installing => UpdateStatus::Installing { release },
+                    };
+                    if next != self.state.update {
+                        self.state.update = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let Some(rx) = &self.update_rx else {
+            return changed;
+        };
+        match rx.try_recv() {
+            Ok(UpdateMsg::Checked(Ok(release))) => {
+                self.update_rx = None;
+                if crate::model::update::is_newer(
+                    &release.version,
+                    crate::model::update::CURRENT_VERSION,
+                ) {
+                    let version = release.version.clone();
+                    self.state.update = UpdateStatus::Available(release);
+                    if crate::model::update::update_banner_visible(
+                        Some(&version),
+                        &self.state.settings.update_dismissed,
+                        self.state.settings.update_check,
+                        self.update_manual,
+                    ) && !self
+                        .state
+                        .banners
+                        .iter()
+                        .any(|b| matches!(b, Banner::Update { .. }))
+                    {
+                        self.state.banners.push(Banner::Update { version });
+                    }
+                } else {
+                    self.state.update = UpdateStatus::UpToDate;
+                    if self.update_manual {
+                        self.toast("Folio is up to date");
+                    }
+                }
+                changed = true;
+            }
+            Ok(UpdateMsg::Checked(Err(error))) => {
+                self.update_rx = None;
+                // Auto-check fails silently (offline is normal);
+                // a manual check always answers plainly.
+                if self.update_manual {
+                    self.state.update = UpdateStatus::Failed(error);
+                } else {
+                    self.state.update = UpdateStatus::Idle;
+                }
+                changed = true;
+            }
+            Ok(UpdateMsg::Installed(Ok(exe))) => {
+                self.update_rx = None;
+                self.toast("Update installed — reopening Folio");
+                self.actions().flush_current();
+                if !self.state.settings_corrupt {
+                    let _ = self.store.save_settings(&self.state.settings);
+                }
+                if self.backup_job.is_none() {
+                    let _ = self.store.flush_backup(shell::documents_dir().as_deref());
+                }
+                match crate::model::update::relaunch_updated(&exe) {
+                    Ok(()) => std::process::exit(0),
+                    Err(error) => {
+                        self.state.update = UpdateStatus::Failed(format!(
+                            "installed, but reopening failed: {error}. Close and open Folio again"
+                        ));
+                    }
+                }
+                changed = true;
+            }
+            Ok(UpdateMsg::Installed(Err(error))) => {
+                self.update_rx = None;
+                if let Some(rest) = error.strip_prefix("installed:") {
+                    // Installed but unguarded: reopen, never retry
+                    // the swap (that would destroy the rollback).
+                    self.toast(rest.to_string());
+                    self.actions().flush_current();
+                    if !self.state.settings_corrupt {
+                        let _ = self.store.save_settings(&self.state.settings);
+                    }
+                    if let Ok(exe) = std::env::current_exe() {
+                        if crate::model::update::relaunch_updated(&exe).is_ok() {
+                            std::process::exit(0);
+                        }
+                    }
+                    self.state.update = UpdateStatus::Failed(rest.to_string());
+                } else if error == "cancelled" {
+                    if let Some(release) = self.state.update.release().cloned() {
+                        self.state.update = UpdateStatus::Available(release);
+                    }
+                    self.toast("Update download cancelled");
+                } else {
+                    self.state.update = UpdateStatus::Failed(error);
+                }
+                changed = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                if self.state.update.busy() {
+                    self.state.update =
+                        UpdateStatus::Failed("the update stopped without finishing".into());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn maybe_backup(&mut self) {
@@ -1831,6 +2070,7 @@ impl App {
                 if !self.first_frame_done {
                     self.first_frame_done = true;
                     timing::mark("first frame");
+                    crate::model::update::confirm_update_started();
                 }
             }
             Err(error) => {
@@ -3618,6 +3858,15 @@ impl App {
                     self.state.banners.remove(index);
                 }
             }
+            Banner::Update { version } => {
+                self.state.banners.remove(index);
+                if button == 0 {
+                    self.open_dialog(Dialog::About);
+                } else {
+                    self.state.settings.update_dismissed = version;
+                    self.mark_settings_dirty();
+                }
+            }
             Banner::SaveFailed {
                 folder, file_name, ..
             } => {
@@ -4650,6 +4899,9 @@ impl App {
                     ToggleKind::LineNumbers => {
                         self.state.settings.line_numbers = !self.state.settings.line_numbers
                     }
+                    ToggleKind::UpdateCheck => {
+                        self.state.settings.update_check = !self.state.settings.update_check
+                    }
                 }
                 self.mark_settings_dirty();
             }
@@ -4720,6 +4972,23 @@ impl App {
             DlgAct::OpenNotesFolder => {
                 if !shell::open_folder(&self.folder.join("Notes")) {
                     self.toast("Could not open the Notes folder");
+                }
+            }
+            DlgAct::UpdateCheck => self.start_update_check(true),
+            DlgAct::UpdateInstall => self.start_update_install(),
+            DlgAct::UpdateCancel => {
+                self.update_cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            DlgAct::UpdateViewRelease => {
+                let url = self
+                    .state
+                    .update
+                    .release()
+                    .map(|r| r.html_url.clone())
+                    .unwrap_or_else(|| crate::model::update::RELEASES_PAGE.to_string());
+                if !shell::open_url(&url) {
+                    self.toast("Could not open GitHub");
                 }
             }
             DlgAct::OpenShortcuts => self.open_dialog(Dialog::Shortcuts),

@@ -36,3 +36,8 @@ folio-window.txt
 folio-timing.log
 All Notes.before-heal.txt
 *.corrupt-*
+Folio.exe.old
+Folio.exe.old.marker
+Folio.exe.update-pending
+Folio.exe.failed*
+Folio-update/

@@ -1321,6 +1321,10 @@ fn banner_text(banner: &Banner) -> (String, Vec<&'static str>) {
             (text, vec!["Restore", "Dismiss"])
         }
         Banner::LoadFailed(error) => (format!("Couldn't load notes — {error}"), vec!["Retry"]),
+        Banner::Update { version } => (
+            format!("Folio {version} is available. See what's new and install it from About."),
+            vec!["View", "Later"],
+        ),
         Banner::SaveFailed { title, error, .. } => (
             format!("Couldn't save “{title}” — {error} Your text is kept in the app."),
             vec!["Retry", "Dismiss"],
