@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Updates** — Folio checks GitHub for a newer release on start (turn it off in Preferences, Backup), shows the release notes in About, and installs only on your click: the download is verified against GitHub's SHA-256 digest, the previous exe is kept for rollback, and your notes folder is never touched
 
+### Fixed
+- **Update install safety** — closing Folio mid-install is refused instead of tearing the exe, Cancel works while verifying, and a failed install cleans up its staged download
+- **Update rollback** — failed-start counting only runs for the real running copy, and your own files are never deleted by update cleanup
+- **Update checks** — beta and prerelease builds are never offered as updates, a release without a Folio.exe asset shows View release instead of a dead Install button, and settings changed during a download are saved before the restart
+
 ## [2.2.0] - 2026-12-24
 
 ## What's different since 2.1.0
