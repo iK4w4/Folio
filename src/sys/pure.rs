@@ -406,21 +406,28 @@ impl Placement {
         for line in text.lines() {
             let (key, value) = line.split_once('=')?;
             let value: i64 = value.trim().parse().ok()?;
-            match key.trim() {
+            // A repeated key is a torn or hand-mangled file, not a
+            // placement: refuse rather than guess which copy wins.
+            let slot = match key.trim() {
                 "folio-window" => {
-                    if value != 1 {
+                    if value != 1 || version_seen {
                         return None;
                     }
                     version_seen = true;
+                    continue;
                 }
-                "left" => fields[0] = Some(value),
-                "top" => fields[1] = Some(value),
-                "width" => fields[2] = Some(value),
-                "height" => fields[3] = Some(value),
-                "maximized" => fields[4] = Some(value),
-                "dpi" => fields[5] = Some(value),
+                "left" => 0,
+                "top" => 1,
+                "width" => 2,
+                "height" => 3,
+                "maximized" => 4,
+                "dpi" => 5,
                 _ => return None,
+            };
+            if fields[slot].is_some() {
+                return None;
             }
+            fields[slot] = Some(value);
         }
         if !version_seen {
             return None;
@@ -492,11 +499,18 @@ impl Placement {
                 0
             }
         };
-        let area = areas
-            .iter()
-            .max_by_key(|area| overlap(area))
-            .copied()
-            .unwrap_or(areas[0]);
+        // Strictly-greater wins, so ties (including no overlap at
+        // all — its monitor is gone) keep the first area, the
+        // primary screen. `max_by_key` would keep the last.
+        let mut area = areas[0];
+        let mut best = overlap(&area);
+        for candidate in &areas[1..] {
+            let score = overlap(candidate);
+            if score > best {
+                best = score;
+                area = *candidate;
+            }
+        }
         placed.width = placed.width.min((area.2 - area.0).max(1));
         placed.height = placed.height.min((area.3 - area.1).max(1));
         placed.left = placed
@@ -787,6 +801,106 @@ mod tests {
         );
         assert_eq!(on_second.left, 2_000, "stays on its own screen");
         let _ = PathBuf::new(); // PathBuf is part of the public shape tests use
+    }
+
+    #[test]
+    fn every_close_state_round_trips_to_its_reopen_state() {
+        let areas = [(0, 0, 2_560, 1_392)];
+        // Closed maximized: the normal rectangle is remembered
+        // beside the flag, and clamping keeps both — reopening
+        // shows maximized and un-maximizing returns to that rect.
+        let maximized = Placement {
+            left: 300,
+            top: 200,
+            width: 960,
+            height: 640,
+            maximized: true,
+            dpi: 96,
+        };
+        let back = Placement::from_text(&maximized.to_text()).unwrap();
+        assert_eq!(back.clamped(&areas, 96, 640, 440), maximized);
+        // Closed normal, and closed snapped to half the screen:
+        // the rectangle itself is the reopen state, flag clear.
+        for rect in [(300, 200, 960, 640), (0, 0, 1_280, 1_392)] {
+            let normal = Placement {
+                left: rect.0,
+                top: rect.1,
+                width: rect.2,
+                height: rect.3,
+                maximized: false,
+                dpi: 96,
+            };
+            let back = Placement::from_text(&normal.to_text()).unwrap();
+            assert_eq!(back.clamped(&areas, 96, 640, 440), normal);
+        }
+        // Closed maximized on a denser screen than it reopens on:
+        // the flag survives and the restore size keeps its points.
+        let dense = Placement {
+            width: 1_920,
+            height: 1_280,
+            dpi: 192,
+            ..maximized
+        };
+        let back = dense.clamped(&areas, 96, 640, 440);
+        assert!(back.maximized);
+        assert_eq!((back.width, back.height), (960, 640));
+    }
+
+    #[test]
+    fn a_torn_or_partial_placement_is_refused_whole() {
+        let placed = Placement {
+            left: 10,
+            top: 10,
+            width: 960,
+            height: 640,
+            maximized: false,
+            dpi: 96,
+        };
+        let text = placed.to_text();
+        // Power cut mid-write, hand edits, another format's keys:
+        // every one opens the usual way instead of somewhere odd.
+        for torn in [
+            text.replace("dpi=96\n", ""),               // missing field
+            text.replace("maximized=0", "maximized=2"), // flag not 0/1
+            text.replace("width=960", "width=-960"),    // negative size
+            text.replace("dpi=96", "dpi=0"),            // no such screen
+            format!("{text}width=800\n"),               // repeated key
+            format!("{text}\n"),                        // blank line
+            text.replace("left=10", "left=99999999999999999999"),
+        ] {
+            assert_eq!(Placement::from_text(&torn), None, "{torn:?}");
+        }
+    }
+
+    #[test]
+    fn a_gone_monitor_lands_on_the_first_screen_not_the_last() {
+        let placed = Placement {
+            left: 9_000,
+            top: 9_000,
+            width: 960,
+            height: 640,
+            maximized: true,
+            dpi: 96,
+        };
+        let clamped = placed.clamped(
+            &[(0, 0, 1_920, 1_040), (1_920, 0, 3_840, 1_040)],
+            96,
+            640,
+            440,
+        );
+        assert_eq!(
+            (clamped.left, clamped.top),
+            (960, 400),
+            "fully inside the first (primary) screen"
+        );
+        assert!(clamped.maximized, "the flag survives the move");
+        // A screen smaller than the minimum: the window fits the
+        // screen rather than starting partly off it.
+        let tiny = placed.clamped(&[(0, 0, 800, 500)], 96, 640, 440);
+        assert_eq!(
+            (tiny.left, tiny.top, tiny.width, tiny.height),
+            (0, 0, 800, 500)
+        );
     }
 
     #[test]
