@@ -2261,13 +2261,11 @@ fn draw_toast(
         return;
     }
     let font = draw.font_weight(12.0, crate::sys::text::Weight::Semibold);
-    let text_w = draw
-        .measure(text, font)
-        .min(points.x - draw.z(120.0))
-        .max(0.0);
     let icon_side = draw.z(16.0);
     // 16 padding, icon, 10 gap, text, 16 padding: the same clear
-    // space at both ends of the pill.
+    // space at both ends of the pill. The text budget is what is
+    // left after the icon, padding, Undo and a window margin, so
+    // the pill never outgrows a small window at high zoom.
     let undo_w = if state.toast_action.is_some() {
         draw.measure(
             "Undo",
@@ -2276,7 +2274,12 @@ fn draw_toast(
     } else {
         0.0
     };
-    let width = text_w + icon_side + draw.z(10.0) + draw.z(32.0) + undo_w;
+    let chrome = icon_side + draw.z(10.0) + draw.z(32.0) + undo_w;
+    let text_w = draw
+        .measure(text, font)
+        .min((points.x - draw.z(24.0) - chrome).max(0.0))
+        .max(0.0);
+    let width = (text_w + chrome).min((points.x - draw.z(24.0)).max(0.0));
     let rise = (1.0 - appear) * draw.z(18.0);
     let rect = Rect::new(
         (points.x - width) / 2.0,
@@ -3471,7 +3474,12 @@ fn draw_tooltip(
         .scaled(draw.zoom),
     );
     draw.label(
-        Rect::new(tip.left() + draw.z(10.0), tip.top(), text_w, tip.height),
+        Rect::new(
+            tip.left() + draw.z(10.0),
+            tip.top(),
+            text_w.min((tip.width - draw.z(20.0)).max(0.0)),
+            tip.height,
+        ),
         &text,
         font,
         t.text,
