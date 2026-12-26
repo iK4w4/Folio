@@ -484,6 +484,17 @@ fn resize_edges(x: f32, y: f32, w: f32, h: f32, edge: f32) -> (bool, bool, bool,
     (x < edge, x >= w - edge, y < edge, y >= h - edge)
 }
 
+/// Is `point` on the note list's blank space — inside the list but
+/// not on its scrollbar lane? Cards, the search field and the
+/// folders row carry their own hits above the list's, so reaching
+/// here with the list hit already means blank space (below the
+/// last card, between cards, or an empty list); only the lane,
+/// which shares the list rectangle, must be carved out, and only
+/// while the list actually scrolls and the lane is drawn.
+fn list_blank_at(point: Point, list: Rect, lane: f32, scrolls: bool) -> bool {
+    list.contains(point) && !(scrolls && point.x >= list.right() - lane)
+}
+
 /// The editor row under content-space `y`: the row containing it, the
 /// first row for a press above the text, the last for a press below it.
 /// (Falling back to the last row for both put the caret at the end of
@@ -1834,15 +1845,37 @@ impl App {
             ),
             None => 1.0,
         };
+        let pixels = window::size(window);
+        if pixels.width == 0 || pixels.height == 0 {
+            return;
+        }
+        // The swap chain follows the client area every frame, not
+        // only on WM_SIZE: a resize message can be parked, dropped
+        // or never sent (reopening maximized sent it before the
+        // owner was listening), and a stale chain draws cropped
+        // into the top-left with black everywhere else. Layout and
+        // the scene surface already read the live size; the chain
+        // now reconciles the same way, so the whole class of
+        // missed-resize bugs heals on the next frame.
+        let mut lost = false;
+        if let (Some(gfx), Some(chain)) = (&self.gfx, &mut self.chain)
+            && chain.size() != pixels
+        {
+            if let Err(error) = chain.resize(gfx, pixels) {
+                lost = gfx::is_device_lost(&error) || gfx.is_lost();
+                self.log.error(&error.into());
+            }
+            self.surface = None;
+        }
+        if lost {
+            self.recover_device(window);
+            return;
+        }
         let (Some(gfx), Some(chain), Some(text), Some(icons)) =
             (&self.gfx, &self.chain, &self.text, &mut self.icons)
         else {
             return;
         };
-        let pixels = window::size(window);
-        if pixels.width == 0 || pixels.height == 0 {
-            return;
-        }
         if self.surface.is_none() || self.surface_size != pixels {
             match gfx.surface(pixels) {
                 Ok(surface) => {
@@ -3124,6 +3157,31 @@ impl App {
                 self.open_note_menu(folder, name, trash);
             }
             Some(Hit::ScopeFolder(name)) => self.open_folder_menu(name),
+            Some(Hit::ScrollList) => {
+                // Blank space in the note list (below the last
+                // card, between cards, an empty list): create
+                // here. The scrollbar lane shares the list
+                // rectangle and is not blank space.
+                let scrolls = self
+                    .scene_scroll_regions
+                    .iter()
+                    .any(|region| !region.drawer && region.max > 0.0);
+                let lane = crate::ui::layout::space::SCROLL_LANE * self.zoom();
+                // The list rectangle as last drawn (the frame's
+                // own list field is never filled in).
+                let list = self
+                    .hits
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(_, hit)| *hit == Hit::ScrollList)
+                    .map(|(rect, _)| *rect);
+                if list.is_some_and(|list| list_blank_at(self.mouse, list, lane, scrolls)) {
+                    self.open_list_blank_menu();
+                } else {
+                    self.state.menu = None;
+                }
+            }
             Some(Hit::EditorArea) => {
                 self.state.focus = Focus::Editor;
                 self.open_editor_text_menu();
@@ -4077,6 +4135,27 @@ impl App {
         });
     }
 
+    /// Right-click on the note list's blank space: create here, in
+    /// the current folder or scope. Two items only — the same
+    /// menu surface, icons and hints as every other Folio menu.
+    fn open_list_blank_menu(&mut self) {
+        use crate::ui::icons::Icon;
+        self.state.menu = Some(Menu {
+            x: self.mouse.x,
+            y: self.mouse.y,
+            width: 220.0 * self.zoom(),
+            items: vec![
+                Self::menu_item_hint("New note", Some(Icon::Plus), MenuAction::NewNote, "Ctrl+N"),
+                Self::menu_item("New folder", Some(Icon::FolderPlus), MenuAction::NewFolder),
+            ],
+            active: None,
+            submenu: None,
+            kind: MenuKind::ListBlank,
+            keyboard: false,
+            scroll: 0.0,
+        });
+    }
+
     fn open_sort_menu(&mut self) {
         let items = [Sort::Created, Sort::Newest, Sort::Oldest, Sort::Az]
             .into_iter()
@@ -4601,6 +4680,16 @@ impl App {
             ) => {
                 let answer = adapter::export_html(&self.store, folder, file_name);
                 self.show_adapter(answer);
+            }
+            (_, MenuAction::NewNote) => {
+                self.actions().new_note();
+                self.state.focus = Focus::Editor;
+            }
+            (_, MenuAction::NewFolder) => {
+                self.state.folder_name.clear();
+                self.state.folder_edit = crate::ui::core::FieldEdit::default();
+                self.open_dialog(Dialog::FolderForm { error: None });
+                self.state.focus = Focus::FolderName;
             }
             (_, MenuAction::ImportFolder) => {
                 self.start_import_folder();
@@ -7361,6 +7450,37 @@ mod drag_tests {
         assert_eq!(press_hit(Some(Hit::EditorArea)), Some(Hit::EditorArea));
         assert_eq!(press_hit(Some(Hit::ScrollList)), Some(Hit::ScrollList));
         assert_eq!(press_hit(None), None);
+    }
+
+    #[test]
+    fn list_blank_space_is_inside_the_list_but_not_on_its_scrollbar() {
+        for zoom in [0.9, 1.0, 1.5] {
+            let list = Rect::new(24.0, 120.0, 300.0 * zoom, 500.0);
+            let lane = 12.0 * zoom;
+            // Below the last card, and an empty list's middle.
+            assert!(list_blank_at(Point::new(100.0, 600.0), list, lane, true));
+            assert!(list_blank_at(Point::new(100.0, 300.0), list, lane, false));
+            // The scrollbar lane, only while it is drawn.
+            let on_lane = Point::new(list.right() - lane / 2.0, 300.0);
+            assert!(!list_blank_at(on_lane, list, lane, true));
+            assert!(list_blank_at(on_lane, list, lane, false));
+            // Just left of the lane is still blank space.
+            assert!(list_blank_at(
+                Point::new(list.right() - lane - 0.5, 300.0),
+                list,
+                lane,
+                true
+            ));
+            // Search field and folders row live above the list;
+            // the editor is right of it. Neither is blank space.
+            assert!(!list_blank_at(Point::new(100.0, 60.0), list, lane, true));
+            assert!(!list_blank_at(
+                Point::new(list.right() + 40.0, 300.0),
+                list,
+                lane,
+                true
+            ));
+        }
     }
 
     #[test]
