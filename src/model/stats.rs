@@ -44,14 +44,34 @@ fn count_words_chars(text: &str) -> (usize, usize) {
     let mut chars = 0usize;
     let mut in_run = false;
     let mut any_non_ws = false;
-    for c in text.chars() {
+    // Byte loop with an ASCII fast path: stats recount on every
+    // edit, and decoding every character of a huge ASCII note
+    // cost ~55 ms a keystroke. Non-ASCII decodes one char at a
+    // time with exactly the rules the char loop had.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            chars += 1;
+            if !b.is_ascii_whitespace() {
+                any_non_ws = true;
+            }
+            if b.is_ascii_alphanumeric() {
+                if !in_run {
+                    words += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+            continue;
+        }
+        let c = text[i..].chars().next().expect("valid UTF-8");
+        i += c.len_utf8();
         chars += 1;
-        // Fast paths first: the Unicode property tables are the
-        // cost on a large note, and ASCII plus Arabic-script
-        // letters are nearly all of this user's text.
-        let (is_ws, is_alnum) = if c.is_ascii() {
-            (c.is_ascii_whitespace(), c.is_ascii_alphanumeric())
-        } else if matches!(c, '\u{0621}'..='\u{064a}' | '\u{0660}'..='\u{06d3}' | '\u{06f0}'..='\u{06f9}')
+        let (is_ws, is_alnum) = if matches!(c, '\u{0621}'..='\u{064a}' | '\u{0660}'..='\u{06d3}' | '\u{06f0}'..='\u{06f9}')
         {
             (false, !is_joiner(c) && c != '\u{0640}')
         } else {

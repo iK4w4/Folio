@@ -5,6 +5,67 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.3] - 2026-12-26
+
+## What's different since 2.3.2
+
+### Changed
+- **Large libraries open faster** — scanning 10,000 notes dropped from about 570 ms to about 440 ms in local measurement, by sorting on cached name keys and reading entry types from the directory listing instead of stat-ing every file
+- **Typing in a huge note** — word and character counts for a 10 MB note recount in about half the time (about 55 ms to about 26 ms locally), so the footer keeps up with typing
+- **HTML export of a huge note** — about 480 ms to about 285 ms locally for a 10 MB note, from bulk-copy escaping and not copying the note before parsing it
+- **Typing in large notes** — word counts come from one scan instead of three, and the toolbar fence check is one pass instead of two
+- **Text on tinted fills** — chosen buttons, tag chips, chosen cards, the quick switcher's active row, hovered menu rows and danger-ghost buttons are part of the contrast derivation, and the main text colour steps with the rest
+
+### Fixed
+- **Autosave while typing** — a long unbroken typing burst now saves at least every five seconds instead of only after a pause, so a crash cannot lose the whole burst
+- **Restoring a draft** — the restored text is saved at once and the draft is cleared only when that save lands, instead of being cleared first and saved half a second later
+- **Backup freshness** — notes changed outside Folio now mark the backup for rewrite, instead of leaving All Notes.txt stale until the next edit inside Folio
+- **Backup safety** — accepting a smaller library scan is refused when the previous backup cannot be kept aside first, instead of proceeding with a single copy
+- **Settings recovery** — a corrupt settings file no longer rotates over the previous copy recovery just used, so the rescue generation stays intact
+- **File publishing** — replacing a file is one atomic swap on Windows, so a crash or failed publish never leaves the target deleted with the new content lost
+- **Import limits** — dropped-file imports share the folder import size limit, and a file whose decoded text passes the note size limit is skipped instead of creating a note Folio cannot open
+- **Oversized paste** — clipboard text past the note size limit is refused whole instead of hanging the paste
+- **Linked pictures** — a dropped picture that is a link, and a linked assets folder, are refused instead of being followed outside the library
+- **Network paths** — a launch path on a network share is refused before Windows is asked to reach that server
+- **Crafted notes and settings** — a note full of unclosed tags no longer makes the preview crawl, and a settings file full of duplicate keys no longer stalls startup
+- **Search folding** — Urdu heh forms, the Arabic decimal and thousands separators and percent sign, and one decomposing letter now fold to their common forms, so those spellings find each other
+- **Paragraph direction** — direction now comes from the full bidi tables, so strong right-to-left marks and every right-to-left script count
+- **IME composition** — keys and characters are left to the IME while a composition is open, instead of also acting in the app underneath it
+- **Spell checking long lines** — chunks break at spaces instead of cutting a word in half and flagging both halves
+- **Selected text in fields** — the selected words are drawn in the selection's own text colour, so they stay readable on the highlight in every palette
+- **Editor highlights** — selection and find tints are capped per palette so the words under them stay readable, and the current find match keeps a ring where the cap levels it with the rest
+- **Accent and danger buttons** — hover and press step away from the label colour instead of toward it, so the label never washes out
+- **Right-to-left text** — long field text shifts the mirrored way so the caret stays in view, and overflowing labels keep their start instead of clipping it
+- **Caret at a field edge** — the bar is clamped inside the field instead of half clipping away
+- **Update line** — the status sits centred beside its buttons, stacks under them when narrow instead of wrapping clipped, and the check-for-updates description fits its row
+- **Submenus** — a submenu caps to the larger side's space and never covers its parent menu at high zoom in a small window
+- **Preferences nav** — narrow nav labels show only when the widest name fits its cell, so Appearance no longer clips
+- **Graphics recovery** — a failed device rebuild after a driver reset or sleep is retried from the heartbeat instead of leaving a blank window until restart
+- **Outside changes** — folder-change rescans wait for the burst to go quiet instead of running back-to-back, and a watcher that fails to start is logged and retried instead of silently never watching
+- **Update check** — a check now has a total time limit, so a trickling connection cannot leave it busy for the whole session
+- **Banners** — at most three show at once, so a stack of recovered-draft banners cannot push the editor off the window
+- **Window place** — the final position is written when a move or resize ends, instead of being dropped inside the save debounce
+- **Crafted notes** — a note made of repeated byte-order marks over an invalid byte no longer crashes the scan, and an entity-like sequence in a link no longer panics the preview
+- **Dividers** — the plain border colour has a contrast floor, so divider lines stay visible in every palette
+- **Small alignment** — the scrollbar thumb stays inside its track, the tooltip gap and view-pill shadow scale with zoom, menu top and bottom pads match, preset descriptions get their full height, dialog headers without a subtitle centre, the focus ring follows preset and mode corners, the field selection highlight grows with the font, the footer leaves no gap for a hidden save label, the editor header aligns with the sidebar, disabled icons are clearer, accent bars use the ring colour, field and preview borders draw inside their rects, and wide list markers are no longer clipped
+- **Backup on reopen** — opening Folio now owes All Notes.txt a rewrite, so a backup left stale, deleted or corrupted while Folio was closed is regenerated instead of waiting for the next edit
+- **Draft clearing on save** — a save clears a parked draft only when the draft body itself holds the saved text, so a newer draft survives even when the drafts file is empty, corrupt or behind the body
+- **Truncated backup** — a backup whose header promises more notes than it holds is treated as corrupt, so restoring falls back to the previous backup and a saved copy never passes the truncated file off as verified
+- **Oversized settings** — a settings file too large or unreadable to load counts as corrupt instead of missing, so it recovers from the previous copy, never rotates over it, and is never silently reset to defaults
+- **Update rollback guard** — the guard is written before the exe swap instead of after it, so a crash during the swap still rolls back, and an update that never swapped is never rolled back
+- **Already-gone notes and folders** — acting on a note or folder that is already gone refreshes and says so, instead of a success message and a phantom change in the window
+- **Note deleted outside Folio** — unsaved text in the open note is parked as a draft with a Restore banner and a warning, instead of being stranded when the selection moves on
+- **Restoring a vanished note** — Restore on a note deleted outside Folio now recreates it with the parked text instead of stranding it, a failed park can be retried, and a failed restore keeps its banner
+- **Graphics recovery retries** — a spent recovery budget no longer rewrites drafts and backups every heartbeat while waiting
+- **Local verbatim paths** — a `\\?\C:\` launch path opens normally, while network and device paths stay refused
+- **Table borders** — shared cell edges draw one line again instead of double-thick inside and thin outside
+- **File publishing failure** — a failed atomic swap can no longer delete the only settings or backup file, and linked targets keep their old behaviour
+- **Linked folders** — a folder junction inside Notes is no longer scanned or written through
+- **Crafted notes** — a note full of bare ampersands no longer makes link parsing crawl
+- **Update rollback guard** — version spelling differences no longer clear the guard early, and a crafted attempt count cannot crash the launch
+- **Settings and backup generations** — an empty settings file never rotates over the rescue copy, reopening unchanged keeps both backup generations, and a corrupt backup never rotates over the good previous one
+- **Restore message** — restoring when nothing can be restored now says the backup failed its integrity check instead of claiming the notes are already present
+
 ## [2.3.2] - 2026-12-26
 
 ## What's different since 2.3.1

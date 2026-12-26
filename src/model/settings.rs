@@ -145,7 +145,7 @@ impl Settings {
             version: 0,
             ..Settings::default()
         };
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (key, item) in entries {
             let known = matches!(
                 key.as_str(),
@@ -166,7 +166,7 @@ impl Settings {
             if seen.contains(&key.as_str()) {
                 return None;
             }
-            seen.push(key.as_str());
+            seen.insert(key.as_str());
             if !known {
                 settings
                     .extra_keys

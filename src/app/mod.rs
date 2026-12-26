@@ -581,6 +581,10 @@ struct App {
     /// A frame has been asked for and not drawn yet.
     frame_pending: std::cell::Cell<bool>,
     last_edit: Option<Instant>,
+    /// When the current unsaved burst began: autosave fires after
+    /// 500 ms idle OR 5 s of continuous typing, whichever first,
+    /// so a crash never loses a whole long burst.
+    edit_burst_since: Option<Instant>,
     settings_dirty_since: Option<Instant>,
     search_dirty_since: Option<Instant>,
     spell_dirty_since: Option<Instant>,
@@ -640,6 +644,18 @@ struct App {
     /// When the watcher last caused a rescan, for coalescing a
     /// burst of folder changes into at most one rescan per 250 ms.
     last_reconcile: Option<Instant>,
+    /// Trailing-edge watcher debounce: first and latest wake of the
+    /// current burst, so a change storm rescans once it goes quiet
+    /// (or after a bounded wait), never back-to-back.
+    watch_dirty_since: Option<Instant>,
+    watch_last_wake: Option<Instant>,
+    /// When a failed watcher start may be retried, and whether its
+    /// failure was already logged for this streak.
+    watcher_retry_at: Option<Instant>,
+    watcher_warned: bool,
+    /// Last device-recovery attempt from the heartbeat, spacing
+    /// retries of a rebuild that failed transiently.
+    last_recovery_attempt: Option<Instant>,
     update_rx: Option<Receiver<UpdateMsg>>,
     update_cancel: Arc<std::sync::atomic::AtomicBool>,
     update_progress: Arc<std::sync::Mutex<Option<crate::model::update::UpdateProgress>>>,
@@ -704,6 +720,7 @@ impl App {
             high_surrogate: None,
             frame_pending: std::cell::Cell::new(false),
             last_edit: None,
+            edit_burst_since: None,
             settings_dirty_since: None,
             search_dirty_since: None,
             spell_dirty_since: None,
@@ -735,6 +752,11 @@ impl App {
             shown_backup_warning: None,
             present_error_logged: false,
             last_reconcile: None,
+            watch_dirty_since: None,
+            watch_last_wake: None,
+            watcher_retry_at: None,
+            watcher_warned: false,
+            last_recovery_attempt: None,
             update_rx: None,
             update_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             update_progress: Arc::new(std::sync::Mutex::new(None)),
@@ -786,6 +808,9 @@ impl App {
     }
 
     fn mark_edited(&mut self) {
+        if self.edit_burst_since.is_none() {
+            self.edit_burst_since = Some(Instant::now());
+        }
         self.last_edit = Some(Instant::now());
         self.cache.last_edit = Some(Instant::now());
         self.spell_dirty_since = Some(Instant::now());
@@ -834,6 +859,43 @@ impl App {
     }
 }
 
+impl App {
+    fn start_watcher(&mut self, window: Window) {
+        let dirty = self.watch_dirty.clone();
+        let wake = window.0.0 as isize;
+        match watcher::Watcher::start(&self.folder, move || {
+            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            window::post(
+                Window(windows::Win32::Foundation::HWND(
+                    wake as *mut core::ffi::c_void,
+                )),
+                window::WAKE,
+            );
+        }) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+                self.watcher_retry_at = None;
+                if self.watcher_warned {
+                    // The watch was down: anything that changed in
+                    // the gap is picked up by one rescan. A first
+                    // start needs none — the startup scan just ran.
+                    self.watch_dirty
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.watcher_warned = false;
+            }
+            Err(error) => {
+                self.watcher = None;
+                self.watcher_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                if !self.watcher_warned {
+                    self.watcher_warned = true;
+                    self.log.error(&error);
+                }
+            }
+        }
+    }
+}
+
 impl Events for App {
     fn opened(&mut self, window: Window) -> Result<()> {
         let gfx = Gfx::new()?;
@@ -852,19 +914,11 @@ impl Events for App {
         self.frost = Some(frost);
         GFX.with(|slot| *slot.borrow_mut() = Some(gfx.clone()));
         self.gfx = Some(gfx);
-        // Watch the data folder for changes made outside Folio.
-        let dirty = self.watch_dirty.clone();
-        let wake = window.0.0 as isize;
-        self.watcher = watcher::Watcher::start(&self.folder, move || {
-            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-            window::post(
-                Window(windows::Win32::Foundation::HWND(
-                    wake as *mut core::ffi::c_void,
-                )),
-                window::WAKE,
-            );
-        })
-        .ok();
+        // Watch the data folder for changes made outside Folio. A
+        // failed start is logged and retried from the heartbeat:
+        // silently never watching would hide outside edits for the
+        // whole session.
+        self.start_watcher(window);
         drop::accept_files(window);
         unsafe {
             SetTimer(Some(window.0), 1, 100, None);
@@ -1232,6 +1286,18 @@ impl App {
                 )
             })
             .collect();
+        // Any outside difference — added, removed or edited —
+        // makes the backup stale, so mark it for rewrite instead
+        // of waiting for the next internal edit.
+        let differs = before.len() != after.len()
+            || before.iter().any(|((folder, name), hash)| {
+                after
+                    .get(&(folder.as_str(), name.as_str()))
+                    .is_none_or(|now| now != hash)
+            });
+        if differs {
+            self.store.mark_changed();
+        }
         let changed: Vec<(String, String)> = before
             .into_iter()
             .filter(|((folder, name), hash)| {
@@ -1272,15 +1338,39 @@ impl App {
 
     /// The 100 ms heartbeat: autosave, settings, search, spelling, backup,
     /// watcher, toast and the caret blink.
-    fn tick(&mut self, _window: Window) {
+    fn tick(&mut self, window: Window) {
         if self.closing.get() {
             return;
         }
         let now = Instant::now();
+        // A device rebuild that failed transiently left the window
+        // with no chain/icons: draw_frame can only early-return, so
+        // the heartbeat retries recovery (spaced, budget-bounded
+        // inside recover_device) instead of wedging blank until
+        // restart. After the budget window rolls this also heals.
+        if self.window.is_some()
+            && (self.gfx.is_none() || self.chain.is_none() || self.icons.is_none())
+            && self
+                .last_recovery_attempt
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2))
+        {
+            self.last_recovery_attempt = Some(now);
+            self.recover_device(window);
+        }
+        if self.watcher.is_none()
+            && self.window.is_some()
+            && self.watcher_retry_at.is_some_and(|at| now >= at)
+        {
+            self.start_watcher(window);
+        }
         let mut redraw = false;
         if let Some(since) = self.last_edit {
-            if now.duration_since(since) >= Duration::from_millis(500) {
+            let burst = self
+                .edit_burst_since
+                .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(5));
+            if burst || now.duration_since(since) >= Duration::from_millis(500) {
                 self.last_edit = None;
+                self.edit_burst_since = None;
                 self.actions().flush_current();
                 redraw = true;
             }
@@ -1318,21 +1408,30 @@ impl App {
             .watch_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            // Coalesce bursts: Folio's own writes (log, settings,
-            // backup, placement) land in the watched folder too, so
-            // a change storm must not become a rescan storm. A
-            // skipped burst re-arms the flag and lands on a later
-            // tick, at most 250 ms behind.
-            let due = self
+            if self.watch_dirty_since.is_none() {
+                self.watch_dirty_since = Some(now);
+            }
+            self.watch_last_wake = Some(now);
+        }
+        if let (Some(first), Some(last)) = (self.watch_dirty_since, self.watch_last_wake) {
+            // Trailing edge: Folio's own writes (log, settings,
+            // backup, placement) land in the watched folder too, and
+            // a sync client can touch files continuously. Rescan
+            // once the burst has been quiet 400 ms, or after 2 s at
+            // the latest, and never more often than every 250 ms —
+            // a storm must not become back-to-back full rescans on
+            // the window thread.
+            let quiet = now.duration_since(last) >= Duration::from_millis(400);
+            let bounded = now.duration_since(first) >= Duration::from_secs(2);
+            let spaced = self
                 .last_reconcile
                 .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(250));
-            if due {
+            if (quiet || bounded) && spaced {
+                self.watch_dirty_since = None;
+                self.watch_last_wake = None;
                 self.last_reconcile = Some(now);
                 self.reconcile();
                 redraw = true;
-            } else {
-                self.watch_dirty
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
         if now >= self.backup_due {
@@ -2967,8 +3066,8 @@ impl App {
             if let Some((folder, name)) = self.drag_note.take() {
                 if let Some(dest) = self.drop_folder(self.mouse) {
                     if dest != folder {
-                        self.actions().move_note(&folder, &name, &dest);
-                        if self.state.dialog.is_none() {
+                        let moved = self.actions().move_note(&folder, &name, &dest);
+                        if moved && self.state.dialog.is_none() {
                             self.toast(if dest.is_empty() {
                                 "Moved to No folder".to_string()
                             } else {
@@ -3493,9 +3592,9 @@ impl App {
     fn trash_instant(&mut self, folder: &str, name: &str) {
         if let Some(trash_name) = self.actions().trash_note(folder, name) {
             self.state.toast_undo_trash("Moved to Trash", trash_name);
-        } else if self.state.dialog.is_none() {
-            self.toast("Could not move the note to Trash");
         }
+        // A refused trash already said why (dialog or the
+        // already-gone toast); never overwrite it here.
         self.ask_frame();
     }
 
@@ -3563,7 +3662,20 @@ impl App {
     /// one plain message, and the process, window and drafts all
     /// stay — closing and restarting is the person's call.
     fn recover_device(&mut self, window: Window) {
-        // Drafts first: every dirty session is parked on disk
+        // Budget first: with it spent, the heartbeat retries
+        // every two seconds, and re-parking every draft and
+        // re-flushing on each retry would write to disk forever
+        // for a rebuild that is not going to run. The first
+        // attempt already parked everything.
+        let now_ms = self.recovery_epoch.elapsed().as_millis() as u64;
+        if !self.recovery.try_recover(now_ms) {
+            if !self.device_lost_told {
+                self.device_lost_told = true;
+                dialog::device_lost(Some(window));
+            }
+            return;
+        }
+        // Drafts next: every dirty session is parked on disk
         // before anything graphical is touched, and the open
         // note gets its normal flush too.
         let dirty: Vec<(String, String, String, String)> = self
@@ -3585,14 +3697,6 @@ impl App {
             let _ = self.store.save_draft(folder, name, text, base);
         }
         self.flush_current();
-        let now_ms = self.recovery_epoch.elapsed().as_millis() as u64;
-        if !self.recovery.try_recover(now_ms) {
-            if !self.device_lost_told {
-                self.device_lost_told = true;
-                dialog::device_lost(Some(window));
-            }
-            return;
-        }
         // Drop the old device's whole set before making the new
         // one: chain, surface, frost, icons, logo bitmaps and
         // cached preview pictures all belong to the dead device.
@@ -3816,9 +3920,8 @@ impl App {
                     self.state.toast = None;
                     if self.actions().restore_note_quiet(&file_name) {
                         self.toast("Note restored");
-                    } else {
-                        self.toast("Could not restore the note");
                     }
+                    // A refused restore already said why.
                 }
             }
             Hit::ToolbarOverflow => self.open_toolbar_menu(),
@@ -3953,15 +4056,40 @@ impl App {
         else {
             return false;
         };
-        if draft.recovered_orphan {
-            // The note it belonged to is unknown: keep the text
-            // as a new note instead of dropping it into a note
-            // that may not be its own.
-            return match self.store.create_note("", &draft.content) {
+        // A draft whose note is in no pool — deleted outside
+        // Folio while its text was unsaved, then parked — has
+        // nothing to restore into: selecting the ghost and
+        // flushing would fail NotFound, drop the banner and
+        // strand the text again. Bring it back as a new note in
+        // its folder instead, as a recovered orphan is brought
+        // back in the root.
+        let vanished = ![&self.state.notes, &self.state.archive, &self.state.trash]
+            .iter()
+            .any(|pool| {
+                pool.iter()
+                    .any(|note| note.folder == folder && note.file_name == name)
+            });
+        if draft.recovered_orphan || vanished {
+            // The note it belonged to is unknown, or gone: keep
+            // the text as a new note instead of dropping it into
+            // a note that may not be its own.
+            self.actions().flush_current();
+            let home = if draft.recovered_orphan
+                || folder.eq_ignore_ascii_case(crate::model::names::ARCHIVE_FOLDER)
+            {
+                ""
+            } else {
+                folder
+            };
+            return match self.store.create_note(home, &draft.content) {
                 Ok(note) => {
                     if self.state.scope.read_only() {
                         self.state.scope = Scope::All;
                     }
+                    // The ghost session's text now lives in the
+                    // new note; leaving it would keep a dirty
+                    // Orphan nothing can reach.
+                    self.state.sessions.remove(&format!("{folder}\n{name}"));
                     let id = note.id();
                     self.actions().insert_note(note);
                     self.state.selected = Some(id);
@@ -3986,7 +4114,11 @@ impl App {
             session.history.reset(&draft.content, caret);
         }
         self.mark_edited();
-        let _ = self.store.clear_draft(folder, name, "");
+        // Save now instead of clearing the draft and waiting for
+        // autosave: the save parks the draft first and clears it
+        // only once the note lands, so a crash in between loses
+        // nothing.
+        self.actions().flush_current();
         true
     }
 
@@ -4729,8 +4861,7 @@ impl App {
                 MenuAction::SaveCopy,
             ) => self.actions().save_copy(folder, file_name),
             (MenuKind::Note { file_name, .. }, MenuAction::RestoreNote) => {
-                self.actions().restore_note(file_name);
-                if self.state.dialog.is_none() {
+                if self.actions().restore_note(file_name) && self.state.dialog.is_none() {
                     self.toast("Note restored");
                 }
             }
@@ -4901,8 +5032,7 @@ impl App {
             "restore-last" => {
                 if let Some(note) = self.state.trash.first() {
                     let name = note.file_name.clone();
-                    self.actions().restore_note(&name);
-                    if self.state.dialog.is_none() {
+                    if self.actions().restore_note(&name) && self.state.dialog.is_none() {
                         self.toast("Note restored");
                     }
                 } else {
@@ -5206,8 +5336,7 @@ impl App {
                 self.show_adapter(answer);
             }
             ConfirmAction::DeleteForever { file_name } => {
-                self.actions().delete_forever(&file_name);
-                if self.state.dialog.is_none() {
+                if self.actions().delete_forever(&file_name) && self.state.dialog.is_none() {
                     self.toast("Deleted forever");
                 }
             }
@@ -5218,8 +5347,7 @@ impl App {
                 }
             }
             ConfirmAction::DeleteFolder { name } => {
-                self.actions().delete_folder(&name);
-                if self.state.dialog.is_none() {
+                if self.actions().delete_folder(&name) && self.state.dialog.is_none() {
                     self.toast("Folder deleted — its notes moved to No folder");
                 }
             }
@@ -5228,8 +5356,12 @@ impl App {
                 self.actions().rename_folder(&name, &new_name);
             }
             ConfirmAction::DraftConflict => {
-                if let Some((folder, name)) = self.state.pending_draft.take() {
-                    self.restore_draft(&folder, &name);
+                if let Some((folder, name)) = self.state.pending_draft.take()
+                    && self.restore_draft(&folder, &name)
+                {
+                    // Only a restore that landed drops the banner;
+                    // a refused one keeps it, like the plain
+                    // Restore button.
                     self.state.banners.retain(|b| !matches!(b, Banner::Draft { folder: f, file_name: n, .. } if f == &folder && n == &name));
                 }
             }
@@ -5921,6 +6053,12 @@ impl App {
 
     /// True when the key was handled and Windows should not see it again.
     fn key_down(&mut self, window: Window, wparam: WPARAM) -> bool {
+        // While an IME composition is open it owns the keys:
+        // acting on them here too double-inserts or moves focus
+        // out from under the composition.
+        if self.ime.is_composing() {
+            return true;
+        }
         let vk = wparam.0 as u32;
         let ctrl = key_down_now(VK_CONTROL.0 as i32);
         let shift = key_down_now(VK_SHIFT.0 as i32);
@@ -6008,8 +6146,7 @@ impl App {
                     // Shift+T restore last trashed
                     if let Some(note) = self.state.trash.first() {
                         let name = note.file_name.clone();
-                        self.actions().restore_note(&name);
-                        if self.state.dialog.is_none() {
+                        if self.actions().restore_note(&name) && self.state.dialog.is_none() {
                             self.toast("Note restored");
                         }
                     }
@@ -6738,6 +6875,9 @@ impl App {
     /// `WM_CHAR`. A character past U+FFFF (an emoji, say) arrives as two
     /// UTF-16 halves in two messages; the first is held for the second.
     fn char_input(&mut self, wparam: WPARAM) {
+        if self.ime.is_composing() {
+            return;
+        }
         let unit = wparam.0 as u32;
         let ch = match unit {
             0xD800..=0xDBFF => {
@@ -7232,6 +7372,24 @@ fn note_identity(folder: &Path, path: &Path) -> Option<(String, String)> {
     if !crate::model::names::is_safe_bare_md_name(name) {
         return None;
     }
+    // A network path is refused before canonicalising: even that
+    // would make Windows reach out to the named server. The one
+    // double-slash form allowed is the verbatim local drive
+    // (`\\?\C:\…`), which names this machine only; verbatim UNC
+    // (`\\?\UNC\…`) and device paths stay refused.
+    let raw = path.as_os_str().to_string_lossy();
+    let head = raw.as_bytes();
+    if head.len() >= 2 && matches!(head[0], b'/' | b'\\') && matches!(head[1], b'/' | b'\\') {
+        let verbatim_drive = head.len() >= 7
+            && head[2] == b'?'
+            && matches!(head[3], b'/' | b'\\')
+            && head[4].is_ascii_alphabetic()
+            && head[5] == b':'
+            && matches!(head[6], b'/' | b'\\');
+        if !verbatim_drive {
+            return None;
+        }
+    }
     let canonical = path.canonicalize().ok()?;
     let notes = folder.join("Notes").canonicalize().ok()?;
     let relative = canonical.strip_prefix(&notes).ok()?;
@@ -7535,5 +7693,63 @@ mod drag_tests {
             assert_eq!(editor_row_at(&rows, row_h * 10.0), Some(rows[2]));
             assert_eq!(editor_row_at(&[], 0.0), None);
         }
+    }
+
+    #[test]
+    fn restoring_a_vanished_notes_draft_brings_the_text_back() {
+        // The parked-draft banner for a note deleted outside
+        // Folio: Restore must recreate the text as a note, not
+        // select the ghost, fail the save and drop the banner.
+        let scratch = crate::model::scratch::Scratch::new("restore-vanished");
+        let store = Arc::new(Store::for_test(scratch.path()));
+        store
+            .save_draft("", "ghost.md", "Kept title\nbody", "base")
+            .unwrap();
+        let state = State::new(crate::model::settings::Settings::default());
+        let mut app = App::new(
+            Arc::new(Log::open(scratch.path())),
+            scratch.path().to_path_buf(),
+            store.clone(),
+            state,
+        );
+        assert!(app.restore_draft("", "ghost.md"));
+        assert!(
+            app.state
+                .notes
+                .iter()
+                .any(|note| note.content == "Kept title\nbody"),
+            "restored text is a live note"
+        );
+        assert_eq!(
+            app.state.selected_note().map(|note| note.content.as_str()),
+            Some("Kept title\nbody")
+        );
+        assert!(store.drafts().is_empty(), "draft cleared once landed");
+    }
+
+    #[test]
+    fn note_identity_refuses_network_paths_but_not_verbatim_local_ones() {
+        let scratch = crate::model::scratch::Scratch::new("note-identity");
+        let notes = scratch.path().join("Notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("note.md"), "text").unwrap();
+        // Network and verbatim-UNC forms never reach the disk.
+        assert_eq!(
+            note_identity(scratch.path(), Path::new(r"\\server\share\Notes\note.md")),
+            None
+        );
+        assert_eq!(
+            note_identity(
+                scratch.path(),
+                Path::new(r"\\?\UNC\server\share\Notes\note.md")
+            ),
+            None
+        );
+        // The verbatim form of the local path still names the note.
+        let verbatim = format!(r"\\?\{}\Notes\note.md", scratch.path().display());
+        assert_eq!(
+            note_identity(scratch.path(), Path::new(&verbatim)),
+            Some((String::new(), "note.md".to_string()))
+        );
     }
 }

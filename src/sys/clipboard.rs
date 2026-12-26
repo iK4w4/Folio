@@ -55,6 +55,12 @@ pub fn get_text() -> Option<String> {
                 return None;
             }
             let room = GlobalSize(memory) / 2;
+            // A note holds at most 32 MiB; a larger clipboard is
+            // refused whole instead of hanging the paste.
+            if room > 32 * 1024 * 1024 {
+                let _ = GlobalUnlock(memory);
+                return None;
+            }
             let units = std::slice::from_raw_parts(pointer, room);
             let end = units.iter().position(|unit| *unit == 0).unwrap_or(room);
             let text = String::from_utf16_lossy(&units[..end]);

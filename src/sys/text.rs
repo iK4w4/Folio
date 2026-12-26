@@ -105,27 +105,13 @@ impl Direction {
     /// letter — what the `dir="auto"` of 1.1.0 did. Text with no letter
     /// reads left to right.
     pub fn of(text: &str) -> Direction {
-        for character in text.chars() {
-            if character.is_alphabetic() {
-                return if is_rtl(character) {
-                    Direction::RightToLeft
-                } else {
-                    Direction::LeftToRight
-                };
-            }
+        // The generated bidi tables, so strong marks (RLM/ALM)
+        // and every RTL script count, not just alphabetic ones.
+        match crate::unicode::props::first_strong_rtl(text) {
+            Some(true) => Direction::RightToLeft,
+            _ => Direction::LeftToRight,
         }
-        Direction::LeftToRight
     }
-}
-
-/// Is this a letter of a script that reads right to left?
-fn is_rtl(character: char) -> bool {
-    matches!(character as u32,
-        0x0590..=0x08FF // Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic
-        | 0xFB1D..=0xFDFF // Hebrew and Arabic forms A
-        | 0xFE70..=0xFEFF // Arabic forms B
-        | 0x10800..=0x10FFF // Cypriot, Phoenician, Kharoshthi, Avestan, and the like
-        | 0x1E800..=0x1EFFF) // Mende Kikakui, Adlam, and the like
 }
 
 /// Whether long lines break at words.

@@ -218,8 +218,10 @@ fn chunks(text: &str) -> Vec<(usize, &str)> {
             last_break = None;
         }
         units += character.len_utf16();
-        if character == '\n' {
-            last_break = Some(offset + 1);
+        if character == '\n' || character.is_whitespace() {
+            // Break after whitespace, never mid-word: a cut word
+            // flags both halves as misspellings.
+            last_break = Some(offset + character.len_utf8());
         }
     }
     if start < text.len() || pieces.is_empty() {
@@ -259,6 +261,20 @@ mod tests {
             joined.push_str(piece);
         }
         assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn chunks_break_at_spaces_not_mid_word() {
+        // One line, no newlines: breaks must land after spaces.
+        let text = "word ".repeat(4_000);
+        let pieces = chunks(&text);
+        for (_, piece) in &pieces[..pieces.len() - 1] {
+            assert!(
+                piece.ends_with(' '),
+                "chunk cut mid-word: ...{:?}",
+                &piece[piece.len() - 8..]
+            );
+        }
     }
 
     #[test]

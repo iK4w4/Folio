@@ -337,7 +337,10 @@ fn push_folded_char(c: char, out: &mut String) {
         // Arabic-keyboard spellings onto the Persian letters.
         '\u{064a}' | '\u{0649}' => out.push('\u{06cc}'), // ي ى -> ی
         '\u{0643}' => out.push('\u{06a9}'),              // ك -> ک
-        '\u{0629}' | '\u{06d5}' => out.push('\u{0647}'), // ة ە -> ه
+        '\u{0629}' | '\u{06be}' | '\u{06c1}' | '\u{06d5}' => out.push('\u{0647}'), // ة ھ ہ ە -> ه
+        '\u{066b}' => out.push('.'),                     // ٫ decimal separator
+        '\u{066c}' => out.push(','),                     // ٬ thousands separator
+        '\u{066a}' => out.push('%'),                     // ٪ percent
         // Arabic-Indic and Persian digits onto ASCII.
         '\u{0660}'..='\u{0669}' => out.push(char::from_digit(c as u32 - 0x660, 10).expect("digit")),
         '\u{06f0}'..='\u{06f9}' => out.push(char::from_digit(c as u32 - 0x6f0, 10).expect("digit")),
@@ -375,7 +378,14 @@ fn fold_piece(c: char, out: &mut String) {
     if matches!(c, '\u{0627}'..='\u{0648}' | '\u{067e}'..='\u{06d3}')
         && !matches!(
             c,
-            '\u{0629}' | '\u{0640}' | '\u{0643}' | '\u{06c0}' | '\u{06c2}'
+            '\u{0629}'
+                | '\u{0640}'
+                | '\u{0643}'
+                | '\u{06be}'
+                | '\u{06c0}'
+                | '\u{06c1}'
+                | '\u{06c2}'
+                | '\u{06d3}'
         )
     {
         out.push(c);
@@ -1816,6 +1826,15 @@ mod tests {
     // are dropped, "ﬁ" is written "fi". 1.1.0 ranges were UTF-16
     // indices; here they are byte offsets, so the expected values
     // for non-ASCII text differ in number, not in what they cover.
+
+    #[test]
+    fn urdu_and_separator_forms_fold_to_the_common_letters() {
+        assert_eq!(fold("\u{06be}\u{06c1}"), "\u{0647}\u{0647}");
+        assert_eq!(fold("\u{06f1}\u{066b}\u{06f5}"), "1.5");
+        assert_eq!(fold("\u{066a}"), "%");
+        // U+06D3 decomposes; the fast path must not swallow it.
+        assert_ne!(fold("\u{06d3}"), "\u{06d3}");
+    }
 
     fn doc(file_name: &str, content: &str) -> Doc {
         Doc {

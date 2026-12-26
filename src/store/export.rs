@@ -459,9 +459,13 @@ impl Store {
             entries = backup::parse(&main_content);
             // A present, valid backup with no entries is the truth
             // (every note was deleted); only a missing main falls
-            // back to the previous generation.
+            // back to the previous generation, and only when that
+            // generation itself verifies — a truncated previous
+            // backup (header count promising entries that are not
+            // there) must not restore as a partial success.
             if entries.is_empty()
                 && (!main_path.exists() || backup::integrity(&main_content) != Integrity::Valid)
+                && backup::integrity(&prev_content) != Integrity::Invalid
             {
                 entries = backup::parse(&prev_content);
             }
@@ -546,6 +550,17 @@ impl Store {
             && entries_empty
         {
             "The backup file 'All Notes.txt' failed its integrity check, and no usable previous backup was found."
+                .to_string()
+        } else if prev_path.exists()
+            && backup::integrity(&prev_content) == Integrity::Invalid
+            && entries_empty
+            && !(main_path.exists() && backup::integrity(&main_content) == Integrity::Valid)
+        {
+            // Also the empty-main case: nothing restored because
+            // the only generation with entries failed its check,
+            // never "already present". A valid empty main is the
+            // truth (every note deleted) and does not land here.
+            "The previous backup file 'All Notes.previous.txt' failed its integrity check, so nothing was restored."
                 .to_string()
         } else if restored_count > 0 {
             let suffix = if failures > 0 {
@@ -983,6 +998,105 @@ mod tests {
             store.restore_backup().unwrap(),
             "The backup file 'All Notes.txt' failed its integrity check, and no usable previous backup was found."
         );
+    }
+
+    #[test]
+    fn restore_falls_back_when_the_main_backup_is_truncated() {
+        let scratch = Scratch::new("restore-truncated-main");
+        let store = Store::for_test(scratch.path());
+        // A truncated newer backup: no trailer, and the header
+        // promises two notes while one entry survives. That is
+        // corruption, not a legacy backup, so the partial entry
+        // must not restore as success.
+        let main_text = backup::render(
+            &[
+                make_note("truncmain.md", "main generation body"),
+                make_note("trunclost.md", "lost generation body"),
+            ],
+            "2026-01-01T00:00:00+00:00",
+        );
+        let truncated = &main_text[..main_text.find("FILE: trunclost.md").unwrap()];
+        assert_eq!(backup::integrity(truncated), Integrity::Invalid);
+        fs::write(store.backup_path(), truncated).unwrap();
+        let prev_text = backup::render(
+            &[make_note("truncprev.md", "previous generation body")],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(store.previous_backup_path(), &prev_text).unwrap();
+
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("integrity check"), "{message}");
+        assert!(message.contains("restored 1 missing note(s)"), "{message}");
+        assert!(store.notes_dir().join("truncprev.md").is_file());
+        assert!(
+            !store.notes_dir().join("truncmain.md").exists(),
+            "the truncated main backup must not restore partially"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_truncated_previous_backup() {
+        let scratch = Scratch::new("restore-truncated-prev");
+        let store = Store::for_test(scratch.path());
+        let prev_text = backup::render(
+            &[
+                make_note("prevonly.md", "previous body"),
+                make_note("prevlost.md", "lost body"),
+            ],
+            "2026-01-01T00:00:00+00:00",
+        );
+        let truncated = &prev_text[..prev_text.find("FILE: prevlost.md").unwrap()];
+        fs::write(store.previous_backup_path(), truncated).unwrap();
+        let _ = fs::remove_file(store.backup_path());
+
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("integrity check"), "{message}");
+        assert!(
+            !store.notes_dir().join("prevonly.md").exists(),
+            "a truncated previous backup must not restore partially"
+        );
+
+        // An empty main beside the truncated previous says the
+        // same, never that everything is already present.
+        fs::write(store.backup_path(), "").unwrap();
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("integrity check"), "{message}");
+        assert!(
+            !store.notes_dir().join("prevonly.md").exists(),
+            "a truncated previous backup must not restore partially"
+        );
+    }
+
+    #[test]
+    fn backup_copy_skips_a_truncated_main_for_the_previous() {
+        let scratch = Scratch::new("backup-copy-truncated");
+        let store = Store::for_test(scratch.path());
+        let _note = store.create_note("", "live body").unwrap();
+        // The truncated main promises two notes, so the guard
+        // refuses regeneration from the one-note library; the
+        // copy must then come from the previous generation, not
+        // from the truncated main dressed up as verified.
+        let main_text = backup::render(
+            &[
+                make_note("copymain.md", "truncated main body"),
+                make_note("copylost.md", "lost body"),
+            ],
+            "2026-01-01T00:00:00+00:00",
+        );
+        let truncated = &main_text[..main_text.find("FILE: copylost.md").unwrap()];
+        fs::write(store.backup_path(), truncated).unwrap();
+        let prev_text = backup::render(
+            &[make_note("copyprev.md", "previous copy body")],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(store.previous_backup_path(), &prev_text).unwrap();
+
+        let documents = scratch.path().join("Documents");
+        let report = store.save_backup_copy_report(Some(&documents)).unwrap();
+        assert_eq!(report.source, BackupCopySource::Previous, "{report:?}");
+        let copied = fs::read_to_string(&report.path).unwrap();
+        assert!(copied.contains("previous copy body"), "{copied}");
+        assert!(!copied.contains("truncated main body"), "{copied}");
     }
 
     #[test]

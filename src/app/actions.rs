@@ -115,6 +115,15 @@ impl<'a> Actions<'a> {
         visible_indices(self.state)
     }
 
+    /// The store said Ok(false): the thing acted on was already
+    /// gone, so nothing happened. Refresh to the truth and say
+    /// so plainly, instead of the success toast and phantom
+    /// in-memory change the caller was about to make.
+    fn already_gone(&mut self) {
+        self.refresh();
+        self.state.toast("Already gone — refreshed");
+    }
+
     pub fn ensure_selection(&mut self) {
         let visible = self.visible_notes();
         let pool = self.state.pool();
@@ -124,8 +133,75 @@ impl<'a> Actions<'a> {
                 .any(|&i| &pool[i].folder == f && &pool[i].file_name == n)
         });
         if !still {
+            self.park_vanished_selected();
+            let visible = self.visible_notes();
+            let pool = self.state.pool();
             self.state.selected = visible.first().map(|&i| pool[i].id());
             self.open_selected(false);
+        }
+    }
+
+    /// The selected note is gone from every pool — deleted or
+    /// renamed outside Folio — and its session holds unsaved
+    /// text. Switching selection silently would strand that text
+    /// in a session nothing can reach, lost on close. Park it as
+    /// a draft with the usual Restore banner and say so, once:
+    /// the session is marked Orphan, so later selection passes
+    /// do not nag again. A note merely filtered out of the
+    /// current view is still in a pool and is left alone.
+    fn park_vanished_selected(&mut self) {
+        let Some((folder, name)) = self.state.selected.clone() else {
+            return;
+        };
+        let exists = [&self.state.notes, &self.state.archive, &self.state.trash]
+            .iter()
+            .any(|pool| {
+                pool.iter()
+                    .any(|note| note.folder == folder && note.file_name == name)
+            });
+        if exists {
+            return;
+        }
+        let key = format!("{folder}\n{name}");
+        let Some(session) = self.state.sessions.get(&key) else {
+            return;
+        };
+        if !session.dirty() || session.read_only() || session.save == SaveState::Orphan {
+            return;
+        }
+        let text = session.buffer.text().to_string();
+        let base = session.base_hash.clone();
+        let title = display::title(&text);
+        match self.store.save_draft(&folder, &name, &text, &base) {
+            Ok(_) => {
+                // Orphan only once the text is actually parked:
+                // marking it before a failed park would bar every
+                // later retry and strand the text for good.
+                if let Some(session) = self.state.sessions.get_mut(&key) {
+                    session.save = SaveState::Orphan;
+                }
+                let bannered = self.state.banners.iter().any(|banner| {
+                    matches!(banner, Banner::Draft { folder: f, file_name: n, .. }
+                        if f == &folder && n == &name)
+                });
+                if !bannered {
+                    self.state.banners.push(Banner::Draft {
+                        folder: folder.clone(),
+                        file_name: name.clone(),
+                        title: title.clone(),
+                        changed_on_disk: false,
+                        recovered_orphan: false,
+                    });
+                }
+                self.state.toast(format!(
+                    "“{title}” is gone from disk. Your unsaved text is kept — Restore in the banner above brings it back."
+                ));
+            }
+            Err(_) => {
+                self.state.toast(format!(
+                    "“{title}” is gone from disk, and its unsaved text could not be parked. It stays in Folio until you close it."
+                ));
+            }
         }
     }
 
@@ -476,7 +552,9 @@ impl<'a> Actions<'a> {
         }
     }
 
-    pub fn move_note(&mut self, folder: &str, name: &str, dest: &str) {
+    /// True only when the note actually moved (or was already in
+    /// the destination): the caller gates its "Moved" toast on it.
+    pub fn move_note(&mut self, folder: &str, name: &str, dest: &str) -> bool {
         self.flush_current();
         // A same-name note already in the destination makes the
         // store rename the incoming file (`_moved`), and its answer
@@ -492,7 +570,7 @@ impl<'a> Actions<'a> {
             .store
             .move_notes(&[(folder.to_string(), name.to_string())], dest)
         {
-            Ok(_) => {
+            Ok(true) => {
                 let session = self.state.sessions.remove(&format!("{folder}\n{name}"));
                 if collision {
                     self.refresh();
@@ -529,8 +607,18 @@ impl<'a> Actions<'a> {
                     }
                     self.open_selected(false);
                 }
+                true
             }
-            Err(error) => self.notice("Move Failed", &error),
+            Ok(false) => {
+                // Nothing matched: the note is already gone. Its
+                // session stays where it is; no phantom move.
+                self.already_gone();
+                false
+            }
+            Err(error) => {
+                self.notice("Move Failed", &error);
+                false
+            }
         }
     }
 
@@ -556,7 +644,7 @@ impl<'a> Actions<'a> {
             .find(|n| n.folder == folder && n.file_name == name)
             .cloned();
         match self.store.delete_note(folder, name) {
-            Ok(_) => {
+            Ok(true) => {
                 self.state.sessions.remove(&format!("{folder}\n{name}"));
                 self.state
                     .notes
@@ -595,6 +683,13 @@ impl<'a> Actions<'a> {
                 }
                 Some(trash_name)
             }
+            Ok(false) => {
+                // Already gone: no session dropped, no phantom
+                // Trash entry, and no Undo for a move that never
+                // happened (None is what keeps Undo away).
+                self.already_gone();
+                None
+            }
             Err(error) => {
                 self.notice("Delete Failed", &error);
                 None
@@ -602,7 +697,9 @@ impl<'a> Actions<'a> {
         }
     }
 
-    pub fn restore_note(&mut self, name: &str) {
+    /// True only when the note actually came back: the caller
+    /// gates its "Note restored" toast on it.
+    pub fn restore_note(&mut self, name: &str) -> bool {
         if self.restore_note_quiet(name) {
             if let Some(note) = self.state.notes.iter().find(|n| n.file_name == name) {
                 let id = note.id();
@@ -614,6 +711,9 @@ impl<'a> Actions<'a> {
                 self.state.selected = Some(id);
                 self.open_selected(true);
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -621,7 +721,7 @@ impl<'a> Actions<'a> {
     /// where they are (the Undo toast, restoring several in a row).
     pub fn restore_note_quiet(&mut self, name: &str) -> bool {
         match self.store.restore_note(name) {
-            Ok(_) => {
+            Ok(true) => {
                 if let Some(at) = self.state.trash.iter().position(|n| n.file_name == name) {
                     let mut note = self.state.trash.remove(at);
                     note.trashed_at = None;
@@ -634,6 +734,10 @@ impl<'a> Actions<'a> {
                 }
                 true
             }
+            Ok(false) => {
+                self.already_gone();
+                false
+            }
             Err(error) => {
                 self.notice("Restore Failed", &error);
                 false
@@ -641,14 +745,24 @@ impl<'a> Actions<'a> {
         }
     }
 
-    pub fn delete_forever(&mut self, name: &str) {
+    /// True only when the note was actually destroyed: the
+    /// caller gates its "Deleted forever" toast on it.
+    pub fn delete_forever(&mut self, name: &str) -> bool {
         match self.store.delete_permanent(name) {
-            Ok(_) => {
+            Ok(true) => {
                 self.state.trash.retain(|n| n.file_name != name);
                 self.state.notes_changed();
                 self.ensure_selection();
+                true
             }
-            Err(error) => self.notice("Delete Failed", &error),
+            Ok(false) => {
+                self.already_gone();
+                false
+            }
+            Err(error) => {
+                self.notice("Delete Failed", &error);
+                false
+            }
         }
     }
 
@@ -772,16 +886,17 @@ impl<'a> Actions<'a> {
         Ok(())
     }
 
-    pub fn rename_folder(&mut self, old: &str, new: &str) {
+    /// True only when the folder was actually renamed.
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> bool {
         if let Some(message) = crate::model::names::validate_folder_name(new) {
             self.state.dialog = Some(Dialog::Notice {
                 title: "Rename Failed".into(),
                 message,
             });
-            return;
+            return false;
         }
         match self.store.rename_folder(old, new.trim()) {
-            Ok(_) => {
+            Ok(true) => {
                 let new = new.trim().to_string();
                 if self.state.scope == Scope::Folder(old.to_string()) {
                     self.state.scope = Scope::Folder(new.clone());
@@ -819,14 +934,27 @@ impl<'a> Actions<'a> {
                 }
                 self.state.notes_changed();
                 self.ensure_selection();
+                true
             }
-            Err(error) => self.notice("Rename Failed", &error),
+            Ok(false) => {
+                // Nothing to rename: scope, sessions, selection
+                // and notes keep the old folder name instead of
+                // following a rename that never happened.
+                self.already_gone();
+                false
+            }
+            Err(error) => {
+                self.notice("Rename Failed", &error);
+                false
+            }
         }
     }
 
-    pub fn delete_folder(&mut self, name: &str) {
+    /// True only when the folder was actually deleted: the
+    /// caller gates its "Folder deleted" toast on it.
+    pub fn delete_folder(&mut self, name: &str) -> bool {
         match self.store.delete_folder(name) {
-            Ok(_) => {
+            Ok(true) => {
                 if self.state.scope == Scope::Folder(name.to_string()) {
                     self.state.scope = Scope::All;
                 }
@@ -841,8 +969,18 @@ impl<'a> Actions<'a> {
                     self.state.selected = None;
                 }
                 self.refresh();
+                true
             }
-            Err(error) => self.notice("Delete Failed", &error),
+            Ok(false) => {
+                // Already gone: scope and sessions are not
+                // dropped for a delete that never happened.
+                self.already_gone();
+                false
+            }
+            Err(error) => {
+                self.notice("Delete Failed", &error);
+                false
+            }
         }
     }
 
@@ -1081,5 +1219,236 @@ mod tests {
         // they are edited).
         let notes = vec![note("b.md", 100, 900), note("a.md", 100, 100)];
         assert_eq!(order(Sort::Created, notes), ["a.md", "b.md"]);
+    }
+
+    // Ok(false) from the store means nothing happened. Each test
+    // below seeds the window with a note or folder the empty
+    // store does not have, so the store answers Ok(false), and
+    // checks the window refreshed to the truth with the plain
+    // toast instead of a phantom success.
+    fn rig(test: &str) -> (crate::model::scratch::Scratch, Arc<Store>, State) {
+        let scratch = crate::model::scratch::Scratch::new(test);
+        let store = Arc::new(Store::for_test(scratch.path()));
+        (scratch, store, State::new(Settings::default()))
+    }
+
+    fn toast_text(state: &State) -> &str {
+        state.toast.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    fn seed_ghost_note(state: &mut State) {
+        let ghost = note("ghost.md", 100, 100);
+        state
+            .sessions
+            .insert("\nghost.md".to_string(), NoteSession::new(&ghost));
+        state.notes = vec![ghost];
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+    }
+
+    #[test]
+    fn move_of_a_gone_note_is_not_a_success() {
+        let (_scratch, store, mut state) = rig("move-gone");
+        seed_ghost_note(&mut state);
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(!actions.move_note("", "ghost.md", "Elsewhere"));
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        assert!(state.notes.is_empty());
+        // The session was not rekeyed to the phantom destination.
+        assert!(state.sessions.contains_key("\nghost.md"));
+        assert!(!state.sessions.contains_key("Elsewhere\nghost.md"));
+    }
+
+    #[test]
+    fn trash_of_a_gone_note_offers_no_undo() {
+        let (_scratch, store, mut state) = rig("trash-gone");
+        seed_ghost_note(&mut state);
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert_eq!(actions.trash_note("", "ghost.md"), None);
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        assert!(state.trash.is_empty());
+        assert!(state.sessions.contains_key("\nghost.md"));
+    }
+
+    #[test]
+    fn restore_and_delete_forever_of_a_gone_note_are_not_successes() {
+        let (_scratch, store, mut state) = rig("restore-gone");
+        state.trash = vec![note("ghost.md", 100, 100)];
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(!actions.restore_note("ghost.md"));
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        assert!(state.notes.is_empty());
+        assert!(state.trash.is_empty());
+
+        let (_scratch, store, mut state) = rig("delete-forever-gone");
+        state.trash = vec![note("ghost.md", 100, 100)];
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(!actions.delete_forever("ghost.md"));
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        assert!(state.trash.is_empty());
+    }
+
+    fn seed_ghost_folder(state: &mut State) {
+        let mut ghost = note("ghost.md", 100, 100);
+        ghost.folder = "Ghost".to_string();
+        state
+            .sessions
+            .insert("Ghost\nghost.md".to_string(), NoteSession::new(&ghost));
+        state.notes = vec![ghost];
+        state.folders = vec![crate::model::notes::FolderInfo {
+            name: "Ghost".to_string(),
+            count: 1,
+        }];
+        state.scope = Scope::Folder("Ghost".to_string());
+        state.selected = Some(("Ghost".to_string(), "ghost.md".to_string()));
+    }
+
+    #[test]
+    fn rename_of_a_gone_folder_moves_nothing_in_memory() {
+        let (_scratch, store, mut state) = rig("rename-folder-gone");
+        seed_ghost_folder(&mut state);
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(!actions.rename_folder("Ghost", "New"));
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        // Scope and session keep the old name; no phantom "New".
+        assert_eq!(state.scope, Scope::Folder("Ghost".to_string()));
+        assert!(state.sessions.contains_key("Ghost\nghost.md"));
+        assert!(!state.sessions.contains_key("New\nghost.md"));
+        assert!(state.folders.iter().all(|folder| folder.name != "New"));
+    }
+
+    #[test]
+    fn delete_of_a_gone_folder_drops_nothing_in_memory() {
+        let (_scratch, store, mut state) = rig("delete-folder-gone");
+        seed_ghost_folder(&mut state);
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(!actions.delete_folder("Ghost"));
+        assert_eq!(toast_text(&state), "Already gone — refreshed");
+        assert_eq!(state.scope, Scope::Folder("Ghost".to_string()));
+        assert!(state.sessions.contains_key("Ghost\nghost.md"));
+    }
+
+    #[test]
+    fn vanished_dirty_selected_note_is_parked_not_stranded() {
+        let (_scratch, store, mut state) = rig("vanished-dirty");
+        state.notes = vec![note("other.md", 100, 100)];
+        let ghost = note("ghost.md", 100, 100);
+        let mut session = NoteSession::new(&ghost);
+        session.buffer.set_text("Unsaved title\nbody");
+        state.sessions.insert("\nghost.md".to_string(), session);
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        // Selection moved on, but the text is parked as a draft
+        // with a Restore banner, and the person was told.
+        assert_eq!(
+            state.selected,
+            Some((String::new(), "other.md".to_string()))
+        );
+        assert!(
+            toast_text(&state).contains("gone from disk"),
+            "{}",
+            toast_text(&state)
+        );
+        assert_eq!(
+            state
+                .banners
+                .iter()
+                .filter(|banner| matches!(banner, Banner::Draft { file_name, .. } if file_name == "ghost.md"))
+                .count(),
+            1
+        );
+        assert!(store.drafts().iter().any(|draft| {
+            draft.file_name == "ghost.md" && draft.content == "Unsaved title\nbody"
+        }));
+        assert_eq!(state.sessions["\nghost.md"].save, SaveState::Orphan);
+        // Reselecting the ghost does not park or banner twice.
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        assert_eq!(state.banners.len(), 1);
+    }
+
+    #[test]
+    fn vanished_clean_selected_note_is_quiet() {
+        let (_scratch, store, mut state) = rig("vanished-clean");
+        state.notes = vec![note("other.md", 100, 100)];
+        let ghost = note("ghost.md", 100, 100);
+        state
+            .sessions
+            .insert("\nghost.md".to_string(), NoteSession::new(&ghost));
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        assert_eq!(
+            state.selected,
+            Some((String::new(), "other.md".to_string()))
+        );
+        assert!(state.toast.is_none());
+        assert!(state.banners.is_empty());
+        assert!(store.drafts().is_empty());
+    }
+
+    #[test]
+    fn a_failed_park_does_not_bar_the_retry() {
+        let (scratch, store, mut state) = rig("vanished-park-fails");
+        // A file where the Drafts folder belongs: parking fails.
+        let drafts = scratch.path().join("Drafts");
+        let _ = std::fs::remove_dir_all(&drafts);
+        std::fs::write(&drafts, "not a folder").unwrap();
+        state.notes = vec![note("other.md", 100, 100)];
+        let ghost = note("ghost.md", 100, 100);
+        let mut session = NoteSession::new(&ghost);
+        session.buffer.set_text("Unsaved title\nbody");
+        state.sessions.insert("\nghost.md".to_string(), session);
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        // Not parked, no banner — and not marked Orphan, which
+        // would bar every later attempt.
+        assert!(state.banners.is_empty());
+        assert_ne!(state.sessions["\nghost.md"].save, SaveState::Orphan);
+        // The blocker clears; the next pass parks it for real.
+        std::fs::remove_file(&drafts).unwrap();
+        state.selected = Some((String::new(), "ghost.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        assert_eq!(state.banners.len(), 1);
+        assert_eq!(state.sessions["\nghost.md"].save, SaveState::Orphan);
+        assert!(store.drafts().iter().any(|draft| {
+            draft.file_name == "ghost.md" && draft.content == "Unsaved title\nbody"
+        }));
     }
 }

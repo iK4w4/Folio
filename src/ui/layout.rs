@@ -288,17 +288,30 @@ pub fn place_popup(window: Rect, anchor: Rect, size_w: f32, size_h: f32, margin:
 pub fn place_submenu(window: Rect, parent: Rect, size_w: f32, size_h: f32, margin: f32) -> Rect {
     let margin = margin.max(0.0);
     let gap = margin / 2.0;
-    let w = clamp(size_w, 0.0, (window.width.max(0.0) - 2.0 * margin).max(0.0));
+    // The width caps to the larger side's space beside the
+    // parent, not just to the window: at zoom 150 in a minimum
+    // window neither side holds a full-width submenu, and the
+    // old window cap clamped it back over the parent menu.
+    let right_space = (window.right() - margin - parent.right() - gap).max(0.0);
+    let left_space = (parent.left() - gap - window.left() - margin).max(0.0);
+    let w = clamp(
+        size_w,
+        0.0,
+        right_space
+            .max(left_space)
+            .min((window.width.max(0.0) - 2.0 * margin).max(0.0)),
+    );
     let h = clamp(
         size_h,
         0.0,
         (window.height.max(0.0) - 2.0 * margin).max(0.0),
     );
-    let mut x = parent.right() + gap;
-    if x + w > window.right() - margin {
-        x = parent.left() - w - gap;
-    }
-    x = clamp(
+    let x = if right_space >= w || right_space >= left_space {
+        parent.right() + gap
+    } else {
+        parent.left() - w - gap
+    };
+    let x = clamp(
         x,
         window.left() + margin,
         (window.right() - margin - w).max(window.left() + margin),
@@ -318,6 +331,70 @@ pub fn place_submenu(window: Rect, parent: Rect, size_w: f32, size_h: f32, margi
 /// against the row overlapped the card by that much.
 pub fn submenu_parent(card: Rect, row: Rect) -> Rect {
     Rect::new(card.left(), row.top(), card.width, row.height)
+}
+
+/// The update status line and its buttons, relative to the
+/// block's top-left: label, primary button, optional View
+/// release button, and the block height. Side by side while the
+/// label keeps a readable width; stacked (label, then buttons)
+/// when it would be squeezed, with the View button capped to
+/// the space beside the primary and dropped to its own row
+/// rather than crushing either label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpdateControls {
+    pub label: Rect,
+    pub primary: Rect,
+    pub view: Option<Rect>,
+    pub height: f32,
+}
+
+pub fn update_controls(width: f32, zoom: f32, has_view: bool) -> UpdateControls {
+    let z = |v: f32| v * zoom;
+    let width = width.max(0.0);
+    let btn_w = z(170.0).min(width);
+    let view_w = if has_view { z(110.0) } else { 0.0 };
+    let label_w = width - btn_w - view_w - if has_view { z(20.0) } else { z(12.0) };
+    if label_w >= z(150.0) {
+        let primary = Rect::new(width - btn_w, 0.0, btn_w, z(36.0));
+        let view =
+            has_view.then(|| Rect::new(primary.left() - z(8.0) - view_w, 0.0, view_w, z(36.0)));
+        return UpdateControls {
+            label: Rect::new(0.0, 0.0, label_w.max(0.0), z(36.0)),
+            primary,
+            view,
+            height: z(36.0),
+        };
+    }
+    // Stacked: the label takes the full width, buttons under it.
+    let label = Rect::new(0.0, 0.0, width, z(36.0));
+    let primary = Rect::new(width - btn_w, z(44.0), btn_w, z(36.0));
+    let (view, height) = if !has_view {
+        (None, z(80.0))
+    } else {
+        let beside = (primary.left() - z(8.0)).max(0.0);
+        if beside >= z(64.0) {
+            (
+                Some(Rect::new(
+                    primary.left() - z(8.0) - view_w.min(beside),
+                    z(44.0),
+                    view_w.min(beside),
+                    z(36.0),
+                )),
+                z(80.0),
+            )
+        } else {
+            (
+                Some(Rect::new(0.0, z(88.0), view_w.min(width), z(36.0))),
+                z(124.0),
+            )
+        }
+    };
+    UpdateControls {
+        label,
+        primary,
+        view,
+        height,
+    }
 }
 
 /// Whether keyboard focus should be drawn. This is the standard
@@ -1223,7 +1300,9 @@ mod tests {
                         "gap {} z{zoom}",
                         sub.left() - parent.right()
                     );
-                    assert_eq!(sub.top(), parent.top());
+                    // Top-aligned unless the window's height
+                    // clamps it up (small window, zoom 150).
+                    assert!(sub.top() <= parent.top() + 0.001, "z{zoom}");
                 }
                 assert!(inside(sub, window));
                 // Flipped to the left: same gap on the other side.
@@ -1288,6 +1367,56 @@ mod tests {
                 "flip gap {} z{zoom}",
                 card.left() - sub.right()
             );
+        }
+    }
+
+    #[test]
+    fn submenu_caps_to_the_larger_side_and_never_covers_the_parent() {
+        // Minimum window at zoom 150: a 220-point submenu beside
+        // a 240-point parent fits neither side at full width.
+        for zoom in ZOOMS {
+            let window = Rect::new(0.0, 0.0, 640.0, 440.0);
+            for parent_x in [8.0 * zoom, 200.0, 640.0 - 248.0 * zoom] {
+                let parent = Rect::new(parent_x, 100.0, 240.0 * zoom, 32.0 * zoom);
+                let sub = place_submenu(window, parent, 220.0 * zoom, 200.0 * zoom, 8.0 * zoom);
+                assert!(inside(sub, window), "z{zoom} {sub:?}");
+                assert!(
+                    !overlaps(sub, parent),
+                    "z{zoom} submenu {sub:?} covers parent {parent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_controls_stack_instead_of_squeezing_the_label() {
+        for zoom in ZOOMS {
+            // Wide: one row, label readable, buttons right.
+            let wide = update_controls(560.0 * zoom, zoom, true);
+            assert_eq!(wide.height, 36.0 * zoom);
+            assert!(wide.label.width >= 150.0 * zoom);
+            assert!(!overlaps(wide.label, wide.view.unwrap()));
+            assert!(!overlaps(wide.view.unwrap(), wide.primary));
+            // Narrow: stacked, label full width, nothing overlaps,
+            // everything inside the width.
+            for width in [300.0 * zoom, 220.0 * zoom, 160.0 * zoom] {
+                let c = update_controls(width, zoom, true);
+                assert_eq!(c.label.width, width, "z{zoom} w{width}");
+                assert!(c.height > 36.0 * zoom);
+                for rect in [c.label, c.primary, c.view.unwrap()] {
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= width + 0.001,
+                        "{rect:?}"
+                    );
+                    assert!(rect.bottom() <= c.height + 0.001, "{rect:?}");
+                }
+                assert!(!overlaps(c.label, c.primary));
+                assert!(!overlaps(c.primary, c.view.unwrap()));
+            }
+            // No View button: still stacks when narrow.
+            let c = update_controls(240.0 * zoom, zoom, false);
+            assert!(c.view.is_none());
+            assert_eq!(c.label.width, 240.0 * zoom);
         }
     }
 

@@ -10,15 +10,20 @@ use crate::model::markdown::{self, Align, Block, BlockKind, Span};
 
 /// Escape text for HTML content.
 pub(crate) fn escape_text(text: &str) -> String {
+    // Bulk-copy the runs between specials; per-character pushing
+    // dominates exporting a large note with few specials.
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
+    let mut rest = text;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        out.push_str(&rest[..at]);
+        out.push_str(match rest.as_bytes()[at] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[at + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -229,7 +234,7 @@ fn render_block(block: &Block, out: &mut String) {
 /// The note body as HTML (no document wrapper).
 pub(crate) fn render_body_html(content: &str) -> String {
     let document = markdown::parse(content);
-    let mut out = String::new();
+    let mut out = String::with_capacity(content.len() + content.len() / 8);
     for block in &document.blocks {
         render_block(block, &mut out);
     }

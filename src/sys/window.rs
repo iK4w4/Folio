@@ -681,6 +681,17 @@ unsafe extern "system" fn procedure(
                     None => DefWindowProcW(hwnd, message, wparam, lparam),
                 }
             }
+            WM_EXITSIZEMOVE => {
+                // The trailing edge of the placement debounce: the
+                // final place is written when the move/resize ends,
+                // not dropped because it landed inside the debounce
+                // window — a crash after this reopens here.
+                remember_placement(Window(hwnd), true);
+                match deliver(hwnd, message, wparam, lparam) {
+                    Some(answer) => answer,
+                    None => DefWindowProcW(hwnd, message, wparam, lparam),
+                }
+            }
             WM_DESTROY => {
                 DESTROYED.with(|destroyed| destroyed.set(true));
                 // The final place, written before the owner hears of

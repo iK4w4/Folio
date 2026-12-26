@@ -69,6 +69,16 @@ pub fn copy_dropped_image(notes_dir: &Path, source: &Path) -> std::io::Result<Sa
             format!("not a picture Folio can keep: {}", source.display()),
         ));
     }
+    if source
+        .symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("links are not followed: {}", source.display()),
+        ));
+    }
     let size = std::fs::metadata(source)?.len();
     if size > pure::MAX_ENCODED_IMAGE_BYTES as u64 {
         return Err(std::io::Error::new(
@@ -107,6 +117,16 @@ fn save_named(
     name: impl Fn(u32) -> String,
 ) -> std::io::Result<Saved> {
     let folder = assets_dir(notes_dir);
+    if folder
+        .symlink_metadata()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the assets folder is a link, so pictures are not written through it",
+        ));
+    }
     std::fs::create_dir_all(&folder)?;
     for attempt in 0..1_000u32 {
         let file_name = name(attempt);

@@ -716,6 +716,47 @@ fn selection_pair(mode: Mode, bg: Rgb, accent: Rgb, text: Rgb, on_accent: Rgb) -
     (selection, selection_text)
 }
 
+/// A translucent highlight (editor selection, find matches) over
+/// `surface`, at the strongest alpha up to `cap` that keeps `text`
+/// at 4.5:1 on the composite. A fixed alpha washed the words out
+/// in palettes whose accent sits near the text colour; stepping
+/// the alpha down keeps the tint visible and the text readable.
+pub fn highlight_fill(base: Rgb, cap: f64, surface: Rgb, text: Rgb) -> Rgb {
+    let mut alpha = cap.clamp(0.0, 1.0);
+    while alpha > 0.0 {
+        let fill = base.fade(alpha);
+        if text.contrast(fill.composite_over(surface)) >= 4.5 {
+            return fill;
+        }
+        alpha -= 0.01;
+    }
+    base.fade(0.0)
+}
+
+/// A solid button fill under the pointer: hover and press step
+/// away from the text colour's pole (darker under white text,
+/// lighter under black), so the change is visible and the text
+/// contrast only grows. Stepping toward white on hover and black
+/// on press, as before, broke 4.5:1 on whichever state moved
+/// toward the text.
+pub fn state_fill(
+    base: Rgb,
+    text_on: Rgb,
+    hover: f32,
+    press: f32,
+    hover_amt: f64,
+    press_amt: f64,
+) -> Rgb {
+    let pole = if text_on.luminance() >= 0.18 {
+        BLACK
+    } else {
+        WHITE
+    };
+    let h = f64::from(hover.clamp(0.0, 1.0));
+    let p = f64::from(press.clamp(0.0, 1.0));
+    base.mix(pole, hover_amt * h * (1.0 - p) + press_amt * p)
+}
+
 /// The full token set for one palette, mode and glassiness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -781,12 +822,12 @@ impl Theme {
 
         let (
             bg,
-            text,
+            text_seed,
             raised,
             accent_seed,
             muted_seed,
             faint_seed,
-            border,
+            border_seed,
             surface,
             danger_seed,
             ok_seed,
@@ -833,17 +874,47 @@ impl Theme {
 
         let (accent, accent2, on_accent) = gradient_pair(accent_seed, raw_accent2);
         // The surfaces text actually sits on: bg, raised cards, solid
-        // glass, and the modal surfaces. Every text token steps
-        // against the worst of the whole set.
-        let text_surfaces = [
+        // glass, the modal surfaces, and the tinted fills composite
+        // states paint under text (a chosen choice button at its
+        // strongest tint, which also covers tag chips and chosen
+        // cards; the quick-switcher's active row; a hovered menu
+        // row; a danger-ghost button). Every text token steps
+        // against the worst of the whole set, so no state can wash
+        // its words out.
+        let modal = modal_effective_surface(palette, mode);
+        let strong_fill = glass_strong_fill(palette, mode);
+        let mut text_surfaces = vec![
             bg,
             raised,
             glass.glass_solid,
-            modal_effective_surface(palette, mode),
+            modal,
             modal_effective_surface_over_raised(palette, mode),
-            glass_strong_fill(palette, mode),
+            strong_fill,
+            glass.glass_solid.mix(accent, 0.26),
+            modal.mix(accent, 0.20),
+            strong_fill.mix(accent, 0.14),
+            glass.glass_solid.mix(danger_seed, 0.20),
+            modal.mix(danger_seed, 0.15),
+            strong_fill.mix(danger_seed, 0.12),
         ];
+        // The danger tint is painted with the stepped danger, not
+        // the seed: step once, rebuild the tint surfaces from the
+        // result, and step again against those.
+        let danger_first = danger_seed.ensure_contrast_multi(&text_surfaces, 4.5);
+        let tint_at = text_surfaces.len() - 3;
+        text_surfaces[tint_at] = glass.glass_solid.mix(danger_first, 0.20);
+        text_surfaces[tint_at + 1] = modal.mix(danger_first, 0.15);
+        text_surfaces[tint_at + 2] = strong_fill.mix(danger_first, 0.12);
         let danger = danger_seed.ensure_contrast_multi(&text_surfaces, 4.5);
+        // The main text colour steps too: unstepped it fell under
+        // 4.5:1 on the tinted fills in the palest palettes.
+        let text = text_seed.ensure_contrast_multi(&text_surfaces, 4.5);
+        // Dividers in the plain border colour were near-invisible
+        // in most palettes; floor it like the card border.
+        let border = border_seed.ensure_contrast_multi(
+            &[bg, raised, glass.glass_solid, surface, modal, strong_fill],
+            1.45,
+        );
         let ok = ok_seed.ensure_contrast_multi(&text_surfaces, 4.5);
         let warn = warn_seed.ensure_contrast_multi(&text_surfaces, 4.5);
         let faint = faint_seed.ensure_contrast_multi(&text_surfaces, 4.5);
@@ -860,12 +931,18 @@ impl Theme {
         // accent when chosen.
         let card_surfaces = [glass.glass_solid, bg, raised, surface];
         let card_border = border.ensure_contrast_multi(&card_surfaces, 1.45);
+        // Each state at least as strong as the one before it on
+        // the card fill: the floored plain border can already sit
+        // past the hover floor, and a chosen card must never read
+        // weaker than a hovered one.
+        let hover_floor = 1.9f64.max(card_border.contrast(glass.glass_solid));
         let card_border_hover = card_border
             .mix(ring, 0.45)
-            .ensure_contrast_multi(&card_surfaces, 1.9);
+            .ensure_contrast_multi(&card_surfaces, hover_floor);
+        let selected_floor = 2.4f64.max(card_border_hover.contrast(glass.glass_solid));
         let card_border_selected = ring
             .mix(glass.glass_solid, 0.28)
-            .ensure_contrast_multi(&card_surfaces, 2.4);
+            .ensure_contrast_multi(&card_surfaces, selected_floor);
 
         Theme {
             bg,
@@ -1093,6 +1170,84 @@ mod tests {
                         "{} chosen border weaker than hover",
                         palette.id
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_state_fills_borders_and_tints_stay_readable() {
+        for palette in &PALETTES {
+            for mode in [Mode::Dark, Mode::Light] {
+                for glassiness in [0, 70, 100] {
+                    let t = Theme::derive(palette, mode, glassiness);
+                    let modal = modal_effective_surface(palette, mode);
+                    let strong_fill = glass_strong_fill(palette, mode);
+                    // Editor selection/find highlights: text clears
+                    // 4.5:1 on the composite, and the tint stays
+                    // visible (alpha never capped to nothing).
+                    for (base, cap, what) in [
+                        (t.accent, 0.45, "selection highlight"),
+                        (t.accent, 0.65, "current find highlight"),
+                        (t.warn, 0.35, "find highlight"),
+                    ] {
+                        let fill = highlight_fill(base, cap, t.glass_solid, t.text);
+                        assert!(
+                            f64::from(fill.a) / 255.0 >= 0.08,
+                            "{} {what} capped invisible",
+                            palette.id
+                        );
+                        ge(
+                            t.text,
+                            fill.composite_over(t.glass_solid),
+                            4.5,
+                            "text on editor highlight",
+                        );
+                    }
+                    // Accent and danger buttons at rest, hover and
+                    // press, on both gradient ends.
+                    for (h, p) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5)] {
+                        for end in [t.accent, t.accent2] {
+                            ge(
+                                t.on_accent,
+                                state_fill(end, t.on_accent, h, p, 0.10, 0.18),
+                                4.5,
+                                "accent button text in every state",
+                            );
+                        }
+                        ge(
+                            t.danger_text,
+                            state_fill(t.danger, t.danger_text, h, p, 0.08, 0.16),
+                            4.5,
+                            "danger button text in every state",
+                        );
+                    }
+                    // Plain border dividers keep a visible edge.
+                    for surface in [t.bg, t.raised, t.glass_solid, t.surface, modal, strong_fill] {
+                        ge(t.border, surface, 1.45, "divider border");
+                    }
+                    // Composite tinted fills under text: chosen
+                    // choice/tag/card, quick active row, menu hover,
+                    // danger ghost.
+                    let accent_text = t.accent_text;
+                    for surface in [
+                        t.glass_solid.mix(t.accent, 0.26),
+                        modal.mix(t.accent, 0.20),
+                        strong_fill.mix(t.accent, 0.14),
+                    ] {
+                        ge(t.text, surface, 4.5, "text on accent tint");
+                        ge(accent_text, surface, 4.5, "accent text on accent tint");
+                        ge(t.muted, surface, 4.5, "muted on accent tint");
+                        ge(t.faint, surface, 4.5, "faint on accent tint");
+                    }
+                    for surface in [
+                        t.glass_solid.mix(t.danger, 0.20),
+                        modal.mix(t.danger, 0.15),
+                        strong_fill.mix(t.danger, 0.12),
+                    ] {
+                        ge(t.danger, surface, 4.5, "danger on danger tint");
+                        ge(t.text, surface, 4.5, "text on danger tint");
+                    }
                 }
             }
         }

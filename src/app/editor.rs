@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::app::draw::{ButtonKind, Draw, blend, color, dim, field_text};
+use crate::app::draw::{ButtonKind, Draw, blend, color, dim, field_text, inner_stroke};
 use crate::app::render::Hit;
 use crate::app::state::*;
 use crate::model::caret::{
@@ -160,12 +160,13 @@ impl EditorCache {
                 _ => false,
             });
         if !fresh {
+            let counted = stats::stats(content);
             self.stats = Some(NoteStats {
                 source: revision.is_none().then(|| content.to_string()),
                 revision,
-                words: stats::words(content),
-                characters: stats::characters(content),
-                read_minutes: stats::read_minutes(content),
+                words: counted.words,
+                characters: counted.characters,
+                read_minutes: counted.reading_time_minutes,
                 lines: content.bytes().filter(|&b| b == b'\n').count() + 1,
                 tags: stats::tags(content),
             });
@@ -283,6 +284,14 @@ fn draw_baseline_label(
     let (width, _) = layout.size();
     let layout_baseline = layout.lines().first().map_or(0.0, |line| line.baseline);
     let y = baseline_aligned_top(baseline, layout_baseline);
+    // Right-to-left text wider than its clip keeps its start at
+    // the clip's right edge, as `Draw::label` does; drawn at `x`
+    // it would clip the start away and show only the end.
+    let x = if Direction::of(text) == Direction::RightToLeft && width > clip.width {
+        clip.right() - width
+    } else {
+        x
+    };
     draw.painter.clip(clip);
     if let Ok(brush) = draw.painter.brush(color(rgb)) {
         let context = draw.painter.context();
@@ -319,9 +328,13 @@ pub fn draw_editor(
     let pad = draw.z(12.0);
     let width = (column.width - pad * 2.0).max(0.0);
     let left = column.left() + pad;
-    let mut y = column.top() + draw.z(10.0);
-    // Banners.
-    for (index, banner) in state.banners.iter().enumerate() {
+    // The header panel's top aligns with the sidebar panel's
+    // (both 12 points below the title bar).
+    let mut y = column.top() + draw.z(12.0);
+    // Banners, at most three at once: a stack of recovered-draft
+    // or save-failed banners must never push the header and panes
+    // off the column. Dismissing one reveals the next.
+    for (index, banner) in state.banners.iter().take(3).enumerate() {
         y = draw_banner(draw, banner, index, left, y, width, column, hits);
     }
     let Some(note) = state.selected_note() else {
@@ -707,9 +720,10 @@ fn draw_command_bar(
                 draw.z(9.0),
                 color(dim(t.raised.mix(t.text, 0.06), h)),
             );
+            let (ring_rect, ring_radius) = inner_stroke(folder_btn, draw.z(9.0), 1.0);
             let _ = draw.painter.stroke_rounded(
-                folder_btn.inset(0.5),
-                draw.z(9.0),
+                ring_rect,
+                ring_radius,
                 1.0,
                 color(dim(t.glass_border, h)),
             );
@@ -781,7 +795,7 @@ fn draw_command_bar(
         };
         let pill_w = (group.width - focus_w).max(0.0);
         let pill = Rect::new(group.left(), group.top(), pill_w, btn);
-        draw.surface(
+        draw.surface_scaled(
             pill,
             &Style::pill(
                 color(t.glass),
@@ -1480,9 +1494,10 @@ fn find_field(
     );
     // Quiet border only; the caret carries the focus, no outline.
     let border = blend(t.glass_border, blend(t.border_strong, t.ring, 0.55), f);
+    let (ring_rect, ring_radius) = inner_stroke(rect, draw.z(10.0), 1.0);
     let _ = draw
         .painter
-        .stroke_rounded(rect, draw.z(10.0), 1.0, color(border));
+        .stroke_rounded(ring_rect, ring_radius, 1.0, color(border));
     let inner = Rect::new(
         rect.left() + draw.z(10.0),
         rect.top(),
@@ -1974,6 +1989,12 @@ fn draw_edit_pane(
             }
         }
     }
+    // Selection and find tints at the strongest alpha that keeps
+    // the words at 4.5:1 on the pane surface, per palette.
+    let selection_fill = crate::model::theme::highlight_fill(t.accent, 0.45, t.glass_solid, t.text);
+    let find_current_fill =
+        crate::model::theme::highlight_fill(t.accent, 0.65, t.glass_solid, t.text);
+    let find_fill = crate::model::theme::highlight_fill(t.warn, 0.35, t.glass_solid, t.text);
     for row in &rows {
         let row_top = text_rect.top() + row.top - scroll;
         if row_top + row.height < body.top() || row_top > body.bottom() {
@@ -1998,12 +2019,20 @@ fn draw_edit_pane(
                         r.right - r.left,
                         r.bottom - r.top,
                     );
-                    let fill = match fill.a {
-                        1 => t.accent.fade(0.45),
-                        3 => t.accent.fade(0.65),
-                        _ => t.warn.fade(0.35),
+                    let (fill, current) = match fill.a {
+                        1 => (selection_fill, false),
+                        3 => (find_current_fill, true),
+                        _ => (find_fill, false),
                     };
                     let _ = draw.painter.fill_rounded(rect, draw.z(2.0), color(fill));
+                    if current {
+                        // Where the alpha cap levels the current
+                        // match with the rest, a ring still marks it.
+                        let (ring_rect, ring_radius) = inner_stroke(rect, draw.z(2.0), 1.0);
+                        let _ =
+                            draw.painter
+                                .stroke_rounded(ring_rect, ring_radius, 1.0, color(t.ring));
+                    }
                 }
             }
         }
@@ -2439,15 +2468,17 @@ fn draw_footer(
     let status: Vec<StatusItem> = items
         .iter()
         .zip(&widths)
-        .map(|((.., priority, _), width)| StatusItem {
-            width: *width,
-            priority: *priority,
+        .map(|((text, .., priority, _), width)| StatusItem {
+            // An empty item (the hidden save label) takes no
+            // width and no gap.
+            width: if text.is_empty() { 0.0 } else { *width },
+            priority: if text.is_empty() { 0 } else { *priority },
         })
         .collect();
     let visible = layout::status_visible(&status, available, gap);
     let mut x = footer.left() + edge;
     for (i, (text, rgb, _, right)) in items.iter().enumerate() {
-        if *right || !visible[i] {
+        if *right || !visible[i] || text.is_empty() {
             continue;
         }
         draw.label(
@@ -3196,7 +3227,7 @@ fn draw_block(
                     draw.z(3.0),
                     rect.height - draw.z(12.0),
                 ),
-                color(t.accent),
+                color(t.ring),
             );
             let inner = Rect::new(
                 rect.left() + draw.z(19.0),
@@ -3284,14 +3315,21 @@ fn draw_block(
                     // The marker's baseline is the item's first-line
                     // baseline; centring its line box in the row left
                     // bullets and numbers floating above the words.
+                    // A wide marker (a long ordered number at a
+                    // large font) ends at the same column instead
+                    // of clipping inside a fixed 22-point box.
+                    let marker_font =
+                        draw.font_weight(state.settings.editor_font_size as f32, Weight::Semibold);
+                    let marker_w = draw.measure(&marker, marker_font);
+                    let marker_x = rect.left() + (draw.z(22.0) - marker_w).min(0.0);
                     draw_baseline_label(
                         draw,
                         Some(cache),
-                        rect.left(),
+                        marker_x,
                         y + baseline_offset(base),
-                        Rect::new(rect.left(), y, draw.z(22.0), line_height(base)),
+                        Rect::new(marker_x, y, marker_w.max(draw.z(22.0)), line_height(base)),
                         &marker,
-                        draw.font_weight(state.settings.editor_font_size as f32, Weight::Semibold),
+                        marker_font,
                         t.accent_text,
                     );
                 }
@@ -3444,6 +3482,10 @@ fn draw_table(
         }
         for ci in 0..cols {
             let cell_rect = Rect::new(rect.left() + ci as f32 * col_w, y, col_w, row_h);
+            // Centred on the cell edge, not inner: neighbouring
+            // cells share the edge, and two inner strokes would
+            // draw every internal border twice as thick as the
+            // outer one.
             let _ = draw
                 .painter
                 .stroke_rounded(cell_rect, 0.0, 1.0, color(t.glass_border));
@@ -3540,9 +3582,10 @@ fn draw_image(
             );
             let dest = Rect::new(rect.left(), rect.top(), dest_w, dest_h);
             picture.draw(draw.painter.context(), dest);
+            let (ring_rect, ring_radius) = inner_stroke(dest, draw.z(14.0), 1.0);
             let _ = draw
                 .painter
-                .stroke_rounded(dest, draw.z(14.0), 1.0, color(t.glass_border));
+                .stroke_rounded(ring_rect, ring_radius, 1.0, color(t.glass_border));
         }
         _ => {
             if !alt.is_empty() {

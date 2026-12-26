@@ -572,7 +572,16 @@ fn decode_entities(text: &str, numeric_only: bool) -> String {
                     consumed = Some(1 + (tail.len() - after.len()) + semi);
                 }
             }
-        } else if !numeric_only && let Some(semi) = tail[..tail.len().min(34)].find(';') {
+        } else if !numeric_only
+            && let Some(semi) = tail.as_bytes()[..tail.len().min(34)]
+                .iter()
+                .position(|&b| b == b';')
+        {
+            // The scan stays inside the 34-byte window, by bytes:
+            // an unbounded find made a note of bare `&`s with no
+            // `;` quadratic, and a string slice at byte 34 can
+            // land inside a character. `;` is ASCII, so its byte
+            // offset is always a boundary.
             let name = &tail[..semi];
             if let Some((_, value)) = NAMED_ENTITIES.iter().find(|(n, _)| *n == name) {
                 out.push_str(value);
@@ -907,7 +916,13 @@ impl Builder {
     /// text is already as bold/italic/linked as it can get).
     fn push_style(&mut self, tag: Option<String>, style: InlineStyle) {
         if self.styles.len() >= 64 {
-            self.suppressed_styles.push(tag);
+            // Bounded: an unbounded list made every mismatched
+            // closer scan all of it (quadratic on a crafted note).
+            // Past the cap the exact nesting no longer matters —
+            // the text is already fully styled.
+            if self.suppressed_styles.len() < 4096 {
+                self.suppressed_styles.push(tag);
+            }
         } else {
             self.styles.push((tag, style));
         }
@@ -1403,8 +1418,10 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
     let mut blocks: Vec<Block> = Vec::new();
     let mut front_matter_lines = 0usize;
     // (segment text, line shift for its blocks)
-    let mut work: std::collections::VecDeque<(String, usize)> =
-        std::collections::VecDeque::from([(content.to_string(), 0)]);
+    // Borrowed for the common single segment: copying the whole
+    // note before parsing it is pure waste on a large note.
+    let mut work: std::collections::VecDeque<(std::borrow::Cow<'_, str>, usize)> =
+        std::collections::VecDeque::from([(std::borrow::Cow::Borrowed(content), 0)]);
     let mut first = true;
     while let Some((segment, shift)) = work.pop_front() {
         let (mut seg_blocks, deferred, fm_lines) =
@@ -1420,7 +1437,7 @@ pub fn parse_with_resolver(content: &str, resolve_image: &dyn Fn(&str) -> String
         }
         blocks.append(&mut seg_blocks);
         if let Some((rest, rest_shift)) = deferred {
-            work.push_front((rest, shift + rest_shift));
+            work.push_front((std::borrow::Cow::Owned(rest), shift + rest_shift));
         }
     }
     assign_heading_ids(&mut blocks);
@@ -1775,6 +1792,25 @@ mod tests {
     // "br", "---" becomes "dashes". 1.1.0 asserted on sanitised
     // HTML; here the same property is asserted on the tree.
     // data-line anchors are the blocks' source_line.
+
+    #[test]
+    fn entity_window_never_slices_inside_a_character() {
+        // Byte 34 falls inside the twelfth euro sign; the old
+        // fixed-width slice panicked on this href-shaped text.
+        let text = "&\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}";
+        assert_eq!(decode_entities(text, false), text);
+        assert_eq!(decode_entities("&amp;", false), "&");
+    }
+
+    #[test]
+    fn crafted_unclosed_tags_do_not_hang_the_parse() {
+        // Past the style cap, mismatched closers used to scan an
+        // unbounded suppressed list: quadratic on a crafted note.
+        let mut text = "<strong>".repeat(50_000);
+        text.push_str(&"</em>".repeat(50_000));
+        let document = parse(&text);
+        assert!(!document.blocks.is_empty());
+    }
 
     fn all_text(blocks: &[Block]) -> String {
         blocks.iter().map(Block::text).collect()

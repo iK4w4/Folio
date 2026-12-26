@@ -233,6 +233,13 @@ impl Store {
                     }
                 };
                 let (content, _) = decode_note_bytes(&bytes);
+                if content.len() > MAX_CONTENT_BYTES {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "too large to import as a note".to_string(),
+                    });
+                    continue;
+                }
                 let stem = if lower.ends_with(".txt") {
                     &raw_name[..raw_name.len() - 4]
                 } else {
@@ -272,6 +279,7 @@ impl Store {
         }
         let mut report = ImportReport::default();
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut total_bytes: u64 = 0;
         for path in paths {
             if is_symlink_path(path) || !crate::model::paths::verbatim(path.as_path()).is_file() {
                 report.skipped.push(ImportSkip {
@@ -308,6 +316,21 @@ impl Store {
                 continue;
             };
             let (content, _) = decode_note_bytes(&bytes);
+            if content.len() > MAX_CONTENT_BYTES {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "too large to import as a note".to_string(),
+                });
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(content.len() as u64);
+            if total_bytes > 512 * 1024 * 1024 {
+                report.skipped.push(ImportSkip {
+                    source: path.clone(),
+                    reason: "import size limit reached".to_string(),
+                });
+                continue;
+            }
             let stem = if lower.ends_with(".txt") {
                 &raw_name[..raw_name.len() - 4]
             } else if lower.ends_with(".markdown") {

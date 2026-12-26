@@ -139,11 +139,92 @@ pub(crate) fn publish_over(temp: &Path, target: &Path, budget_ms: u64) -> std::i
     }
 }
 
+/// What a failed `ReplaceFileW` leaves to do, judged by the names
+/// on disk rather than the error code: code 2 alone cannot say
+/// which file vanished, and the documented 1176/1177 failures
+/// leave the target name gone with the replacement still beside
+/// it, where a plain rename recovers the publish.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ReplaceFailure {
+    /// Temp present, target gone: rename the temp into place.
+    RenameTemp,
+    /// Anything else: keep both names exactly as they are and
+    /// report (or retry) the error. In particular a missing temp
+    /// must never fall through to deleting the target.
+    KeepBoth,
+}
+
+#[cfg(any(windows, test))]
+fn replace_failure(temp_exists: bool, target_exists: bool) -> ReplaceFailure {
+    if temp_exists && !target_exists {
+        ReplaceFailure::RenameTemp
+    } else {
+        ReplaceFailure::KeepBoth
+    }
+}
+
 fn remove_then_rename(temp: &Path, target: &Path) -> std::io::Result<()> {
     // Extended form: the target may carry a name plain Win32 paths
     // refuse (CON.md, a trailing dot), and it still has to go.
     let temp = crate::model::paths::verbatim(temp);
     let target = crate::model::paths::verbatim(target);
+    // A temp that is already gone (an antivirus sweep, a cleaner)
+    // must not cost the target: removing the target first and
+    // then failing the rename would leave no file at all.
+    if temp.symlink_metadata().is_err() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    #[cfg(windows)]
+    if target.exists()
+        && !target
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        // ReplaceFileW swaps atomically: the target is never
+        // deleted before the new content lands. The staged temp
+        // handle is already closed (stage writes and closes
+        // before returning), which ReplaceFileW requires. A link
+        // at the target is skipped: ReplaceFileW opens through
+        // it, while the plain path below replaces the link
+        // itself and never touches what it points at. Merge
+        // errors are ignored, as the plain rename preserved no
+        // ACLs either: a merge the caller may not perform must
+        // not block a save the rename would have landed.
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+        use windows::core::PCWSTR;
+        let wide =
+            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+        let target_w = wide(&target);
+        let temp_w = wide(&temp);
+        let replaced = unsafe {
+            ReplaceFileW(
+                PCWSTR(target_w.as_ptr()),
+                PCWSTR(temp_w.as_ptr()),
+                PCWSTR::null(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                None,
+                None,
+            )
+        };
+        match replaced {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // Sharing/access holds retry in the caller. Only
+                // a target that vanished mid-publish (or the
+                // documented failures that leave its name gone)
+                // falls through to the plain rename below, and
+                // only while the temp is still there to rename.
+                if replace_failure(temp.symlink_metadata().is_ok(), target.exists())
+                    == ReplaceFailure::KeepBoth
+                {
+                    let code = error.code().0 as u32 & 0xffff;
+                    return Err(std::io::Error::from_raw_os_error(code as i32));
+                }
+            }
+        }
+    }
     if target.exists() {
         match fs::remove_file(&target) {
             Ok(()) => fs::rename(&temp, &target),
@@ -248,7 +329,8 @@ impl Staged {
             if copy_atomic(&self.target, &aside, self.budget_ms).is_ok()
                 && rename_with_retry_budget(&aside, keep, self.budget_ms).is_ok()
             {
-                let _ = fs::remove_file(&self.target);
+                // The target stays until publish_over replaces it:
+                // deleting it here left a window with no main file.
             } else {
                 let _ = fs::remove_file(&aside);
             }
@@ -473,6 +555,27 @@ mod tests {
         // Not-found is a real error: never retried.
         let missing = std::io::Error::from_raw_os_error(2);
         assert!(!is_transient_rename_error(&missing));
+    }
+
+    #[test]
+    fn a_missing_temp_never_costs_the_target() {
+        // The failure state decides, not the error code: only a
+        // present temp beside a vanished target may rename.
+        assert_eq!(replace_failure(true, false), ReplaceFailure::RenameTemp);
+        assert_eq!(replace_failure(false, true), ReplaceFailure::KeepBoth);
+        assert_eq!(replace_failure(true, true), ReplaceFailure::KeepBoth);
+        assert_eq!(replace_failure(false, false), ReplaceFailure::KeepBoth);
+
+        let scratch = Scratch::new("atomic-missing-temp");
+        let target = scratch.path().join("settings.json");
+        write(&target, b"old").unwrap();
+        let temp = scratch.path().join(".tmp-gone");
+        assert!(publish_over(&temp, &target, 0).is_err());
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"old",
+            "the target survives a publish whose temp vanished"
+        );
     }
 
     #[test]

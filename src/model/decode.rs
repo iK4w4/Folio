@@ -28,12 +28,38 @@ pub fn decode_note_bytes(bytes: &[u8]) -> (String, bool) {
         // UTF-8 byte-order mark: strip it and read the rest. A
         // body that is not UTF-8 under the mark is a legacy page
         // with a mark stuck on, and reads as that page, flagged.
-        let body = &bytes[bom_len..];
-        if let Ok(text) = std::str::from_utf8(body) {
-            return (text.to_string(), false);
+        // Repeated marks are counted, not recursed into: a crafted
+        // note of nothing but marks over an invalid byte recursed
+        // once per mark and overflowed the stack on scan.
+        let mut marks = 0usize;
+        let mut rest = bytes;
+        while let Some(body) = rest.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            marks += 1;
+            rest = body;
         }
-        let (text, _) = decode_note_bytes(body);
+        if std::str::from_utf8(rest).is_ok() {
+            // One mark over valid text strips clean. More marks
+            // over valid text: the first body was already valid,
+            // so the extra marks are text, kept as they were.
+            let text = if marks == 1 { rest } else { &bytes[bom_len..] };
+            return (String::from_utf8_lossy(text).into_owned(), false);
+        }
+        let (text, _) = decode_legacy_body(rest);
         return (text, true);
+    }
+    decode_legacy_body(bytes)
+}
+
+/// The no-mark reading: UTF-16 sniff, plain UTF-8, or a legacy page.
+fn decode_legacy_body(bytes: &[u8]) -> (String, bool) {
+    if let Some(text) = decode_utf32(bytes) {
+        return (text, true);
+    }
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes)
+        && (encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE)
+    {
+        let (text, _, _) = encoding.decode(bytes);
+        return (text.into_owned(), true);
     }
     // UTF-16 with no mark: valid UTF-8 only because every second
     // byte is a NUL. The NULs give it away.
@@ -472,6 +498,18 @@ mod tests {
             encoding_rs::WINDOWS_1256,
             "يادداشت Folio براي امروز سلام دنيا اين يک متن فارسي است",
         );
+    }
+
+    #[test]
+    fn repeated_boms_over_an_invalid_byte_do_not_recurse() {
+        let mut bytes = [0xEF, 0xBB, 0xBF].repeat(100_000);
+        bytes.push(0xFF);
+        let (_, transcode) = decode_note_bytes(&bytes);
+        assert!(transcode);
+        // Two marks over valid text keep the second as text.
+        let (text, transcode) = decode_note_bytes(b"\xef\xbb\xbf\xef\xbb\xbfhi");
+        assert_eq!(text, "\u{feff}hi");
+        assert!(!transcode);
     }
 
     #[test]

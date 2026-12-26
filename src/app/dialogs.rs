@@ -192,13 +192,20 @@ fn para_h(draw: &mut Draw, text: &str, width: f32) -> f32 {
 /// title rect is as tall as the close button, so the title and the
 /// close icon share one middle; the subtitle sits under that line,
 /// ending at the header band's bottom when the band is 48 tall.
-fn header_geometry(band: Rect, zoom: f32) -> (Rect, Rect, Rect) {
+fn header_geometry(band: Rect, zoom: f32, subtitle: bool) -> (Rect, Rect, Rect) {
     let z = |v: f32| v * zoom;
     let text_w = (band.width - z(44.0)).max(0.0);
+    // With no subtitle the title and close centre in the band
+    // instead of sitting 2 points high in a 36-point band.
+    let top = if subtitle {
+        band.top()
+    } else {
+        band.top() + (band.height - z(32.0)).max(0.0) / 2.0
+    };
     (
-        Rect::new(band.left(), band.top(), text_w, z(32.0)),
+        Rect::new(band.left(), top, text_w, z(32.0)),
         Rect::new(band.left(), band.top() + z(30.0), text_w, z(18.0)),
-        Rect::new(band.right() - z(32.0), band.top(), z(32.0), z(32.0)),
+        Rect::new(band.right() - z(32.0), top, z(32.0), z(32.0)),
     )
 }
 
@@ -239,7 +246,7 @@ fn header(
     acts: &mut Vec<DlgHit>,
 ) {
     let t = draw.theme;
-    let (title_rect, subtitle_rect, close) = header_geometry(band, draw.zoom);
+    let (title_rect, subtitle_rect, close) = header_geometry(band, draw.zoom, subtitle.is_some());
     draw.label(
         title_rect,
         title,
@@ -532,7 +539,8 @@ fn focus_control(hit: &DlgHit, zoom: f32) -> Option<(Rect, f32)> {
             (slider_track_from_hit(hit.rect, zoom), 9.0)
         }
         DlgAct::Toggle(_) => (check_row_geometry(hit.rect, zoom).2, 11.0),
-        DlgAct::Palette(_) => (hit.rect, 14.0),
+        DlgAct::Palette(_) | DlgAct::Preset(_) => (hit.rect, 14.0),
+        DlgAct::Mode(_) => (hit.rect, 9.0),
         DlgAct::Close => (hit.rect, 9.0),
         _ => (hit.rect, 10.0),
     };
@@ -737,7 +745,7 @@ fn pref_nav_row(draw: &mut Draw, row: Rect, name: &str, icon: Icon, chosen: bool
         );
         let _ = draw
             .painter
-            .fill_rounded(bar, draw.z(1.5), color(t.accent.fade(f64::from(on))));
+            .fill_rounded(bar, draw.z(1.5), color(t.ring.fade(f64::from(on))));
     }
     let fg = blend(t.text, t.accent_text, on);
     let icon_rect = if labelled {
@@ -800,6 +808,14 @@ fn preferences(
     let page_view = if narrow {
         let nav_h = draw.z(38.0).min(body.height.max(0.0));
         let cell_w = ((body.width - draw.z(24.0)) / 4.0).max(0.0);
+        // Labels show only when the widest name fits its cell
+        // (icon, gaps and pads take 50 points of it); a fixed
+        // 96-point threshold clipped "Appearance".
+        let widest = pages
+            .iter()
+            .map(|(name, _)| draw.measure(name, draw.font_weight(12.0, Weight::Semibold)))
+            .fold(0.0f32, f32::max);
+        let labelled = cell_w >= widest + draw.z(50.0);
         for (i, (name, icon)) in pages.iter().enumerate() {
             let row = Rect::new(
                 body.left() + i as f32 * (cell_w + draw.z(8.0)),
@@ -807,7 +823,7 @@ fn preferences(
                 cell_w,
                 nav_h,
             );
-            pref_nav_row(draw, row, name, *icon, i == page, cell_w >= draw.z(96.0));
+            pref_nav_row(draw, row, name, *icon, i == page, labelled);
             push(acts, row, DlgAct::Page(i), rect);
         }
         Rect::new(
@@ -837,11 +853,11 @@ fn preferences(
     // Two passes: full width first; if the page is taller than the
     // viewport, the scrollbar lane comes out of the content width.
     let lane = draw.z(space::SCROLL_LANE);
-    let mut plan = pref_plan(draw, page, page_view.width);
+    let mut plan = pref_plan(draw, page, page_view.width, state);
     let mut content_w = page_view.width;
     if plan.total > page_view.height {
         content_w = (page_view.width - lane).max(0.0);
-        plan = pref_plan(draw, page, content_w);
+        plan = pref_plan(draw, page, content_w, state);
     }
     let scroll = Scroll::new(page_view, plan.total, state.dialog_scroll);
     draw.painter.clip(page_view);
@@ -897,7 +913,7 @@ const GLASS_NOTE: &str =
     "How frosted the glass panels look. The preview updates live across the whole app.";
 const BACKUP_TEXT: &str = "Folio keeps a copy of every note in one file, All Notes.txt, beside the program, and keeps the copy before it too. If notes ever go missing, they can be brought back from that file without overwriting anything that is still here.";
 
-fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
+fn pref_plan(draw: &mut Draw, page: usize, width: f32, state: &State) -> PrefPlan {
     let zoom = draw.zoom;
     let z = |v: f32| v * zoom;
     // Content inside a card is narrower than the page by its pads.
@@ -961,7 +977,7 @@ fn pref_plan(draw: &mut Draw, page: usize, width: f32) -> PrefPlan {
                 + z(CARD_GAP)
                 + card(settings.content_h)
                 + z(CARD_GAP)
-                + card(z(52.0) + z(12.0) + z(36.0))
+                + card(z(52.0) + z(12.0) + update_controls_height(draw, state, inner))
                 + z(CARD_GAP)
                 + z(44.0);
             PrefPlan {
@@ -1091,7 +1107,7 @@ fn pref_appearance(
                 cell.left() + draw.z(10.0),
                 cell.top() + draw.z(38.0),
                 (cell.width - draw.z(20.0)).max(0.0),
-                draw.z(26.0),
+                draw.z(28.0),
             ),
             preset.description,
             draw.font(10.0),
@@ -1479,7 +1495,7 @@ fn pref_backup(
     let updates_h = draw.z(CARD_PAD + CARD_HEAD)
         + draw.z(52.0)
         + draw.z(12.0)
-        + draw.z(36.0)
+        + update_controls_height(draw, state, inner_w)
         + draw.z(CARD_PAD);
     pref_card(draw, x, y, width, updates_h, "UPDATES");
     let uy = y + draw.z(CARD_PAD + CARD_HEAD);
@@ -1490,7 +1506,7 @@ fn pref_backup(
         inner_w,
         view,
         "Check for updates",
-        "On start, ask GitHub for a newer Folio. Install is always your click.",
+        "On start, ask GitHub for a newer Folio.",
         state.settings.update_check,
         DlgAct::Toggle(ToggleKind::UpdateCheck),
         acts,
@@ -1508,9 +1524,23 @@ fn pref_backup(
     );
 }
 
+/// Whether the update block shows a separate View release
+/// button beside the primary one.
+fn update_has_view(state: &State) -> bool {
+    use crate::model::update::UpdateStatus;
+    state.update.release().is_some()
+        && !matches!(&state.update, UpdateStatus::Available(r) if r.asset.is_none())
+}
+
+/// Height the update block needs at `width`, for the callers'
+/// plans: one row wide, stacked when narrow.
+fn update_controls_height(draw: &Draw, state: &State, width: f32) -> f32 {
+    layout::update_controls(width, draw.zoom, update_has_view(state)).height
+}
+
 /// Update status line plus its buttons, shared by About and
 /// Preferences: Check / Install / Cancel by state, View release
-/// whenever a newer release is known.
+/// whenever a newer release is known. Returns the height used.
 fn update_controls(
     draw: &mut Draw,
     state: &State,
@@ -1519,10 +1549,9 @@ fn update_controls(
     width: f32,
     clip: Rect,
     acts: &mut Vec<DlgHit>,
-) {
+) -> f32 {
     use crate::model::update::UpdateStatus;
     let t = draw.theme;
-    let font = draw.font_weight(12.0, Weight::Semibold);
     let (primary, act) = match &state.update {
         UpdateStatus::Checking => ("Checking…".to_string(), DlgAct::UpdateCheck),
         // No exe asset on the release: nothing to self-install,
@@ -1540,13 +1569,9 @@ fn update_controls(
         | UpdateStatus::Installing { .. } => ("Cancel".to_string(), DlgAct::UpdateCancel),
         _ => ("Check for updates".to_string(), DlgAct::UpdateCheck),
     };
-    let btn_w = draw.z(170.0).min(width);
-    let view_w = if state.update.release().is_some() && act != DlgAct::UpdateViewRelease {
-        draw.z(110.0)
-    } else {
-        0.0
-    };
-    let btn = Rect::new(x + width - btn_w, y, btn_w, draw.z(36.0));
+    let geometry = layout::update_controls(width, draw.zoom, update_has_view(state));
+    let at = |rect: Rect| rect.offset(x, y);
+    let btn = at(geometry.primary);
     let _ = draw.button(
         btn,
         &primary,
@@ -1554,19 +1579,20 @@ fn update_controls(
         !state.update.busy() || act == DlgAct::UpdateCancel,
     );
     push(acts, btn, act, clip);
-    if view_w > 0.0 {
-        let view = Rect::new(btn.left() - draw.z(8.0) - view_w, y, view_w, draw.z(36.0));
+    if let Some(view) = geometry.view {
+        let view = at(view);
         let _ = draw.button(view, "View release", ButtonKind::Ghost, true);
         push(acts, view, DlgAct::UpdateViewRelease, clip);
     }
-    let label_w = (width - btn_w - view_w - draw.z(20.0)).max(0.0);
-    draw.paragraph(
-        Rect::new(x, y + draw.z(4.0), label_w, draw.z(28.0)),
+    // Centred on the buttons' middle by its optical centre, not
+    // hung from a fixed offset that sat it high.
+    draw.paragraph_mid(
+        at(geometry.label),
         &state.update.label(),
         draw.font(12.0),
         t.text,
     );
-    let _ = font;
+    geometry.height
 }
 
 const ABOUT_INTRO: &str =
@@ -1711,7 +1737,7 @@ fn about(
             + draw.z(36.0) // quick actions
             + draw.z(18.0)
             + draw.z(SECTION_H) // updates
-            + draw.z(36.0)
+            + update_controls_height(draw, state, width)
             + notes_h
             + draw.z(18.0)
             + lines_h
@@ -1933,8 +1959,7 @@ fn about(
     y += draw.z(36.0) + draw.z(18.0);
     section(draw, x, y, width, "UPDATES");
     y += draw.z(SECTION_H);
-    update_controls(draw, state, x, y, width, body, acts);
-    y += draw.z(36.0);
+    y += update_controls(draw, state, x, y, width, body, acts);
     if let Some(notes) = &notes_text {
         draw.paragraph(
             Rect::new(
@@ -2748,7 +2773,9 @@ fn versions(
 
 /// Desired menu height before the window caps it.
 fn menu_height(draw: &Draw, menu: &Menu) -> f32 {
-    menu.items.len() as f32 * draw.z(34.0) + draw.z(12.0)
+    // Rows are 32 tall on a 34 step: 6 points of pad above the
+    // first row and below the last, not 6 and 8.
+    menu.items.len() as f32 * draw.z(34.0) + draw.z(10.0)
 }
 
 /// Draw a popup menu and its submenu, placed inside the window. The
@@ -2843,7 +2870,7 @@ fn draw_menu_at(
         rect.width,
         (rect.height - pad * 2.0).max(0.0),
     );
-    let content_h = menu.items.len() as f32 * row_h;
+    let content_h = (menu.items.len() as f32 * row_h - draw.z(2.0)).max(0.0);
     let base = Scroll::new(viewport, content_h, menu.scroll);
     let offset = match menu.active {
         Some(active) if active < menu.items.len() => base.reveal(active as f32 * row_h, row_h),
@@ -3047,13 +3074,18 @@ mod tests {
     fn header_title_and_close_share_a_middle() {
         for zoom in ZOOMS {
             let band = Rect::new(24.0, 24.0, 672.0 * zoom, 48.0 * zoom);
-            let (title, subtitle, close) = header_geometry(band, zoom);
+            let (title, subtitle, close) = header_geometry(band, zoom, true);
             assert!(near(title.centre().y, close.centre().y), "z{zoom}");
             assert!(near(title.left(), band.left()));
             assert!(near(close.right(), band.right()));
             // Subtitle ends at the band's bottom, clear of the close.
             assert!(near(subtitle.bottom(), band.bottom()), "z{zoom}");
             assert!(subtitle.right() < close.left());
+            // No subtitle: title and close centre in the band.
+            let band = Rect::new(24.0, 24.0, 432.0 * zoom, 36.0 * zoom);
+            let (title, _, close) = header_geometry(band, zoom, false);
+            assert!(near(title.centre().y, band.centre().y), "z{zoom}");
+            assert!(near(close.centre().y, band.centre().y), "z{zoom}");
         }
     }
 

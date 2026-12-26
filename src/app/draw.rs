@@ -9,7 +9,7 @@ use std::rc::Rc;
 use windows::core::Result;
 
 use crate::app::motion::{self, Motion, half};
-use crate::model::theme::{BLACK, Rgb, Theme, WHITE};
+use crate::model::theme::{Rgb, Theme, state_fill};
 use crate::sys::draw::{Color, Painter};
 use crate::sys::text::{Direction, Family, Font, Layout, Text, Weight, Wrap};
 use crate::ui::geom::{Point, Rect};
@@ -561,11 +561,14 @@ impl<'a> Draw<'a> {
             color(t.text.fade(0.07 + 0.05 * f64::from(h))),
         );
         let grow = self.z(1.5) * h;
+        // The thumb travels the track, not the whole viewport:
+        // inset by the track's own 2-point ends so it never
+        // overhangs the track it sits in.
         let thumb = Rect::new(
             thumb.left() - grow,
-            thumb.top(),
+            thumb.top() + self.z(2.0),
             thumb.width + grow * 2.0,
-            thumb.height,
+            (thumb.height - self.z(4.0)).max(0.0),
         );
         let fill = blend(
             t.muted.mix(t.accent, 0.35).fade(0.72),
@@ -654,15 +657,15 @@ impl<'a> Draw<'a> {
         let radius = self.z(10.0);
         match kind {
             ButtonKind::Accent => {
-                // Brighter under the pointer, a touch darker when pressed;
-                // the glow under it grows with the hover.
-                let lift = 0.10 * h * (1.0 - p);
-                let from = blend(blend(t.accent, WHITE, lift), BLACK, 0.10 * p);
-                let to = blend(blend(t.accent2, WHITE, lift), BLACK, 0.10 * p);
+                // Hover and press step away from the text colour's
+                // pole, so the change shows and the label's
+                // contrast only grows; the glow grows with hover.
+                let from = state_fill(t.accent, t.on_accent, h, p, 0.10, 0.18);
+                let to = state_fill(t.accent2, t.on_accent, h, p, 0.10, 0.18);
                 let mut style = Style::accent(
                     color(from),
                     color(to),
-                    color(blend(t.accent, WHITE, 0.25).fade(0.55)),
+                    color(blend(t.accent, t.on_accent, 0.25).fade(0.55)),
                     color(dim(t.accent, 0.20 + 0.25 * h)),
                     radius,
                 );
@@ -676,7 +679,7 @@ impl<'a> Draw<'a> {
                 self.surface(rect, &style);
             }
             ButtonKind::Danger => {
-                let fill = blend(blend(t.danger, WHITE, 0.08 * h), BLACK, 0.12 * p);
+                let fill = state_fill(t.danger, t.danger_text, h, p, 0.08, 0.16);
                 let _ = self.painter.fill_rounded(rect, radius, color(fill));
             }
             ButtonKind::Ghost => {
@@ -759,7 +762,7 @@ impl<'a> Draw<'a> {
             None => blend(t.text, t.accent_text, on),
         };
         let fg = blend(rest, lit, h);
-        let fg = if enabled { fg } else { dim(fg, 0.40) };
+        let fg = if enabled { fg } else { dim(fg, 0.58) };
         let side = self.z(16.0).min(rect.width).min(rect.height);
         let shrink = 1.0 - 0.06 * p;
         let side = side * shrink;
@@ -834,21 +837,20 @@ pub fn field_text(
         let pos16 = crate::textedit::buffer::byte_to_utf16(&shown, caret) as u32;
         layout.caret(pos16).map_or(text_w, |c| c.x)
     });
-    let mut shift = 0.0f32;
-    if text_w > rect.width {
-        // Shift left only as far as the caret needs, never past the
-        // text's end.
-        let caret_x = caret_layout_x.unwrap_or(text_w);
-        shift = (caret_x - rect.width + draw.z(8.0)).clamp(0.0, text_w - rect.width);
-        if caret_x - shift < 0.0 {
-            shift = caret_x.max(0.0);
-        }
-    }
-    let x = if rtl && shift == 0.0 && !placeholder_shown {
-        rect.right() - text_w
-    } else if placeholder_shown && focused {
+    // The shift keeps the caret in view, mirrored for
+    // right-to-left text (see `field_shift`); a placeholder shows
+    // its start, at the reading edge.
+    let x = if placeholder_shown && focused {
         crate::model::caret::placeholder_left(rect.left(), draw.zoom)
+    } else if placeholder_shown {
+        if rtl {
+            rect.right() - text_w
+        } else {
+            rect.left()
+        }
     } else {
+        let caret_x = caret_layout_x.unwrap_or(if rtl { 0.0 } else { text_w });
+        let shift = crate::model::caret::field_shift(text_w, rect.width, caret_x, rtl, draw.z(8.0));
         rect.left() - shift
     };
     let cap = draw
@@ -859,23 +861,27 @@ pub fn field_text(
     let layout_baseline = layout.lines().first().map_or(text_h * 0.8, |l| l.baseline);
     let y = crate::model::caret::baseline_aligned_top(baseline, layout_baseline);
     draw.painter.clip(rect);
-    // Selection first, under the words.
+    // Selection first, under the words. The highlight is one and a
+    // half em tall, so it grows with the field's font instead of
+    // staying at the 12-point field's 18.
+    let mut selection_rects: Vec<Rect> = Vec::new();
     if focused && edit.has_selection() && composition.is_none() {
         let (start, end) = edit.selection();
         let start16 = crate::textedit::buffer::byte_to_utf16(&shown, start) as u32;
         let len16 = crate::textedit::buffer::byte_to_utf16(&shown, end) as u32 - start16;
         if let Ok(rects) = layout.rectangles(start16, len16) {
+            let height = (font.size * 1.5).min(rect.height);
             for r in rects {
-                let _ = draw.painter.fill_rounded(
-                    Rect::new(
-                        x + r.left,
-                        rect.top() + (rect.height - draw.z(18.0)) / 2.0,
-                        (r.right - r.left).max(draw.z(2.0)),
-                        draw.z(18.0),
-                    ),
-                    draw.z(3.0),
-                    color(t.selection),
+                let highlight = Rect::new(
+                    x + r.left,
+                    rect.top() + (rect.height - height) / 2.0,
+                    (r.right - r.left).max(draw.z(2.0)),
+                    height,
                 );
+                let _ = draw
+                    .painter
+                    .fill_rounded(highlight, font.size * 0.25, color(t.selection));
+                selection_rects.push(highlight);
             }
         }
     }
@@ -883,6 +889,20 @@ pub fn field_text(
     if let Ok(brush) = draw.painter.brush(color(rgb)) {
         let context = draw.painter.context();
         layout.draw(context, x, y, &brush);
+    }
+    // The selected run again in the selection's own text colour,
+    // clipped to the highlight: the plain text colour on the
+    // selection fill fell under 4.5:1 in half the palettes, and
+    // the pair is derived to clear it.
+    if !selection_rects.is_empty() {
+        if let Ok(brush) = draw.painter.brush(color(t.selection_text)) {
+            for highlight in &selection_rects {
+                draw.painter.clip(*highlight);
+                let context = draw.painter.context();
+                layout.draw(context, x, y, &brush);
+                draw.painter.unclip();
+            }
+        }
     }
     if let Some((start, end)) = comp_range {
         let start16 = crate::textedit::buffer::byte_to_utf16(&shown, start) as u32;
@@ -910,7 +930,13 @@ pub fn field_text(
             .text
             .font_metrics(font)
             .unwrap_or_else(|| crate::model::caret::FontMetrics::fallback(font.size));
-        let bar = crate::model::caret::caret_bar(boundary, baseline, font.size, metrics, draw.zoom);
+        // Clamped inside the field: centred on a boundary at the
+        // field's edge, half the bar would be clipped away.
+        let bar = crate::model::caret::clamp_caret_bar(
+            crate::model::caret::caret_bar(boundary, baseline, font.size, metrics, draw.zoom),
+            rect.left(),
+            rect.right(),
+        );
         let _ = draw.painter.fill(
             Rect::new(bar.left, bar.top, bar.width, bar.height),
             color(t.accent_text),
@@ -954,6 +980,7 @@ pub fn aurora(draw: &mut Draw, rect: Rect) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::theme::BLACK;
 
     const ZOOMS: [f32; 4] = [0.9, 1.0, 1.25, 1.5];
 

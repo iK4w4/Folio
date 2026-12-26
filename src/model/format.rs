@@ -204,6 +204,13 @@ pub fn active_states(text: &str, anchor: usize, caret: usize) -> [bool; 18] {
     on
 }
 
+/// Whether the text holds a fence marker anywhere, in one pass
+/// instead of two full `contains` scans per caret move.
+fn has_fence_marker(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(3).any(|w| w == b"```" || w == b"~~~")
+}
+
 /// The same toolbar state without building the whole-note `Ctx`:
 /// line splitting and the caret's own line are all it needs for
 /// the common case. A caret move in a long note used to re-split
@@ -216,7 +223,7 @@ pub fn active_states_at(text: &str, anchor: usize, caret: usize) -> [bool; 18] {
     let anchor = snap(text, anchor);
     let caret = snap(text, caret);
     let (sel_start, sel_end) = (anchor.min(caret), anchor.max(caret));
-    if sel_end - sel_start > 64 * 1024 || text.contains("```") || text.contains("~~~") {
+    if sel_end - sel_start > 64 * 1024 || has_fence_marker(text) {
         return active_states(text, anchor, caret);
     }
     let line_start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);

@@ -378,6 +378,46 @@ pub fn field_text_shift(text_width: f32, inner_width: f32) -> f32 {
     (text_width - inner_width).max(0.0)
 }
 
+/// Where a single-line field draws its text: the shift subtracted
+/// from the field's left edge, given the text width, the field's
+/// inner width, the caret's x in layout space, and the reading
+/// direction. `margin` is the clear space kept ahead of the caret
+/// (the side new characters appear on).
+///
+/// Left-to-right text starts at the left edge and shifts left only
+/// as far as the caret needs. Right-to-left text is the mirror:
+/// it ends at the right edge when it fits, and when it overflows
+/// the shift keeps the margin on the caret's left instead. The
+/// old left-to-right formula put an RTL caret at the logical start
+/// a margin past the field's right edge, clipped away.
+pub fn field_shift(text_width: f32, inner_width: f32, caret_x: f32, rtl: bool, margin: f32) -> f32 {
+    let inner_width = inner_width.max(0.0);
+    let margin = margin.max(0.0);
+    if rtl {
+        if text_width <= inner_width {
+            // Right-aligned: the shift is negative (drawn right of
+            // the left edge by the spare width).
+            return text_width - inner_width;
+        }
+        (caret_x - margin).clamp(-margin, text_width - inner_width)
+    } else if text_width <= inner_width {
+        0.0
+    } else {
+        (caret_x - inner_width + margin).clamp(0.0, text_width - inner_width)
+    }
+}
+
+/// A caret bar clamped wholly inside `[left, right]`: centred on
+/// its boundary everywhere except at a field's edges, where half
+/// of it would otherwise be clipped away.
+pub fn clamp_caret_bar(bar: CaretBar, left: f32, right: f32) -> CaretBar {
+    let max_left = (right - bar.width).max(left);
+    CaretBar {
+        left: bar.left.clamp(left, max_left),
+        ..bar
+    }
+}
+
 /// A task checkbox in the preview, as `(top, side)` for a list item
 /// whose first line box starts at `line_top` and whose text is set at
 /// `base` points. The box scales with the text and is centred on the
@@ -774,6 +814,47 @@ mod tests {
         assert_eq!(field_text_shift(50.0, 100.0), 0.0);
         assert_eq!(field_text_shift(100.0, 100.0), 0.0);
         assert_eq!(field_text_shift(130.0, 100.0), 30.0);
+    }
+
+    #[test]
+    fn field_shift_mirrors_for_right_to_left() {
+        // Fits: LTR at the left edge, RTL at the right edge.
+        assert_eq!(field_shift(50.0, 100.0, 50.0, false, 8.0), 0.0);
+        assert_eq!(field_shift(50.0, 100.0, 0.0, true, 8.0), -50.0);
+        // Overflow, caret at the logical end: LTR shows the end
+        // with the margin after it; RTL (end at layout x 0) shows
+        // it with the margin before it.
+        assert_eq!(field_shift(130.0, 100.0, 130.0, false, 8.0), 30.0);
+        assert_eq!(field_shift(130.0, 100.0, 0.0, true, 8.0), -8.0);
+        // Overflow, caret at the logical start: LTR at the left
+        // edge; RTL start is layout x = text width and lands
+        // exactly on the right edge, never a margin past it.
+        assert_eq!(field_shift(130.0, 100.0, 0.0, false, 8.0), 0.0);
+        let shift = field_shift(130.0, 100.0, 130.0, true, 8.0);
+        assert_eq!(130.0 - shift, 100.0);
+        // Every caret position stays inside the field both ways.
+        for rtl in [false, true] {
+            for caret in [0.0, 20.0, 65.0, 110.0, 130.0] {
+                let shift = field_shift(130.0, 100.0, caret, rtl, 8.0);
+                let x = caret - shift;
+                assert!((0.0..=100.0).contains(&x), "rtl {rtl} caret {caret} at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn caret_bar_clamps_inside_the_field() {
+        let bar = CaretBar {
+            left: -0.75,
+            top: 0.0,
+            width: 1.5,
+            height: 16.0,
+        };
+        assert_eq!(clamp_caret_bar(bar, 0.0, 100.0).left, 0.0);
+        let bar = CaretBar { left: 99.25, ..bar };
+        assert_eq!(clamp_caret_bar(bar, 0.0, 100.0).right(), 100.0);
+        let bar = CaretBar { left: 40.0, ..bar };
+        assert_eq!(clamp_caret_bar(bar, 0.0, 100.0).left, 40.0);
     }
 
     #[test]

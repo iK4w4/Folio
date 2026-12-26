@@ -810,7 +810,7 @@ fn draw_drawer(
                     bar_h,
                 ),
                 draw.z(1.5),
-                color(dim(t.accent, on)),
+                color(dim(t.ring, on)),
             );
         }
         draw.icon(
@@ -1036,7 +1036,7 @@ fn draw_list(
                     bar_h,
                 ),
                 draw.z(1.5),
-                color(dim(t.accent, on)),
+                color(dim(t.ring, on)),
             );
         }
         let pad = draw.z(CARD_PAD);

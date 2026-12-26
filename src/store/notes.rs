@@ -174,23 +174,35 @@ impl Store {
         }
         atomic::write_with_budget(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
         self.note_written(&path, content);
-        // The draft clear is hash-guarded: a draft parked newer
-        // than this save (another window typed after this one
-        // started) is the only copy of text this window never
-        // saw, and must survive the clear. The registry lock is
-        // already held by the save, so the guard reads the
-        // registry directly instead of through the public
-        // (locking) API, which would deadlock. Every draft for
-        // this note must hold exactly the saved text: equal hash
-        // means the draft-first park wrote these bytes, so
-        // clearing is safe; any other hash is newer or foreign
-        // text and stays.
+        // The draft clear is guarded by the draft bodies
+        // themselves, never by the registry hash: a draft parked
+        // newer than this save (another window typed after this
+        // one started) is the only copy of text this window never
+        // saw, and must survive the clear. The registry cannot
+        // vouch for the body — it may be empty or corrupt while a
+        // body sits on disk, its hash may be stale when a crash
+        // landed between the body and registry writes, and an
+        // empty hash vouches for nothing. So every body the clear
+        // would delete must hash to exactly the saved text, the
+        // same fallback `clear_draft` uses; a missing body holds
+        // no text to lose, and an unreadable one is kept. The
+        // legacy body is shared by every folder's copy of the
+        // name and survives the clear while another copy's record
+        // remains, so it only needs the guard when the clear
+        // would actually delete it.
         let saved_hash = fnv1a_hex(content.as_bytes());
-        let drafts_for_note = registries::read_drafts(&self.drafts_registry_path());
-        let clearable = drafts_for_note
+        let body_clearable = |body: &Path| {
+            if body.symlink_metadata().is_err() {
+                return true;
+            }
+            let read = read_note_file(body);
+            read.load_error.is_none() && fnv1a_hex(read.content.as_bytes()) == saved_hash
+        };
+        let legacy_kept = registries::read_drafts(&self.drafts_registry_path())
             .iter()
-            .filter(|m| m.file_name == disk_name && m.folder == folder_label)
-            .all(|m| m.content_hash.is_empty() || m.content_hash == saved_hash);
+            .any(|m| m.file_name == disk_name && m.folder != folder_label);
+        let clearable = body_clearable(&self.draft_body_path(&folder_label, &disk_name))
+            && (legacy_kept || body_clearable(&self.legacy_draft_body_path(&disk_name)));
         if clearable {
             self.clear_draft_entry(&folder_label, &disk_name);
         } else {
@@ -863,6 +875,96 @@ mod tests {
             fs::read_to_string(store.notes_dir().join(&note.file_name)).unwrap(),
             "edited twice"
         );
+    }
+
+    #[test]
+    fn save_note_clears_only_a_draft_body_holding_the_saved_text() {
+        let scratch = Scratch::new("save-draft-body-guard");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "saved text").unwrap();
+        let body = store.draft_body_path("", &note.file_name);
+
+        // The parked draft holds exactly the saved text: cleared.
+        store
+            .save_draft("", &note.file_name, "saved text", "")
+            .unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert!(!body.exists(), "a matching draft body is cleared");
+
+        // A newer body under a stale registry hash (the crash
+        // between the body and registry writes): the registry
+        // still names the saved text, the body does not.
+        store
+            .save_draft("", &note.file_name, "saved text", "")
+            .unwrap();
+        fs::write(&body, "newer parked text").unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&body).unwrap(),
+            "newer parked text",
+            "a body newer than the registry hash survives the save"
+        );
+
+        // A corrupt registry claims nothing, but the body is
+        // still the only copy of the newer text.
+        fs::write(store.drafts_registry_path(), "{ not json").unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&body).unwrap(),
+            "newer parked text",
+            "a body with no registry record survives the save"
+        );
+
+        // An empty registry hash vouches for nothing either.
+        fs::write(
+            store.drafts_registry_path(),
+            format!(
+                "{{\"version\":1,\"entries\":[{{\"fileName\":\"{}\",\"folder\":\"\",\"savedAt\":\"x\",\"baseHash\":\"\",\"contentHash\":\"\"}}]}}",
+                note.file_name
+            ),
+        )
+        .unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&body).unwrap(),
+            "newer parked text",
+            "an empty registry hash does not clear a newer body"
+        );
+    }
+
+    #[test]
+    fn save_note_guards_the_legacy_draft_body_too() {
+        let scratch = Scratch::new("save-legacy-draft-guard");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "saved text").unwrap();
+        let legacy = store.legacy_draft_body_path(&note.file_name);
+        fs::create_dir_all(store.drafts_dir()).unwrap();
+
+        // No registry record at all: a newer legacy body survives.
+        fs::write(&legacy, "newer legacy text").unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&legacy).unwrap(),
+            "newer legacy text",
+            "a newer legacy body survives the save"
+        );
+
+        // The legacy body holding the saved text is cleared.
+        fs::write(&legacy, "saved text").unwrap();
+        store
+            .save_note("", &note.file_name, "saved text", None, false)
+            .unwrap();
+        assert!(!legacy.exists(), "a matching legacy body is cleared");
     }
 
     #[test]

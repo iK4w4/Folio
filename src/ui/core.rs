@@ -369,7 +369,10 @@ impl TooltipTimer {
 /// above when below would leave the window, clamped inside the window
 /// with `margin` to spare. Never negative, never outside.
 pub fn tooltip_rect(anchor: Rect, tip_w: f32, tip_h: f32, window: Rect, margin: f32) -> Rect {
-    let gap = 8.0;
+    // The caller passes a zoomed 6-point margin; the gap is the
+    // matching zoomed 8 points, not a fixed 8 that shrinks
+    // beside everything else at zoom 150.
+    let gap = margin.max(0.0) * 8.0 / 6.0;
     let w = tip_w.min((window.width - margin * 2.0).max(0.0));
     let h = tip_h.min((window.height - margin * 2.0).max(0.0));
     let x = (anchor.left() + anchor.width / 2.0 - w / 2.0).clamp(
@@ -913,6 +916,10 @@ mod tests {
         let top = tooltip_rect(Rect::new(10.0, 10.0, 32.0, 32.0), 180.0, 28.0, window, 8.0);
         assert!(top.top() >= 42.0);
         assert!(top.left() >= 8.0);
+        // The gap scales with the margin (zoom): a 6-point margin
+        // at zoom 150 is 9, and the gap is the zoomed 8, so 12.
+        let zoomed = tooltip_rect(Rect::new(10.0, 10.0, 48.0, 48.0), 180.0, 42.0, window, 9.0);
+        assert_eq!(zoomed.top(), 58.0 + 12.0);
     }
 
     #[test]

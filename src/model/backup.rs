@@ -28,11 +28,14 @@ pub struct BackupEntry {
 /// Whether a backup's integrity trailer verifies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
-    /// No trailer: an older backup, nothing to verify.
+    /// No trailer: an older backup, and its header count (when
+    /// it declares one) agrees with the entries present.
     NoTrailer,
     /// The trailer hash and the entry count both check out.
     Valid,
-    /// A trailer is present but does not verify.
+    /// A trailer is present but does not verify, or the header
+    /// count disagrees with the entries present: the file was
+    /// truncated or tampered with either way.
     Invalid,
 }
 
@@ -62,7 +65,13 @@ pub fn skipped(notes: &[Note]) -> Vec<&Note> {
 pub fn render(notes: &[Note], exported_at: &str) -> String {
     let writable = writable(notes);
     let divider = "=".repeat(80);
-    let mut entries = String::new();
+    // Reserve the whole file up front: growing by doubling copies
+    // the accumulated backup again and again on a large library.
+    let capacity: usize = writable
+        .iter()
+        .map(|note| note.content.len() + note.file_name.len() + 256)
+        .sum();
+    let mut entries = String::with_capacity(capacity);
     for note in &writable {
         let folder_label = if note.folder.is_empty() {
             "Root"
@@ -73,8 +82,7 @@ pub fn render(notes: &[Note], exported_at: &str) -> String {
         // parser reads exactly that many lines and never scans
         // inside, so a divider triplet in a note's own text cannot
         // split it into phantom entries.
-        let section = format!("\n{}\n\n", note.content);
-        let body_lines = section.matches('\n').count();
+        let body_lines = note.content.matches('\n').count() + 3;
         entries.push_str(&divider);
         entries.push('\n');
         entries.push_str(&format!(
@@ -84,9 +92,11 @@ pub fn render(notes: &[Note], exported_at: &str) -> String {
         entries.push_str(&format!("LINES: {body_lines}\n"));
         entries.push_str(&divider);
         entries.push('\n');
-        entries.push_str(&section);
+        entries.push('\n');
+        entries.push_str(&note.content);
+        entries.push_str("\n\n");
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len() + 160);
     out.push_str("# FOLIO BACKUP - ATOMIC ALL NOTES\n");
     out.push_str(&format!("# Total Notes: {}\n", writable.len()));
     out.push_str(&format!("# Exported At: {exported_at}\n"));
@@ -161,11 +171,41 @@ fn trailer(text: &str) -> Option<(usize, String)> {
     }
 }
 
+/// The entries hash a backup's trailer declares, when it has one.
+pub fn trailer_hash(text: &str) -> Option<String> {
+    trailer(text).map(|(_, hash)| hash)
+}
+
+/// Whether the trailer hash matches the entries section, without
+/// parsing the entries: the cheap soundness check for deciding
+/// whether this generation may rotate over the previous one, and
+/// whether a fresh render already holds exactly these entries.
+/// A legacy backup with no trailer does not verify here, however
+/// readable it is — it simply never rotates, and the first
+/// rewrite replaces it with a trailered main.
+pub fn trailer_verifies(text: &str) -> bool {
+    let Some((trailer_start, expected)) = trailer(text) else {
+        return false;
+    };
+    let Some(start) = section_start(text) else {
+        return false;
+    };
+    start <= trailer_start && fnv1a_hex(&text.as_bytes()[start..trailer_start]) == expected
+}
+
 /// Verify a backup's integrity trailer: the hash over the entries
 /// section, plus the parsed entry count against the header count.
+/// A backup without a trailer is a legit older backup only while
+/// its header count agrees with the entries present: a truncated
+/// newer backup loses its trailer first, and the count mismatch
+/// is the signal that entries went with it. Without a header
+/// count there is nothing to judge by, so it stays `NoTrailer`.
 pub fn integrity(text: &str) -> Integrity {
     let Some((trailer_start, expected)) = trailer(text) else {
-        return Integrity::NoTrailer;
+        return match total_notes(text) {
+            Some(total) if parse(text).len() != total => Integrity::Invalid,
+            _ => Integrity::NoTrailer,
+        };
     };
     let Some(start) = section_start(text) else {
         return Integrity::Invalid;
@@ -854,6 +894,40 @@ mod tests {
         assert!(guard.check(&one).is_err());
         assert!(guard.check(&one).is_err());
         assert!(guard.check(&one).is_ok(), "the third in a row heals");
+    }
+
+    #[test]
+    fn a_truncated_backup_without_a_trailer_is_invalid() {
+        let notes = [
+            make_note("a.md", "", "first body"),
+            make_note("b.md", "", "second body"),
+        ];
+        let text = render(&notes, "2026-11-16T10:12:00.000Z");
+        // Losing only the trailer leaves a complete older-style
+        // backup: the header count still agrees.
+        let trailer_at = text.rfind("# Entries-FNV1a:").unwrap();
+        assert_eq!(integrity(&text[..trailer_at]), Integrity::NoTrailer);
+        // Truncating into the entries loses the trailer and an
+        // entry: the header still promises two notes, so this is
+        // corruption, not a legacy backup.
+        let second_at = text.find("FILE: b.md").unwrap();
+        let truncated = &text[..second_at];
+        assert_eq!(parse(truncated).len(), 1);
+        assert_eq!(integrity(truncated), Integrity::Invalid);
+        // A legacy backup whose header count agrees stays usable,
+        // and one with no header count has nothing to judge by.
+        let divider = "=".repeat(80);
+        let legacy = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n\n{divider}\nFILE: old.md | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nlegacy body\n\n"
+        );
+        assert_eq!(integrity(&legacy), Integrity::NoTrailer);
+        let headless = format!(
+            "{divider}\nFILE: old.md | FOLDER: Root | CREATED: x | MODIFIED: y\n{divider}\n\nlegacy body\n\n"
+        );
+        assert_eq!(integrity(&headless), Integrity::NoTrailer);
+        // More entries than the header promises is a mismatch too.
+        let over = legacy.replacen("# Total Notes: 1", "# Total Notes: 0", 1);
+        assert_eq!(integrity(&over), Integrity::Invalid);
     }
 
     #[test]

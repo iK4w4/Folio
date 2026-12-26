@@ -494,28 +494,51 @@ pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
     Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
-/// Write a marker file without following a pre-planted symlink:
-/// a link at the marker path is removed first, then the file is
-/// created exclusively or truncated only when it is a regular file.
+/// Write a marker file without following a pre-planted symlink,
+/// and without truncating the marker that is already there: the
+/// new text lands in a fresh temp file beside it and is renamed
+/// over the marker, so a crash or failure mid-write leaves the
+/// previous marker intact instead of an empty, unreadable one.
+/// A link at the marker path is replaced itself, never followed.
 fn write_marker(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("could not replace marker link {}: {e}", path.display()))?;
-        } else if !meta.is_file() {
-            return Err(format!("marker path {} is not a file", path.display()));
-        }
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static MARKER_COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && !meta.is_file()
+    {
+        return Err(format!("marker path {} is not a file", path.display()));
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| format!("could not write marker {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("could not write marker {}: {e}", path.display()))
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        MARKER_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp_name);
+    let written = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("could not write marker {}: {e}", path.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("could not write marker {}: {e}", path.display()))
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "could not write marker {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn old_exe_path(exe: &Path) -> PathBuf {
@@ -528,7 +551,18 @@ pub fn old_exe_path(exe: &Path) -> PathBuf {
 /// On any failure the original is restored. Caller restarts afterwards;
 /// the .old file is cleaned on next launch (it is the running image
 /// until then, so it cannot be deleted now).
-pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
+///
+/// The rollback guard is written before the swap, not after it:
+/// a "staged" pending marker (attempts 0) lands first, so a crash
+/// anywhere from the first rename on still leaves a marker that
+/// proves the .old file is ours and arms the rollback. A swap
+/// that fails and restores the original clears the marker again;
+/// a swap that lands rewrites it as "swapped". A crash between
+/// the renames still leaves no exe to launch — nothing can run
+/// then — but the markers name the .old file as the one to
+/// rename back, and that launch clears the staged marker instead
+/// of rolling back an update that never landed.
+pub fn replace_exe(exe: &Path, new_exe: &Path, version: &str) -> Result<(), String> {
     let old = old_exe_path(exe);
     let marker = old_marker_path(exe);
     let marker_ours =
@@ -541,19 +575,51 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
             old.display()
         ));
     }
-    if old.exists() {
-        std::fs::remove_file(&old).map_err(|e| {
-            format!(
-                "could not remove previous update copy {}: {e}",
-                old.display()
-            )
-        })?;
+    // Same ownership rule for the marker paths themselves: a file
+    // sitting there that is not ours is never overwritten blind.
+    if marker.exists() && !marker_ours {
+        return Err(format!(
+            "{} already exists and was not left by an update; move or delete it, then retry. Nothing was changed",
+            marker.display()
+        ));
     }
-    // Marker first, so a crash after the rename still proves the
-    // .old file is ours; a marker failure aborts before the exe
-    // moves, never after.
-    write_marker(&marker, "folio update")?;
+    let pending = pending_marker_path(exe);
+    if pending.exists() && read_pending_marker(exe).is_none() {
+        return Err(format!(
+            "{} already exists and was not left by an update; move or delete it, then retry. Nothing was changed",
+            pending.display()
+        ));
+    }
+    // Rollback guard first, before anything moves: if it cannot
+    // be written the update stops here with the original exe
+    // untouched, never installed-but-unguarded.
+    write_staged_pending_marker(exe, version)?;
+    // From here, every failure that leaves the original exe in
+    // place clears the staged marker again.
+    let clear_staged = |exe: &Path| {
+        if read_pending_marker(exe).is_some_and(|marker| marker.staged && marker.version == version)
+        {
+            let _ = std::fs::remove_file(pending_marker_path(exe));
+        }
+    };
+    if old.exists()
+        && let Err(e) = std::fs::remove_file(&old)
+    {
+        clear_staged(exe);
+        return Err(format!(
+            "could not remove previous update copy {}: {e}",
+            old.display()
+        ));
+    }
+    // Ownership marker for the .old file, so a crash after the
+    // rename still proves it is ours; a marker failure aborts
+    // before the exe moves, never after.
+    if let Err(e) = write_marker(&marker, "folio update") {
+        clear_staged(exe);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(exe, &old) {
+        clear_staged(exe);
         if !marker_ours {
             let _ = std::fs::remove_file(&marker);
         }
@@ -564,13 +630,22 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
             .map(|_| ())
             .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
     }) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // The swap landed: record it. If this rewrite fails
+            // the staged marker stays, and the next launch still
+            // treats it as a pending update (the running version
+            // is the marker's version), so the guard holds either
+            // way and the install is not reported as failed.
+            let _ = write_pending_marker(exe, version);
+            Ok(())
+        }
         Err(e) => {
             // Restore, and say plainly if the restore itself failed
             // instead of claiming the original is back.
             let _ = std::fs::remove_file(exe);
             match std::fs::rename(&old, exe) {
                 Ok(()) => {
+                    clear_staged(exe);
                     let _ = std::fs::remove_file(&marker);
                     Err(format!("could not install new exe, original restored: {e}"))
                 }
@@ -614,16 +689,28 @@ fn cleanup_old_exe_at(exe: &Path) {
 }
 
 // --- Update relaunch: pending marker + rollback ---
-// Sequence: old copy downloads, verifies, swaps exe (old -> .old,
-// new -> exe), writes this marker, spawns the new exe with
-// UPDATED_ARG, then closes cleanly. The new copy waits for the
-// single-instance mutex (platform::already_running), starts, and on
-// its first rendered frame clears the marker and deletes .old. If
-// the new exe cannot start, the marker survives: each launch bumps
-// its attempt count, and after MAX_UPDATE_ATTEMPTS launches that
+// Sequence: old copy downloads, verifies, writes this marker as
+// "staged", swaps exe (old -> .old, new -> exe), rewrites the
+// marker as "swapped", spawns the new exe with UPDATED_ARG, then
+// closes cleanly. The new copy waits for the single-instance
+// mutex (platform::already_running), starts, and on its first
+// rendered frame clears the marker and deletes .old. If the new
+// exe cannot start, the marker survives: each launch bumps its
+// attempt count, and after MAX_UPDATE_ATTEMPTS launches that
 // never reached a first frame, the launch rolls back to .old and
 // spawns that instead. Never an "already open" dead end, never a
 // silently broken install.
+//
+// The staged state covers a crash before or during the swap,
+// which the old order (marker after the swap) left unguarded.
+// A staged marker seen by a copy whose version is not the
+// marker's target never swapped — or the .old file was renamed
+// back by hand — so it is cleared, never rolled back. A staged
+// marker seen by the target version itself means the swap landed
+// and the crash came before the "swapped" rewrite, so it counts
+// as a pending update like any other. Markers written by older
+// Folio have no state line; they were only ever written after a
+// swap, so they read as swapped.
 
 pub const MAX_UPDATE_ATTEMPTS: u32 = 3;
 
@@ -633,18 +720,40 @@ fn pending_marker_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Marker content: our prefix, target version, launch attempts,
-/// and an optional "confirmed" line once the new copy rendered a
-/// frame. Anything else at that path is not ours and is never
-/// acted on.
+/// One parsed pending marker. Anything at the marker path that
+/// does not parse into this shape is not ours and is never
+/// acted on or overwritten.
+struct PendingMarker {
+    version: String,
+    attempts: u32,
+    confirmed: bool,
+    /// Written before the swap and not yet rewritten after it.
+    staged: bool,
+}
+
+fn pending_marker_text(version: &str, attempts: u32, staged: bool, confirmed: bool) -> String {
+    let state = if staged { "staged" } else { "swapped" };
+    let confirmed = if confirmed { "confirmed\n" } else { "" };
+    format!("folio update pending\n{version}\n{attempts}\n{state}\n{confirmed}")
+}
+
+/// The marker for a swap that has landed, attempts reset.
 pub fn write_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
     write_marker(
         &pending_marker_path(exe),
-        &format!("folio update pending\n{version}\n0\n"),
+        &pending_marker_text(version, 0, false, false),
     )
 }
 
-fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
+/// The marker written before the swap starts, attempts 0.
+fn write_staged_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
+    write_marker(
+        &pending_marker_path(exe),
+        &pending_marker_text(version, 0, true, false),
+    )
+}
+
+fn read_pending_marker(exe: &Path) -> Option<PendingMarker> {
     let text = read_small_text(&pending_marker_path(exe), 1024)?;
     let mut lines = text.lines();
     if lines.next()?.trim() != "folio update pending" {
@@ -652,24 +761,51 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
     }
     let version = lines.next()?.trim().to_string();
     let attempts = lines.next()?.trim().parse::<u32>().ok()?;
-    let confirmed = lines.next().is_some_and(|l| l.trim() == "confirmed");
-    Some((version, attempts, confirmed))
+    let mut confirmed = false;
+    let mut staged = false;
+    for line in lines {
+        match line.trim() {
+            "confirmed" => confirmed = true,
+            "staged" => staged = true,
+            _ => {}
+        }
+    }
+    Some(PendingMarker {
+        version,
+        attempts,
+        confirmed,
+        staged,
+    })
 }
 
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
 pub fn update_launch_attempt(exe: &Path) -> bool {
-    let Some((version, attempts, confirmed)) = read_pending_marker(exe) else {
+    let Some(marker) = read_pending_marker(exe) else {
         return false;
     };
-    if confirmed {
+    if marker.confirmed {
         // A previous launch reached its first frame but could not
         // delete the marker: the update works, never roll it back.
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
-    let attempts = attempts + 1;
+    // Compared as versions, not strings: a tag spelled `v2.4`
+    // installs a copy calling itself `2.4.0`, and string equality
+    // would clear the guard on the very launch it exists for.
+    if marker.staged && version_cmp(&marker.version, CURRENT_VERSION) != Some(Ordering::Equal) {
+        // The swap never landed (crash before it, or the previous
+        // exe was renamed back by hand): this copy is the old
+        // version, still working. Clear the guard instead of
+        // counting launches against an update that never ran —
+        // rolling back here would restore an even older .old.
+        let _ = std::fs::remove_file(pending_marker_path(exe));
+        return false;
+    }
+    // Saturating: a crafted marker at u32::MAX must roll back or
+    // clear, never panic the launch that reads it.
+    let attempts = marker.attempts.saturating_add(1);
     if attempts > MAX_UPDATE_ATTEMPTS
         && (!old_exe_path(exe).exists()
             || !read_small_text(&old_marker_path(exe), 1024)
@@ -681,9 +817,11 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
         return false;
     }
     if attempts <= MAX_UPDATE_ATTEMPTS {
+        // A staged marker that reaches here belongs to this
+        // version, so the swap did land; record it as swapped.
         let _ = write_marker(
             &pending_marker_path(exe),
-            &format!("folio update pending\n{version}\n{attempts}\n"),
+            &pending_marker_text(&marker.version, attempts, false, false),
         );
         return false;
     }
@@ -750,10 +888,10 @@ fn confirm_update_started_at(exe: &Path) {
         // Marker stuck (locked file): record confirmation inside
         // it, so later launches never roll back a working update
         // just because the marker could not be deleted.
-        if let Some((version, attempts, _)) = read_pending_marker(exe) {
+        if let Some(pending) = read_pending_marker(exe) {
             let _ = write_marker(
                 &marker,
-                &format!("folio update pending\n{version}\n{attempts}\nconfirmed\n"),
+                &pending_marker_text(&pending.version, pending.attempts, pending.staged, true),
             );
         }
     }
@@ -769,8 +907,28 @@ pub fn relaunch_updated(exe: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not reopen the updated app: {e}"))
 }
 
+/// Total budget for one update check. WinHTTP timeouts are
+/// per-operation, so a server trickling bytes just under each one
+/// could otherwise keep "Checking" busy for hours with no cancel.
+const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn within_deadline(start: std::time::Instant, deadline: std::time::Duration) -> bool {
+    start.elapsed() < deadline
+}
+
 pub fn check_latest() -> Result<Release, String> {
-    let body = https_get(RELEASES_API, 2 * 1024 * 1024, 0, &mut |_, _| true)?;
+    let start = std::time::Instant::now();
+    let body = https_get(RELEASES_API, 2 * 1024 * 1024, 0, &mut |_, _| {
+        within_deadline(start, CHECK_DEADLINE)
+    })
+    .map_err(|error| {
+        if error == "cancelled" && !within_deadline(start, CHECK_DEADLINE) {
+            "could not reach GitHub (update check timed out; check VPN, proxy or firewall)"
+                .to_string()
+        } else {
+            error
+        }
+    })?;
     let text = String::from_utf8(body).map_err(|_| "release data is not text".to_string())?;
     parse_release_json(&text)
 }
@@ -838,24 +996,15 @@ pub fn download_and_install_progress(
         let _ = std::fs::remove_dir(&dir);
         return Err("cancelled".into());
     }
-    if let Err(e) = replace_exe(&exe, &staged) {
+    // replace_exe writes the rollback guard before the swap, so
+    // a marker failure stops the install with the original exe
+    // untouched instead of leaving an installed-but-unguarded
+    // update behind.
+    if let Err(e) = replace_exe(&exe, &staged, &release.version) {
         // No 3.9 MB staged copy left behind after a failed install.
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir(&dir);
         return Err(e);
-    }
-    // The pending marker is what rolls back a new exe that cannot
-    // start: if it cannot be written, say the update IS installed
-    // but unguarded, never that nothing changed.
-    // Installed-but-marker-failed must never read as a plain
-    // failure: retrying would replace the exe again and destroy
-    // the .old rollback copy of the previous version. The
-    // "installed:" prefix tells the UI to reopen only.
-    if let Err(e) = write_pending_marker(&exe, &release.version) {
-        let _ = std::fs::remove_dir(&dir);
-        return Err(format!(
-            "installed:the update is installed, but its rollback marker could not be written ({e}); reopening it now"
-        ));
     }
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
@@ -1203,6 +1352,13 @@ mod tests {
     }
 
     #[test]
+    fn check_deadline_bounds_a_trickling_response() {
+        let start = std::time::Instant::now();
+        assert!(within_deadline(start, std::time::Duration::from_secs(60)));
+        assert!(!within_deadline(start, std::time::Duration::from_millis(0)));
+    }
+
+    #[test]
     fn version_compare() {
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
@@ -1365,12 +1521,152 @@ mod tests {
         let new = dir.join("new.exe");
         std::fs::write(&exe, b"MZ-old").unwrap();
         std::fs::write(&new, b"MZ-new").unwrap();
-        replace_exe(&exe, &new).unwrap();
+        replace_exe(&exe, &new, "0.3.1").unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
-        // Missing staged file: original must come back.
-        assert!(replace_exe(&exe, &dir.join("missing.exe")).is_err());
+        // The guard was written before the swap and rewritten as
+        // swapped after it, attempts still 0.
+        let marker = read_pending_marker(&exe).unwrap();
+        assert_eq!(marker.version, "0.3.1");
+        assert_eq!(marker.attempts, 0);
+        assert!(!marker.staged);
+        assert!(!marker.confirmed);
+        // Missing staged file: original must come back, and the
+        // staged guard for the failed swap must not survive it.
+        assert!(replace_exe(&exe, &dir.join("missing.exe"), "0.3.2").is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_marker_that_never_swapped_is_cleared_not_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("folio-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        // Crash after the staged marker, before the swap: this
+        // copy is still the old version, and a marked .old from
+        // an even earlier update is still lying around. The next
+        // launch must clear the guard, never roll back to .old.
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-older").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        write_staged_pending_marker(&exe, "999.0.0").unwrap();
+        assert!(!update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-older");
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_marker_on_the_target_version_still_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("folio-staged-swapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        // Crash after the swap, before the "swapped" rewrite: the
+        // running copy is the marker's target version, so the
+        // staged marker is a live guard and failed starts roll
+        // back exactly like a swapped one.
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        write_staged_pending_marker(&exe, CURRENT_VERSION).unwrap();
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            assert!(!update_launch_attempt(&exe));
+        }
+        // The first counted launch recorded the swap as landed.
+        assert!(!read_pending_marker(&exe).unwrap().staged);
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_marker_version_spelling_and_huge_attempts() {
+        let dir =
+            std::env::temp_dir().join(format!("folio-staged-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        // The tag's spelling is not the copy's spelling: this
+        // staged marker still belongs to the running version, so
+        // the launch counts instead of clearing the guard.
+        write_staged_pending_marker(&exe, &format!("v{CURRENT_VERSION}")).unwrap();
+        assert!(!update_launch_attempt(&exe));
+        let marker = read_pending_marker(&exe).unwrap();
+        assert_eq!(marker.attempts, 1);
+        assert!(!marker.staged);
+        // A crafted attempt count at the ceiling rolls back
+        // instead of overflowing the launch.
+        std::fs::write(
+            pending_marker_path(&exe),
+            format!(
+                "folio update pending\n{CURRENT_VERSION}\n{}\nswapped\n",
+                u32::MAX
+            ),
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_marker_without_state_reads_as_swapped() {
+        let dir = std::env::temp_dir().join(format!("folio-legacy-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        // Older Folio wrote the marker only after the swap and
+        // with no state line: even though its version is not this
+        // copy's, it is a live guard, never a never-swapped one.
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        std::fs::write(
+            pending_marker_path(&exe),
+            format!("folio update pending\n0.0.1\n{MAX_UPDATE_ATTEMPTS}\n"),
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_file_at_a_marker_path_blocks_the_install_untouched() {
+        let dir = std::env::temp_dir().join(format!("folio-marker-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        let new = dir.join("new.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        std::fs::write(&new, b"MZ-new").unwrap();
+        // A file at the pending-marker path that is not ours is
+        // never overwritten to arm the guard.
+        std::fs::write(pending_marker_path(&exe), b"user text").unwrap();
+        assert!(replace_exe(&exe, &new, "0.3.1").is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(&new).unwrap(), b"MZ-new");
+        assert_eq!(
+            std::fs::read(pending_marker_path(&exe)).unwrap(),
+            b"user text"
+        );
+        // Same for the .old ownership marker path.
+        std::fs::remove_file(pending_marker_path(&exe)).unwrap();
+        std::fs::write(old_marker_path(&exe), b"user text").unwrap();
+        assert!(replace_exe(&exe, &new, "0.3.1").is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(old_marker_path(&exe)).unwrap(), b"user text");
+        assert!(!pending_marker_path(&exe).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1396,7 +1692,7 @@ mod tests {
         std::fs::write(&new, b"MZ-new").unwrap();
         std::fs::write(old_exe_path(&exe), b"user copy").unwrap();
         // Unmarked .old blocks the install and survives untouched.
-        assert!(replace_exe(&exe, &new).is_err());
+        assert!(replace_exe(&exe, &new, "0.3.1").is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"user copy");
         // Unmarked .old is never rolled back over the exe either.

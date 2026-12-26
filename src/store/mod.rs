@@ -126,6 +126,18 @@ impl Store {
             seed_signature: Mutex::new(None),
         };
         store.sweep_temps(None);
+        // A backup rewrite is owed from the moment the folder
+        // opens. The owed flag is otherwise only in memory: a
+        // crash after a save but before the rewrite, or a backup
+        // deleted, corrupted or left stale while Folio was
+        // closed, would leave All Notes.txt wrong indefinitely,
+        // until the next edit inside Folio. The first settled
+        // tick (or the close flush) regenerates it from the
+        // library as it stands; the guard's floor still refuses
+        // a scan that shrank without known deletions, so a
+        // gutted library cannot overwrite the last good backup
+        // just because Folio reopened.
+        store.mark_changed();
         Ok(store)
     }
 
@@ -698,21 +710,37 @@ impl Store {
     // Settings, with previous-copy recovery
     // -----------------------------------------------------------------
 
+    /// Read the main settings file: the settings when it holds
+    /// valid ones, and whether a present file is corrupt. A
+    /// missing or empty main file is not corrupt — nothing was
+    /// ever written to it. A present file that cannot be read
+    /// (unreadable, or past the size cap) is corrupt, never
+    /// missing: treating it as missing would hand back defaults
+    /// and let the next save overwrite settings that may still
+    /// be recoverable.
+    fn read_main_settings(path: &Path) -> (Option<Settings>, bool) {
+        match registries::read_text_lossy_bounded(path, 4 * 1024 * 1024) {
+            Some(data) if data.trim().is_empty() => (None, false),
+            Some(data) => match Settings::from_json(&data) {
+                Some(settings) => (Some(settings), false),
+                None => (None, true),
+            },
+            None => {
+                let missing = path
+                    .symlink_metadata()
+                    .is_err_and(|cause| cause.kind() == std::io::ErrorKind::NotFound);
+                (None, !missing)
+            }
+        }
+    }
+
     /// Load the settings: the main file, else the previous copy
     /// (reported as recovered), else the defaults on a first run.
     /// Both copies unreadable is an error, never a silent reset.
     pub fn load_settings(&self) -> Result<(Settings, bool)> {
         let main = self.root.join("settings.json");
-        // An empty main file is a missing one, not a corrupt one:
-        // nothing was ever written to it.
-        let main_data = registries::read_text_lossy_bounded(&main, 4 * 1024 * 1024);
-        let main_exists = main_data
-            .as_deref()
-            .is_some_and(|data| !data.trim().is_empty());
-        if main_exists
-            && let Some(data) = &main_data
-            && let Some(settings) = Settings::from_json(data)
-        {
+        let (main_settings, main_corrupt) = Self::read_main_settings(&main);
+        if let Some(settings) = main_settings {
             return Ok((settings, false));
         }
         let previous = self.root.join("settings.previous.json");
@@ -720,14 +748,14 @@ impl Store {
             && let Some(data) = registries::read_text_lossy_bounded(&previous, 4 * 1024 * 1024)
             && let Some(settings) = Settings::from_json(&data)
         {
-            self.log_line(if main_exists {
+            self.log_line(if main_corrupt {
                 "settings.json was corrupt; recovered settings from settings.previous.json"
             } else {
                 "settings.json was missing; recovered settings from settings.previous.json"
             });
             return Ok((settings, true));
         }
-        if !main_exists {
+        if !main_corrupt {
             return Ok((Settings::default(), false));
         }
         Err(Error::new(
@@ -760,7 +788,26 @@ impl Store {
         // is published, so there is never a moment with neither
         // generation on disk.
         let previous = self.root.join("settings.previous.json");
-        if let Err(cause) = staged.commit_rotating(&previous) {
+        // A corrupt main must not rotate over the previous copy
+        // that recovery just used: publish plainly and keep the
+        // rescue generation intact. A present main that cannot
+        // be read at all (unreadable, or past the size cap) is
+        // corrupt for this purpose too, and an empty main holds
+        // no settings worth keeping — only a missing or valid
+        // main is sound enough to become the previous generation.
+        let main_sound = match Self::read_main_settings(&path) {
+            (Some(_), _) => true,
+            (None, true) => false,
+            (None, false) => path
+                .symlink_metadata()
+                .is_err_and(|cause| cause.kind() == std::io::ErrorKind::NotFound),
+        };
+        let landed = if main_sound {
+            staged.commit_rotating(&previous)
+        } else {
+            staged.commit()
+        };
+        if let Err(cause) = landed {
             self.log_line(&format!("could not finish saving settings.json: {cause}"));
             return Err(cause);
         }
@@ -847,24 +894,57 @@ impl Store {
             if let Err(cause) =
                 atomic::copy_atomic(&backup_path, &keep, atomic::RENAME_BUDGET_FULL_MS)
             {
+                // Without the extra generation, accepting the
+                // smaller scan could leave a single copy of the
+                // larger backup: refuse and keep it untouched.
                 self.log_line(&format!(
-                    "could not keep the pre-heal backup generation: {}",
+                    "backup rewrite refused: could not keep the pre-heal generation: {}",
                     cause.message
+                ));
+                return Err(Error::new(
+                    Kind::Io,
+                    "Backup rewrite refused: the previous backup could not be kept aside.",
                 ));
             }
         }
-        // Rotate and publish in one step: the new backup is
-        // staged and flushed, the old one is copied aside under
-        // its verified name, and the publish renames over the
-        // target. There is never a moment with neither the new
-        // All Notes.txt nor the old one, whatever the process
-        // survives in between.
-        let staged = atomic::stage(
-            &backup_path,
-            output.as_bytes(),
-            atomic::RENAME_BUDGET_FULL_MS,
-        )?;
-        staged.commit_rotating(&self.previous_backup_path())?;
+        // A rewrite is owed on every open, so an unchanged
+        // library must not churn the generations: republishing
+        // identical entries would copy the main backup over the
+        // previous one on every launch until both held the same
+        // state and the older generation was gone, besides
+        // rewriting the whole library for nothing. Identical
+        // entries (same verified trailer hash and header count)
+        // with a previous generation already kept need no
+        // publish at all; a missing previous still gets one.
+        let existing = registries::read_text_lossy(&backup_path);
+        let main_sound = existing.as_deref().is_some_and(backup::trailer_verifies);
+        let unchanged = !healed
+            && main_sound
+            && existing.as_deref().and_then(backup::trailer_hash) == backup::trailer_hash(&output)
+            && existing.as_deref().and_then(backup::total_notes) == Some(count)
+            && self.previous_backup_path().is_file();
+        if !unchanged {
+            // Rotate and publish in one step: the new backup is
+            // staged and flushed, the old one is copied aside
+            // under its verified name, and the publish renames
+            // over the target. There is never a moment with
+            // neither the new All Notes.txt nor the old one,
+            // whatever the process survives in between. A main
+            // backup that does not verify (truncated, corrupt,
+            // legacy) never rotates over the previous generation
+            // before the new main lands: publish plainly and keep
+            // the rescue copy intact, as settings do.
+            let staged = atomic::stage(
+                &backup_path,
+                output.as_bytes(),
+                atomic::RENAME_BUDGET_FULL_MS,
+            )?;
+            if main_sound {
+                staged.commit_rotating(&self.previous_backup_path())?;
+            } else {
+                staged.commit()?;
+            }
+        }
         *self
             .seed_signature
             .lock()
@@ -933,7 +1013,17 @@ impl Store {
                 let own_kind = !dest.exists()
                     || registries::read_text_lossy_bounded(&dest, 4096)
                         .is_some_and(|head| head.starts_with("# FOLIO BACKUP"));
-                if !own_kind {
+                // An unchanged library owes no mirror rewrite
+                // either, when the mirror already holds these
+                // exact entries.
+                let mirror_current = unchanged
+                    && registries::read_text_lossy(&dest).is_some_and(|text| {
+                        backup::trailer_verifies(&text)
+                            && backup::trailer_hash(&text) == backup::trailer_hash(&output)
+                    });
+                if mirror_current {
+                    // Already in step.
+                } else if !own_kind {
                     self.log_line(
                         "could not update the Documents backup copy: Documents/Folio/All Notes.txt is not a Folio backup",
                     );
@@ -1349,6 +1439,166 @@ mod tests {
         fs::write(&main, "   \n").unwrap();
         let (recovered, _) = store.load_settings().unwrap();
         assert_eq!(recovered.theme, "light");
+    }
+
+    #[test]
+    fn reopening_owes_a_backup_rewrite() {
+        let scratch = Scratch::new("backup-owed-on-open");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "first body").unwrap();
+        assert!(store.flush_backup(None).unwrap());
+        assert!(
+            !store.flush_backup(None).unwrap(),
+            "a landed rewrite clears what was owed"
+        );
+        drop(store);
+
+        // The note changed outside Folio and the backup was
+        // deleted while it was closed: reopening alone must owe
+        // the rewrite, with no edit inside Folio to trigger it.
+        fs::write(
+            scratch.path().join("Notes").join(&note.file_name),
+            "edited outside",
+        )
+        .unwrap();
+        let _ = fs::remove_file(scratch.path().join("All Notes.txt"));
+        let _ = fs::remove_file(scratch.path().join("All Notes.previous.txt"));
+        let store = Store::for_test(scratch.path());
+        assert!(
+            store.flush_backup(None).unwrap(),
+            "opening owes a backup rewrite"
+        );
+        let text = fs::read_to_string(store.backup_path()).unwrap();
+        assert!(text.contains("edited outside"), "{text}");
+        assert!(!store.flush_backup(None).unwrap());
+    }
+
+    #[test]
+    fn an_unchanged_reopen_keeps_both_backup_generations() {
+        let scratch = Scratch::new("backup-unchanged-reopen");
+        let store = Store::for_test(scratch.path());
+        let _first = store.create_note("", "first body").unwrap();
+        assert!(store.flush_backup(None).unwrap());
+        let _second = store.create_note("", "second body").unwrap();
+        store.mark_changed();
+        assert!(store.flush_backup(None).unwrap());
+        let main_before = fs::read_to_string(store.backup_path()).unwrap();
+        let prev_before = fs::read_to_string(store.previous_backup_path()).unwrap();
+        assert!(main_before.contains("second body"));
+        assert!(!prev_before.contains("second body"));
+        drop(store);
+
+        // Reopening owes a rewrite, but the library is unchanged:
+        // neither generation may move, or the previous copy
+        // collapses into the main one launch by launch.
+        let store = Store::for_test(scratch.path());
+        assert!(store.flush_backup(None).unwrap());
+        assert_eq!(
+            fs::read_to_string(store.backup_path()).unwrap(),
+            main_before
+        );
+        assert_eq!(
+            fs::read_to_string(store.previous_backup_path()).unwrap(),
+            prev_before,
+            "the older generation survives an unchanged reopen"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_main_backup_never_rotates_over_the_previous() {
+        let scratch = Scratch::new("backup-corrupt-no-rotate");
+        let store = Store::for_test(scratch.path());
+        let _note = store.create_note("", "live body").unwrap();
+        assert!(store.flush_backup(None).unwrap());
+        let _second = store.create_note("", "second body").unwrap();
+        store.mark_changed();
+        assert!(store.flush_backup(None).unwrap());
+        let prev_before = fs::read_to_string(store.previous_backup_path()).unwrap();
+        // The main backup is truncated while Folio is closed.
+        // The owed rewrite regenerates it from the library, but
+        // the corrupt bytes must not rotate over the previous
+        // generation on the way.
+        let main = fs::read_to_string(store.backup_path()).unwrap();
+        fs::write(store.backup_path(), &main[..main.len() / 2]).unwrap();
+        drop(store);
+        let store = Store::for_test(scratch.path());
+        assert!(store.flush_backup(None).unwrap());
+        let healed = fs::read_to_string(store.backup_path()).unwrap();
+        assert!(healed.contains("second body"), "{healed}");
+        assert_eq!(
+            fs::read_to_string(store.previous_backup_path()).unwrap(),
+            prev_before,
+            "the rescue generation stays intact"
+        );
+    }
+
+    #[test]
+    fn settings_oversize_main_recovers_and_never_rotates() {
+        let scratch = Scratch::new("settings-oversize");
+        let store = Store::for_test(scratch.path());
+        let main = scratch.path().join("settings.json");
+        let prev = scratch.path().join("settings.previous.json");
+        let previous = Settings {
+            theme: "light".to_string(),
+            ..Settings::default()
+        };
+        fs::write(&prev, previous.to_json()).unwrap();
+        // Past the read cap: present, but unreadable as settings.
+        fs::write(&main, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+
+        let (recovered, was_recovered) = store.load_settings().unwrap();
+        assert_eq!(recovered.theme, "light");
+        assert!(was_recovered);
+
+        // Saving must not rotate the oversize main over the
+        // rescue generation recovery just used.
+        let next = Settings {
+            theme: "dark".to_string(),
+            ..Settings::default()
+        };
+        store.save_settings(&next).unwrap();
+        let prev_settings = Settings::from_json(&fs::read_to_string(&prev).unwrap()).unwrap();
+        assert_eq!(
+            prev_settings.theme, "light",
+            "the rescue generation stays intact"
+        );
+        let (loaded, _) = store.load_settings().unwrap();
+        assert_eq!(loaded.theme, "dark");
+
+        // Oversize main with no previous copy is corrupt, never
+        // silent defaults a later save would cement.
+        fs::write(&main, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        let _ = fs::remove_file(&prev);
+        let err = store.load_settings().unwrap_err();
+        assert_eq!(err.kind, Kind::Corrupt);
+    }
+
+    #[test]
+    fn settings_empty_main_never_rotates_over_the_rescue_copy() {
+        let scratch = Scratch::new("settings-empty-main");
+        let store = Store::for_test(scratch.path());
+        let main = scratch.path().join("settings.json");
+        let prev = scratch.path().join("settings.previous.json");
+        let previous = Settings {
+            theme: "light".to_string(),
+            ..Settings::default()
+        };
+        fs::write(&prev, previous.to_json()).unwrap();
+        // An empty main recovers from the previous copy, and the
+        // next save must not rotate that emptiness over it.
+        fs::write(&main, "").unwrap();
+        let (recovered, was_recovered) = store.load_settings().unwrap();
+        assert_eq!(recovered.theme, "light");
+        assert!(was_recovered);
+        let next = Settings {
+            theme: "dark".to_string(),
+            ..Settings::default()
+        };
+        store.save_settings(&next).unwrap();
+        let prev_settings = Settings::from_json(&fs::read_to_string(&prev).unwrap()).unwrap();
+        assert_eq!(prev_settings.theme, "light", "the rescue copy stays intact");
+        let (loaded, _) = store.load_settings().unwrap();
+        assert_eq!(loaded.theme, "dark");
     }
 
     #[test]
