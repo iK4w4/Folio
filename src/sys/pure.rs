@@ -788,9 +788,13 @@ mod tests {
         // Saved at 96 dpi, restored at 192: size in points is kept.
         let dense = placed.clamped(&[(0, 0, 3_840, 2_160)], 192, 1_280, 880);
         assert_eq!((dense.width, dense.height), (1_920, 1_280));
-        // The overlapped monitor wins over the primary.
+        // The overlapped monitor wins over the primary. (The top
+        // must be on that screen too: `placed` sits at top 5_000,
+        // off every screen, which overlaps neither and so lands
+        // on the primary by the gone-monitor rule.)
         let second = Placement {
             left: 2_000,
+            top: 100,
             ..placed
         };
         let on_second = second.clamped(
