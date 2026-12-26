@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 
 use crate::model::atomic;
 
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
 };
@@ -54,13 +56,46 @@ pub fn automatic_folder() -> Option<PathBuf> {
 
 /// Load and validate the remembered placement from `folder`, made
 /// safe for the screens and DPI that exist now. `min_width` and
-/// `min_height` are the window's smallest size in pixels at `dpi`.
-/// `None` — no file, a malformed file, a read-only folder — means
-/// "open the usual way".
-pub fn load(folder: &Path, dpi: u32, min_width: i32, min_height: i32) -> Option<Placement> {
+/// `min_height` are the window's smallest size in points;
+/// `fallback_dpi` is used only when the remembered place is on no
+/// screen that exists now. `None` — no file, a malformed file, a
+/// read-only folder — means "open the usual way".
+pub fn load(
+    folder: &Path,
+    fallback_dpi: u32,
+    min_width: i32,
+    min_height: i32,
+) -> Option<Placement> {
     let text = std::fs::read_to_string(path_in(folder)).ok()?;
     let saved = Placement::from_text(&text)?;
-    Some(saved.clamped(&work_areas(), dpi, min_width, min_height))
+    // Scale for the screen the window will actually open on, not
+    // the screen the pointer happens to be on: with two screens at
+    // different scales, cursor-DPI scaling reopened the window at
+    // the wrong size in points (and the wrong restore size when
+    // maximized). Its monitor gone, the fallback stands.
+    let dpi =
+        dpi_at(saved.left + saved.width / 2, saved.top + saved.height / 2).unwrap_or(fallback_dpi);
+    Some(saved.clamped(
+        &work_areas(),
+        dpi,
+        window::scale(min_width, dpi),
+        window::scale(min_height, dpi),
+    ))
+}
+
+/// The DPI of the screen containing a point, if any screen does.
+fn dpi_at(x: i32, y: i32) -> Option<u32> {
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: plain queries; MONITOR_DEFAULTTONULL answers with a
+    // null monitor when the point is on no screen.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        if monitor.0.is_null() {
+            return None;
+        }
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
+    }
+    (dpi_x != 0).then_some(dpi_x)
 }
 
 /// Save `placement` into `folder`, best effort: a folder that cannot
