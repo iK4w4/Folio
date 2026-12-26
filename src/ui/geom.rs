@@ -28,6 +28,30 @@ impl Point {
             y: self.y + dy,
         }
     }
+
+    /// Where this point lands when painted scaled by `scale` around
+    /// `centre` and moved down by `dy` — the appear animation menus
+    /// and dialogs use. Hit rectangles go through the same map, so
+    /// what is clicked is what is seen while it animates.
+    pub fn scaled_about(self, centre: Point, scale: f32, dy: f32) -> Point {
+        Point {
+            x: centre.x + (self.x - centre.x) * scale,
+            y: centre.y + (self.y - centre.y) * scale + dy,
+        }
+    }
+
+    /// The inverse of [`Point::scaled_about`]: a screen point in the
+    /// unscaled coordinates the painter is drawing in, so hover
+    /// tests agree with the scaled paint.
+    pub fn unscaled_about(self, centre: Point, scale: f32, dy: f32) -> Point {
+        if scale <= 0.0 || !scale.is_finite() {
+            return self;
+        }
+        Point {
+            x: centre.x + (self.x - centre.x) / scale,
+            y: centre.y + (self.y - dy - centre.y) / scale,
+        }
+    }
 }
 
 /// A width and a height.
@@ -128,6 +152,13 @@ impl Rect {
             y: self.y + dy,
             ..self
         }
+    }
+
+    /// This rectangle as painted scaled by `scale` around `centre`
+    /// and moved down by `dy` (see [`Point::scaled_about`]).
+    pub fn scaled_about(self, centre: Point, scale: f32, dy: f32) -> Rect {
+        let origin = Point::new(self.x, self.y).scaled_about(centre, scale, dy);
+        Rect::new(origin.x, origin.y, self.width * scale, self.height * scale)
     }
 
     /// The rectangle grown by `by` on every side; a negative amount shrinks
@@ -345,6 +376,30 @@ mod tests {
         // Larger than the outer rect: pinned to its top-left.
         let big = Rect::new(-5.0, -5.0, 800.0, 600.0).clamped_inside(outer);
         assert_eq!((big.left(), big.top()), (0.0, 0.0));
+    }
+
+    #[test]
+    fn appear_scaling_maps_hits_onto_the_paint_and_back() {
+        // Menus grow from 97% pinned at an edge, dialogs from 96%
+        // settling down 12 points. A hit rect mapped through the
+        // same scale must land exactly where the row is painted,
+        // and the mouse mapped back must hover that row.
+        for (scale, dy) in [(0.97, 0.0), (0.96, 12.0), (0.985, 6.0)] {
+            let centre = Point::new(400.0, 300.0);
+            let row = Rect::new(300.0, 420.0, 220.0, 34.0);
+            let painted = row.scaled_about(centre, scale, dy);
+            assert!((painted.width - row.width * scale).abs() < 0.001);
+            assert!((painted.height - row.height * scale).abs() < 0.001);
+            let painted_centre = painted.centre();
+            assert!(painted.contains(painted_centre));
+            let back = painted_centre.unscaled_about(centre, scale, dy);
+            assert!((back.x - row.centre().x).abs() < 0.001);
+            assert!((back.y - row.centre().y).abs() < 0.001);
+            assert!(row.contains(back));
+        }
+        // Degenerate scale: the mouse stays where it is.
+        let mouse = Point::new(10.0, 20.0);
+        assert_eq!(mouse.unscaled_about(Point::ZERO, 0.0, 5.0), mouse);
     }
 
     #[test]
