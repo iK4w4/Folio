@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="120" alt="Folio icon">
 </p>
 
-<h1 align="center">Folio</h1>
+<h1 align="center">Folio — Portable Markdown Notes App for Windows</h1>
 
 <p align="center">
   A portable notes app for Windows. Notes are plain Markdown files
