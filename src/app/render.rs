@@ -999,14 +999,20 @@ fn draw_list(
         if raised < 0.01 {
             draw.surface_scaled(
                 shown,
-                &Style::card(color(t.glass_solid), color(t.glass_highlight)),
+                &Style::card(
+                    color(t.glass_solid),
+                    color(t.card_border),
+                    color(t.glass_highlight),
+                ),
             );
         } else {
             // Every part of the chosen look is a short step from rest:
-            // a light accent border, a faint tint, a soft shadow.
+            // the border steps resting → hover → chosen (solid,
+            // contrast-floored tokens, so it never fades out), a
+            // faint tint, a soft shadow.
             let border = blend(
-                blend(t.glass_border, t.accent.fade(0.22), lift),
-                t.accent.fade(0.40),
+                blend(t.card_border, t.card_border_hover, lift),
+                t.card_border_selected,
                 on,
             );
             draw.surface_scaled(
