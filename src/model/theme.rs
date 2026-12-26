@@ -630,7 +630,7 @@ fn glass_tokens(palette: &Palette, mode: Mode, glassiness: i32) -> GlassTokens {
                 glass: fill.fade(alpha),
                 glass_strong: s1.mix(s2, 0.55).fade(strong_alpha),
                 glass_solid: fill,
-                glass_border: s5.fade(0.16),
+                glass_border: s5.fade(0.28),
                 glass_highlight: s5.fade(0.10),
                 aurora_a: s4.fade(0.16),
                 aurora_b: accent2.fade(0.14),
@@ -642,7 +642,7 @@ fn glass_tokens(palette: &Palette, mode: Mode, glassiness: i32) -> GlassTokens {
                 glass: fill.fade(alpha),
                 glass_strong: fill.fade(strong_alpha),
                 glass_solid: fill,
-                glass_border: s1.fade(0.12),
+                glass_border: s1.fade(0.22),
                 glass_highlight: WHITE.fade(0.75),
                 aurora_a: s3.fade(0.12),
                 aurora_b: accent2.fade(0.10),
@@ -759,6 +759,14 @@ pub struct Theme {
     pub glass: Rgb,
     pub glass_strong: Rgb,
     pub glass_solid: Rgb,
+    /// Note-card borders at rest, under the pointer, and chosen.
+    /// Solid colours stepped to a guaranteed contrast against every
+    /// surface a card can sit on, so a resting card never loses its
+    /// edge (the translucent glass border alone was too faint, and
+    /// resting cards once had no border at all).
+    pub card_border: Rgb,
+    pub card_border_hover: Rgb,
+    pub card_border_selected: Rgb,
     pub glass_border: Rgb,
     pub glass_highlight: Rgb,
     pub aurora_a: Rgb,
@@ -843,6 +851,21 @@ impl Theme {
         let code_bg = bg.mix(raised, 0.85);
         let code_keyword = accent.ensure_contrast(code_bg, 4.5);
         let (selection, selection_text) = selection_pair(mode, bg, accent, text, on_accent);
+        let ring = accent.ensure_contrast_multi(&text_surfaces, 3.0);
+        // A card's fill and the sidebar panel behind it are the same
+        // solid glass, so the border is the only thing that says
+        // where the card ends. Each state is a solid colour with a
+        // contrast floor against the card fill and everything the
+        // card can sit on: quiet at rest, clearer under the pointer,
+        // accent when chosen.
+        let card_surfaces = [glass.glass_solid, bg, raised, surface];
+        let card_border = border.ensure_contrast_multi(&card_surfaces, 1.45);
+        let card_border_hover = card_border
+            .mix(ring, 0.45)
+            .ensure_contrast_multi(&card_surfaces, 1.9);
+        let card_border_selected = ring
+            .mix(glass.glass_solid, 0.28)
+            .ensure_contrast_multi(&card_surfaces, 2.4);
 
         Theme {
             bg,
@@ -857,7 +880,7 @@ impl Theme {
             accent2,
             accent_text: accent.ensure_contrast_multi(&text_surfaces, 4.5),
             on_accent,
-            ring: accent.ensure_contrast_multi(&text_surfaces, 3.0),
+            ring,
             danger,
             danger_text: best_text_on(danger),
             ok,
@@ -875,6 +898,9 @@ impl Theme {
             glass: glass.glass,
             glass_strong: glass.glass_strong,
             glass_solid: glass.glass_solid,
+            card_border,
+            card_border_hover,
+            card_border_selected,
             glass_border: glass.glass_border,
             glass_highlight: glass.glass_highlight,
             aurora_a: glass.aurora_a,
@@ -1023,6 +1049,52 @@ mod tests {
                 t.code_keyword.distance(t.code_function)
             ),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn card_borders_stay_visible_in_every_palette_mode_and_state() {
+        // Regression: resting note cards had no border at all, and
+        // the raised border was translucent glass at 12–16% alpha,
+        // so unselected cards dissolved into the sidebar. Every
+        // state is now solid with a contrast floor against the card
+        // fill and every surface behind it, at any glassiness.
+        for palette in &PALETTES {
+            for mode in [Mode::Dark, Mode::Light] {
+                for glassiness in [0, 70, 100] {
+                    let t = Theme::derive(palette, mode, glassiness);
+                    for surface in [t.glass_solid, t.bg, t.raised, t.surface] {
+                        ge(t.card_border, surface, 1.45, "resting card border");
+                        ge(t.card_border_hover, surface, 1.9, "hover card border");
+                        ge(t.card_border_selected, surface, 2.4, "chosen card border");
+                    }
+                    // Panels, menus, dialogs and ghost buttons share
+                    // the glass border; composited on the solid
+                    // glass it must clear the same floor.
+                    ge(
+                        t.glass_border.composite_over(t.glass_solid),
+                        t.glass_solid,
+                        1.45,
+                        "glass border on solid glass",
+                    );
+                    for border in [t.card_border, t.card_border_hover, t.card_border_selected] {
+                        assert_eq!(border.a, 255, "{} card border must be solid", palette.id);
+                    }
+                    // States read in order against the card fill.
+                    assert!(
+                        t.card_border_hover.contrast(t.glass_solid)
+                            >= t.card_border.contrast(t.glass_solid),
+                        "{} hover border weaker than resting",
+                        palette.id
+                    );
+                    assert!(
+                        t.card_border_selected.contrast(t.glass_solid)
+                            >= t.card_border_hover.contrast(t.glass_solid),
+                        "{} chosen border weaker than hover",
+                        palette.id
+                    );
+                }
+            }
         }
     }
 
