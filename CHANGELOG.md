@@ -5,6 +5,20 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-26
+
+## What's different since 2.3.1
+
+### Changed
+- **Shadows** — menus, dialogs, panels and pills now cast a close, soft shadow attached to the surface instead of a detached glow pooling far below it
+
+### Fixed
+- **Note card borders** — resting cards keep a visible border in every palette and mode, clearer under the pointer and accent when chosen, instead of dissolving into the sidebar until selected
+- **Panel and menu borders** — the shared glass border is stronger, so panels, menus, dialogs and ghost buttons keep their edge in light and dark themes
+- **Menu and dialog clicks while opening** — hover and click targets follow the opening animation, so a click mid-animation lands on the control under the pointer instead of beside it
+- **Menu separators and submenus** — clicking a separator no longer closes the menu, and a submenu never anchors to a row that has scrolled out of view
+- **Toast and tooltip fit** — a long toast with Undo stays inside a small window at high zoom, and tooltip text stays inside its pill
+
 ## [2.3.1] - 2026-12-26
 
 ## What's different since 2.3.0
