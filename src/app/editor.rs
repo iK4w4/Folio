@@ -3115,7 +3115,14 @@ fn draw_block(
                 rect.width,
                 rect.height - draw.z(12.0),
             );
-            draw.surface_scaled(bg, &Style::card(color(t.code_bg), color(t.glass_highlight)));
+            draw.surface_scaled(
+                bg,
+                &Style::card(
+                    color(t.code_bg),
+                    color(t.card_border),
+                    color(t.glass_highlight),
+                ),
+            );
             let text = block_text(block);
             let font = block_font(block, base);
             let mut styles = Vec::new();
