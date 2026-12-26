@@ -667,8 +667,8 @@ impl<'a> Draw<'a> {
                     radius,
                 );
                 if let Some(shadow) = style.shadows.first_mut() {
-                    shadow.dy = self.z(2.0 + 3.0 * h * (1.0 - p));
-                    shadow.blur = self.z(8.0 + 10.0 * h);
+                    shadow.dy = self.z(2.0 + 2.0 * h * (1.0 - p));
+                    shadow.blur = self.z(8.0 + 6.0 * h);
                 }
                 if !enabled {
                     style.shadows.clear();
