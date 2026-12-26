@@ -861,21 +861,71 @@ pub fn download_and_install_progress(
     Ok(exe)
 }
 
-#[cfg(windows)]
+/// Plain-words WinHTTP failure: stage + code, so a screenshot of the
+/// failure is enough to diagnose it. Codes are ERROR_WINHTTP_*.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn winhttp_error(stage: &str, code: u32) -> String {
+    let what = match code {
+        12002 => "timed out",
+        12007 => "name not resolved (DNS)",
+        12017 => "operation cancelled",
+        12029 => "cannot connect",
+        12030 => "connection error",
+        12031 => "connection reset",
+        12044 => "client certificate needed",
+        12152 => "invalid server response",
+        12156 => "redirect failed",
+        12175 => "secure connection failed (TLS/certificate)",
+        _ => "network error",
+    };
+    format!(
+        "could not reach GitHub ({stage} failed, WinHTTP {code}: {what}; check VPN, proxy or firewall)"
+    )
+}
+
+/// Failures worth one automatic retry: a dropped or timed-out
+/// connection on a slow/filtered link often succeeds right after.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn winhttp_transient(code: u32) -> bool {
+    matches!(code, 12002 | 12029 | 12030 | 12031 | 12152)
+}
+
 fn https_get(
     url: &str,
     max_bytes: usize,
     expected_total: u64,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Vec<u8>, String> {
+    match https_get_once(url, max_bytes, expected_total, progress) {
+        Err((msg, true)) => {
+            // One retry for transient network failures only; a
+            // cancelled or refused request is never repeated.
+            if msg == "cancelled" {
+                return Err(msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            https_get_once(url, max_bytes, expected_total, progress).map_err(|(m, _)| m)
+        }
+        other => other.map_err(|(m, _)| m),
+    }
+}
+
+/// Err is (message, transient): transient marks the one-retry set.
+#[cfg(windows)]
+fn https_get_once(
+    url: &str,
+    max_bytes: usize,
+    expected_total: u64,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, (String, bool)> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::PCWSTR;
     if !update_url_allowed(url) {
-        return Err("update URL host is not allowed".into());
+        return Err(("update URL host is not allowed".into(), false));
     }
     let rest = url
         .strip_prefix("https://")
-        .ok_or("only https update URLs are allowed")?;
+        .ok_or(("only https update URLs are allowed".to_string(), false))?;
     let (host, path) = match rest.split_once('/') {
         Some((h, p)) => (h.to_string(), format!("/{p}")),
         None => (rest.to_string(), "/".to_string()),
@@ -888,7 +938,12 @@ fn https_get(
     let headers_w =
         wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     unsafe {
-        let session = WinHttpOpen(
+        let last_error = || windows::Win32::Foundation::GetLastError().0;
+        // Automatic proxy honors the per-user Windows proxy a VPN
+        // or filtering app sets; if that mode will not open, fall
+        // back to the WinHTTP registry configuration (the same
+        // order the other apps' transports use).
+        let mut session = WinHttpOpen(
             PCWSTR(agent.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
@@ -896,15 +951,46 @@ fn https_get(
             0,
         );
         if session.is_null() {
-            return Err("update check could not start (WinHTTP)".into());
+            session = WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
         }
+        if session.is_null() {
+            let code = last_error();
+            return Err((winhttp_error("open", code), winhttp_transient(code)));
+        }
+        // Offer TLS 1.2 + 1.3 explicitly (the Windows 11 default)
+        // instead of inheriting a machine-wide
+        // DefaultSecureProtocols registry value that may pin an
+        // older set. Best effort: WinHTTP without TLS 1.3 rejects
+        // the flag and keeps its system default.
+        let protocols: u32 =
+            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        let _ = WinHttpSetOption(
+            Some(session as *const std::ffi::c_void),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            Some(&protocols.to_ne_bytes()),
+        );
+        // Happy Eyeballs: do not stall on a dead IPv6 route when
+        // IPv4 would answer. Best effort on older Windows.
+        let fast: u32 = 1;
+        let _ = WinHttpSetOption(
+            Some(session as *const std::ffi::c_void),
+            WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+            Some(&fast.to_ne_bytes()),
+        );
         // Slow links: generous receive timeout; progress is per
         // chunk, so a 300 kbps download of the exe still reports.
         let _ = WinHttpSetTimeouts(session, 10000, 10000, 15000, 60000);
         let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
         if connect.is_null() {
+            let code = last_error();
             let _ = WinHttpCloseHandle(session);
-            return Err("update check could not connect".into());
+            return Err((winhttp_error("connect", code), winhttp_transient(code)));
         }
         let request = WinHttpOpenRequest(
             connect,
@@ -916,14 +1002,27 @@ fn https_get(
             WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
+            let code = last_error();
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
-            return Err("update check could not open request".into());
+            return Err((winhttp_error("request", code), winhttp_transient(code)));
         }
-        let sent = WinHttpSendRequest(request, Some(&headers_w), None, 0, 0, 0);
-        let result = (|| -> Result<Vec<u8>, String> {
-            if sent.is_err() || WinHttpReceiveResponse(request, std::ptr::null_mut()).is_err() {
-                return Err("no answer from GitHub (offline?)".into());
+        let sent = WinHttpSendRequest(
+            request,
+            Some(&headers_w[..headers_w.len() - 1]),
+            None,
+            0,
+            0,
+            0,
+        );
+        let result = (|| -> Result<Vec<u8>, (String, bool)> {
+            if sent.is_err() {
+                let code = last_error();
+                return Err((winhttp_error("send", code), winhttp_transient(code)));
+            }
+            if WinHttpReceiveResponse(request, std::ptr::null_mut()).is_err() {
+                let code = last_error();
+                return Err((winhttp_error("receive", code), winhttp_transient(code)));
             }
             let mut status: u32 = 0;
             let mut len = 4u32;
@@ -936,10 +1035,21 @@ fn https_get(
                 std::ptr::null_mut(),
             );
             if status == 404 {
-                return Err("no GitHub release found yet".into());
+                return Err(("no GitHub release found yet".into(), false));
             }
             if !(200..300).contains(&status) {
-                return Err(format!("GitHub answered HTTP {status}"));
+                // 403/429 from the API is almost always the
+                // unauthenticated rate limit (60/hour per IP; a
+                // shared VPN exit burns it fast). Never retried
+                // immediately: that only extends the limit.
+                let msg = match status {
+                    403 | 429 => format!(
+                        "GitHub rate limit hit (HTTP {status}); wait a while and check again"
+                    ),
+                    407 => "proxy needs sign-in (HTTP 407)".to_string(),
+                    _ => format!("GitHub answered HTTP {status}"),
+                };
+                return Err((msg, false));
             }
             let mut out = Vec::new();
             let mut buf = [0u8; 16384];
@@ -953,17 +1063,18 @@ fn https_get(
                 )
                 .is_err()
                 {
-                    return Err("download interrupted".into());
+                    let code = last_error();
+                    return Err((winhttp_error("read", code), winhttp_transient(code)));
                 }
                 if read == 0 {
                     break;
                 }
                 out.extend_from_slice(&buf[..read as usize]);
                 if out.len() > max_bytes {
-                    return Err("download larger than allowed".into());
+                    return Err(("download larger than allowed".into(), false));
                 }
                 if !progress(out.len() as u64, expected_total) {
-                    return Err("cancelled".into());
+                    return Err(("cancelled".into(), false));
                 }
             }
             Ok(out)
@@ -976,13 +1087,13 @@ fn https_get(
 }
 
 #[cfg(not(windows))]
-fn https_get(
+fn https_get_once(
     _url: &str,
     _max_bytes: usize,
     _expected_total: u64,
     _progress: &mut dyn FnMut(u64, u64) -> bool,
-) -> Result<Vec<u8>, String> {
-    Err("update check runs on Windows only".into())
+) -> Result<Vec<u8>, (String, bool)> {
+    Err(("update check runs on Windows only".into(), false))
 }
 
 /// Where the update flow stands, as the UI reports it.
@@ -1340,5 +1451,22 @@ mod tests {
             b"user text"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winhttp_errors_name_stage_and_code() {
+        let e = winhttp_error("send", 12029);
+        assert!(e.contains("send failed"), "{e}");
+        assert!(e.contains("12029"), "{e}");
+        assert!(e.contains("cannot connect"), "{e}");
+        assert!(winhttp_error("receive", 12002).contains("timed out"));
+        assert!(winhttp_error("read", 12175).contains("TLS"));
+        assert!(winhttp_error("open", 99999).contains("network error"));
+        for code in [12002, 12029, 12030, 12031, 12152] {
+            assert!(winhttp_transient(code), "{code}");
+        }
+        for code in [12007, 12017, 12044, 12175, 0] {
+            assert!(!winhttp_transient(code), "{code}");
+        }
     }
 }
