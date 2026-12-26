@@ -97,24 +97,29 @@ impl Style {
 
     /// A panel: sidebar box, editor header, the editor and preview panes, the
     /// find bar. Solid glass, radius 18, border, light top, dark bottom, and
-    /// the two shadows (the accent-tinted one and a black 12%).
+    /// two close shadows (the accent-tinted one and a black 10%): the
+    /// shadow hugs the panel instead of pooling far below it.
     pub fn panel(fill: Color, border: Color, highlight: Color, shadow: Color) -> Style {
         Style {
             border: Some(border),
             highlight: Some(highlight),
             shade: Some(Color::BLACK.fade(0.08)),
             shadows: vec![
-                Shadow::down(shadow, 12.0, 40.0),
-                Shadow::down(Color::BLACK.fade(0.12), 2.0, 8.0),
+                Shadow::down(shadow, 6.0, 20.0),
+                Shadow::down(Color::BLACK.fade(0.10), 1.0, 4.0),
             ],
             ..Style::base(Fill::Solid(fill), 18.0)
         }
     }
 
-    /// A note card at rest: solid glass, radius 12, light top line, and a
-    /// black 5% shadow (`0 1 4`) just under it.
-    pub fn card(fill: Color, highlight: Color) -> Style {
+    /// A note card at rest: solid glass, radius 12, a real border,
+    /// light top line, and a black 5% shadow (`0 1 4`) just under
+    /// it. The border is not optional: the card fill and the panel
+    /// behind it are the same glass, so without it the card's edge
+    /// disappears.
+    pub fn card(fill: Color, border: Color, highlight: Color) -> Style {
         Style {
+            border: Some(border),
             highlight: Some(highlight),
             shadows: vec![Shadow::down(Color::BLACK.fade(0.05), 1.0, 4.0)],
             ..Style::base(Fill::Solid(fill), 12.0)
@@ -130,7 +135,7 @@ impl Style {
             // Short and soft: a raised card must not throw a dark band
             // onto the card below it.
             shadows: vec![
-                Shadow::down(shadow, 3.0, 12.0),
+                Shadow::down(shadow, 2.0, 8.0),
                 Shadow::down(Color::BLACK.fade(0.06), 1.0, 4.0),
             ],
             ..Style::base(Fill::Solid(fill), 12.0)
@@ -178,41 +183,44 @@ impl Style {
         }
     }
 
-    /// A menu: strong glass, radius 14, and the two deep shadows.
+    /// A menu: strong glass, radius 14, and two close shadows. The
+    /// offset stays small so the shadow reads as attached to the
+    /// menu, not as a detached glow pooling below it.
     pub fn menu(fill: Color, border: Color, highlight: Color, shadow: Color) -> Style {
         Style {
             border: Some(border),
             highlight: Some(highlight),
             shadows: vec![
-                Shadow::down(shadow, 20.0, 56.0),
-                Shadow::down(Color::BLACK.fade(0.22), 6.0, 20.0),
+                Shadow::down(shadow, 6.0, 18.0),
+                Shadow::down(Color::BLACK.fade(0.18), 2.0, 6.0),
             ],
             ..Style::base(Fill::Solid(fill), 14.0)
         }
     }
 
-    /// A dialog: strong glass, radius 18, deeper shadows than a panel.
+    /// A dialog: strong glass, radius 18, shadows a step deeper
+    /// than a panel's but still attached to the card.
     pub fn dialog(fill: Color, border: Color, highlight: Color, shadow: Color) -> Style {
         Style {
             border: Some(border),
             highlight: Some(highlight),
             shadows: vec![
-                Shadow::down(shadow, 16.0, 48.0),
-                Shadow::down(Color::BLACK.fade(0.16), 4.0, 16.0),
+                Shadow::down(shadow, 8.0, 24.0),
+                Shadow::down(Color::BLACK.fade(0.14), 2.0, 8.0),
             ],
             ..Style::base(Fill::Solid(fill), 18.0)
         }
     }
 
     /// The view-switch pill and other small glass tiles: glass fill, border,
-    /// light top line, shadow 0 8 32 plus black 12%.
+    /// light top line, shadow 0 4 14 plus black 10%.
     pub fn pill(fill: Color, border: Color, highlight: Color, shadow: Color) -> Style {
         Style {
             border: Some(border),
             highlight: Some(highlight),
             shadows: vec![
-                Shadow::down(shadow, 8.0, 32.0),
-                Shadow::down(Color::BLACK.fade(0.12), 2.0, 8.0),
+                Shadow::down(shadow, 4.0, 14.0),
+                Shadow::down(Color::BLACK.fade(0.10), 1.0, 4.0),
             ],
             ..Style::base(Fill::Solid(fill), 999.0)
         }
@@ -235,8 +243,8 @@ fn border_geometry(rect: Rect, radius: f32) -> (Rect, f32) {
 /// in light mode the highlight is white at 75% and the top border
 /// vanished while the other three sides stayed. So a bordered
 /// surface's line moves one point in, clear of the border's row. A
-/// borderless surface (a resting note card) keeps the line on its
-/// edge, where it is the only top line there is.
+/// borderless surface keeps the line on its edge, where it is the
+/// only top line there is.
 fn inner_line_geometry(rect: Rect, radius: f32, bordered: bool, top: bool) -> (Rect, f32, Rect) {
     let inset = if bordered { 1.5 } else { 0.5 };
     let line_rect = rect.inset(inset);
@@ -389,7 +397,7 @@ mod tests {
         );
         assert_eq!(style.radius, 18.0);
         assert_eq!(style.shadows.len(), 2);
-        assert_eq!(style.shadows[1].dy, 2.0);
+        assert_eq!(style.shadows[1].dy, 1.0);
         assert!(style.shade.is_some());
         assert!(style.border.is_some() && style.highlight.is_some());
     }
@@ -405,10 +413,10 @@ mod tests {
             )
             .scaled(zoom);
             assert!((style.radius - 18.0 * zoom).abs() < 0.001, "z{zoom}");
-            assert!((style.shadows[0].dy - 12.0 * zoom).abs() < 0.001);
-            assert!((style.shadows[0].blur - 40.0 * zoom).abs() < 0.001);
-            assert!((style.shadows[1].dy - 2.0 * zoom).abs() < 0.001);
-            assert!((style.shadows[1].blur - 8.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[0].dy - 6.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[0].blur - 20.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[1].dy - 1.0 * zoom).abs() < 0.001);
+            assert!((style.shadows[1].blur - 4.0 * zoom).abs() < 0.001);
         }
         // Zoom 1 is the recipe as written.
         let style = Style::menu(
@@ -419,7 +427,7 @@ mod tests {
         )
         .scaled(1.0);
         assert_eq!(style.radius, 14.0);
-        assert_eq!(style.shadows[0].dy, 20.0);
+        assert_eq!(style.shadows[0].dy, 6.0);
     }
 
     #[test]
@@ -477,6 +485,48 @@ mod tests {
             assert_eq!(clip.top(), rect.top());
             assert_eq!(line.top() - 0.5, rect.top());
         }
+    }
+
+    #[test]
+    fn popup_shadows_stay_attached_to_their_surface() {
+        // Regression: the menu shadow was offset 20 points with a
+        // 56-point blur, so it pooled far below the menu as a
+        // detached glow. Every floating recipe keeps its shadow
+        // close: small offset, modest blur, at every zoom.
+        let fill = Color::rgb(30, 58, 46);
+        let border = Color::rgb(199, 203, 184);
+        let highlight = Color::rgb(199, 203, 184).fade(0.10);
+        let shadow = Color::rgb(107, 127, 103).fade(0.25);
+        let recipes = [
+            Style::panel(fill, border, highlight, shadow),
+            Style::menu(fill, border, highlight, shadow),
+            Style::dialog(fill, border, highlight, shadow),
+            Style::pill(fill, border, highlight, shadow),
+            Style::card_raised(fill, border, highlight, shadow),
+        ];
+        for style in &recipes {
+            assert!(!style.shadows.is_empty());
+            for shadow in &style.shadows {
+                assert!(shadow.dy <= 8.0, "shadow offset {} detached", shadow.dy);
+                assert!(shadow.blur <= 24.0, "shadow blur {} detached", shadow.blur);
+                // Reach below the surface: offset plus three sigma.
+                assert!(shadow.dy + 1.5 * shadow.blur <= 44.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_resting_card_has_a_border() {
+        // Regression: resting note cards were borderless and their
+        // fill matched the panel behind them, so the card edge
+        // disappeared until hover or selection.
+        let style = Style::card(
+            Color::rgb(30, 58, 46),
+            Color::rgb(120, 140, 120),
+            Color::rgb(199, 203, 184).fade(0.10),
+        );
+        assert!(style.border.is_some());
+        assert_eq!(style.radius, 12.0);
     }
 
     #[test]
