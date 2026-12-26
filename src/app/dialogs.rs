@@ -559,14 +559,20 @@ pub fn draw_dialog(
     let dialog = state.dialog.as_ref()?;
     scrim(draw, window, appear);
     // The card fades in while it grows from 96% and settles 12 points up.
+    // Hover and hits follow the same map: the mouse is read in the
+    // unscaled coordinates being painted, and the recorded rects are
+    // scaled back onto the paint, so a click mid-animation lands on
+    // the control under the pointer, not beside it.
     let animating = appear < 0.999;
+    let centre = window.centre();
+    let scale = 0.96 + 0.04 * appear;
+    let dy = (1.0 - appear) * draw.z(12.0);
+    let mouse = draw.mouse;
+    let acts_before = acts.len();
     let previous = if animating {
         draw.painter.push_opacity(appear);
-        let centre = window.centre();
-        Some(
-            draw.painter
-                .push_zoom(centre, 0.96 + 0.04 * appear, (1.0 - appear) * draw.z(12.0)),
-        )
+        draw.mouse = mouse.unscaled_about(centre, scale, dy);
+        Some(draw.painter.push_zoom(centre, scale, dy))
     } else {
         None
     };
@@ -607,8 +613,18 @@ pub fn draw_dialog(
     if let Some(previous) = previous {
         draw.painter.set_transform(&previous);
         draw.painter.pop_layer();
+        draw.mouse = mouse;
+        for hit in &mut acts[acts_before..] {
+            hit.rect = hit.rect.scaled_about(centre, scale, dy);
+            hit.clip = hit.clip.scaled_about(centre, scale, dy);
+        }
     }
-    view
+    view.map(|mut view| {
+        if animating {
+            view.viewport = view.viewport.scaled_about(centre, scale, dy);
+        }
+        view
+    })
 }
 
 /// The Preferences side-nav row step and height: four rows must
@@ -2758,17 +2774,22 @@ pub fn draw_menu(
         draw.z(8.0),
     );
     // The menu unfolds from the edge nearest its anchor: it fades in and
-    // grows from 97%, pinned at that edge.
+    // grows from 97%, pinned at that edge. Hover and hits follow the
+    // same map as the paint (see draw_dialog).
     let animating = appear < 0.999;
+    let pin_y = if rect.top() >= anchor.top() {
+        rect.top()
+    } else {
+        rect.bottom()
+    };
+    let pin = Point::new(rect.left() + rect.width / 2.0, pin_y);
+    let scale = 0.97 + 0.03 * appear;
+    let mouse = draw.mouse;
+    let hits_before = hits.len();
     let previous = if animating {
         draw.painter.push_opacity(appear);
-        let pin_y = if rect.top() >= anchor.top() {
-            rect.top()
-        } else {
-            rect.bottom()
-        };
-        let pin = crate::ui::geom::Point::new(rect.left() + rect.width / 2.0, pin_y);
-        Some(draw.painter.push_zoom(pin, 0.97 + 0.03 * appear, 0.0))
+        draw.mouse = mouse.unscaled_about(pin, scale, 0.0);
+        Some(draw.painter.push_zoom(pin, scale, 0.0))
     } else {
         None
     };
@@ -2777,6 +2798,13 @@ pub fn draw_menu(
     if let Some(previous) = previous {
         draw.painter.set_transform(&previous);
         draw.painter.pop_layer();
+        draw.mouse = mouse;
+        for (rect, _) in &mut hits[hits_before..] {
+            *rect = rect.scaled_about(pin, scale, 0.0);
+        }
+        for view in &mut views {
+            view.viewport = view.viewport.scaled_about(pin, scale, 0.0);
+        }
     }
     views
 }
@@ -2836,7 +2864,12 @@ fn draw_menu_at(
             (rect.width - pad * 2.0 - lane).max(0.0),
             row_h - draw.z(2.0),
         );
-        if item.action == MenuAction::Submenu && submenu_row.is_none() {
+        // Only a visible row can anchor the submenu; a scrolled-out
+        // row would park it beside empty space.
+        if item.action == MenuAction::Submenu
+            && submenu_row.is_none()
+            && !row.intersect(viewport).is_empty()
+        {
             submenu_row = Some(row);
         }
         if item.label == "-" {
@@ -2850,6 +2883,18 @@ fn draw_menu_at(
                     ),
                     color(t.border),
                 );
+            }
+            // The separator still owns its row: clicking it does
+            // nothing (menu_pick refuses "-"), instead of falling
+            // through and closing the menu.
+            let visible = row.intersect(viewport);
+            if !visible.is_empty() {
+                let hit = if is_submenu {
+                    Hit::MenuSubItem(i)
+                } else {
+                    Hit::MenuItem(i)
+                };
+                hits.push((visible, hit));
             }
             continue;
         }
@@ -2934,12 +2979,14 @@ fn draw_menu_at(
                 fg,
             );
         }
-        let hit = if is_submenu {
-            Hit::MenuSubItem(i)
-        } else {
-            Hit::MenuItem(i)
-        };
-        hits.push((visible, hit));
+        if !visible.is_empty() {
+            let hit = if is_submenu {
+                Hit::MenuSubItem(i)
+            } else {
+                Hit::MenuItem(i)
+            };
+            hits.push((visible, hit));
+        }
     }
     draw.painter.unclip();
     scrollbar(draw, &scroll);
