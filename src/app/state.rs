@@ -236,6 +236,8 @@ pub enum MenuKind {
     FolderPick,
     /// Formatting tools that did not fit the toolbar row.
     Toolbar,
+    /// Right-click on the blank space of the note list.
+    ListBlank,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,6 +277,8 @@ pub enum MenuAction {
     Redo,
     Find,
     ToolbarTool(usize),
+    NewNote,
+    NewFolder,
 }
 
 /// A banner above the editor.
