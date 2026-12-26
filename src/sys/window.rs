@@ -295,6 +295,8 @@ pub fn run(options: &Options, events: &mut dyn Events) -> Result<i32> {
     register()?;
     EXIT.with(|exit| exit.set(0));
     DESTROYED.with(|destroyed| destroyed.set(false));
+    BUSY.with(|busy| busy.set(0));
+    PARKED.with(|parked| parked.borrow_mut().clear());
     MIN_SIZE.with(|min| min.set((options.min_width, options.min_height)));
     PLACEMENT_FOLDER.with(|folder| {
         *folder.borrow_mut() = crate::sys::window_state::automatic_folder();
@@ -313,10 +315,28 @@ pub fn run(options: &Options, events: &mut dyn Events) -> Result<i32> {
         OWNER.with(|owner| owner.set(None));
         opened?
     };
-    events.opened(window)?;
-
+    // `opened` runs with the owner attached but busy, so every
+    // message Windows sends while it runs is parked and delivered
+    // right after, oldest first. This matters most for `show`:
+    // reopening maximized sends WM_SIZE synchronously from inside
+    // `opened`, and with the owner detached that resize was simply
+    // dropped — the swap chain stayed at the normal rectangle's
+    // size (960×640 by default) inside a maximized window, drawing
+    // cropped into the top-left with black everywhere else.
     let _attached = Attached;
-    OWNER.with(|owner| owner.set(attach(events)));
+    let owner = attach(events);
+    OWNER.with(|slot| slot.set(owner));
+    let opened = owner.and_then(|owner| alone(owner, |events| events.opened(window)));
+    match opened {
+        Some(Ok(())) => {}
+        Some(Err(error)) => return Err(error),
+        None => {
+            return Err(crate::error::Error::new(
+                crate::error::Kind::Internal,
+                "The window could not be opened.",
+            ));
+        }
+    }
     loop {
         let mut message = MSG::default();
         // Under zero is an error and zero is "quit": both end the loop.
@@ -370,17 +390,11 @@ fn register() -> Result<()> {
 fn open(options: &Options, dpi: u32) -> Result<Window> {
     let instance = unsafe { GetModuleHandleW(None) }?;
     // The remembered place, validated against the screens that exist
-    // now, or the usual first place. The minimum size is in pixels
-    // at this screen's density.
+    // now, or the usual first place.
     let remembered = PLACEMENT_FOLDER
         .with(|folder| folder.borrow().clone())
         .and_then(|folder| {
-            crate::sys::window_state::load(
-                &folder,
-                dpi,
-                scale(options.min_width, dpi),
-                scale(options.min_height, dpi),
-            )
+            crate::sys::window_state::load(&folder, dpi, options.min_width, options.min_height)
         });
     let place = match remembered {
         Some(placement) => {
