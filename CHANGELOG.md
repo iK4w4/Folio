@@ -5,6 +5,19 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-26
+
+## What's different since 2.3.0
+
+### Added
+- **Create from the list** — right-click the blank space beneath your notes (or in an empty list) for a small menu: New note in the current folder, or New folder
+
+### Fixed
+- **Reopening maximized** — closing Folio maximized and reopening it no longer draws the window cropped into the top-left corner with black everywhere else; the resize that reopening sends is no longer dropped, and the drawing surface now follows the window size every frame so no missed resize can leave it stale
+- **Remembered window place** — a window whose monitor was unplugged now reopens on the primary screen instead of the last one, a torn or repeated-line placement file is refused whole instead of guessed at, and the remembered size is scaled for the screen the window opens on rather than the screen the pointer is on
+- **Update check reliability** — a failed check now names the exact stage and Windows error code instead of guessing offline, transient connection failures retry once, TLS 1.2/1.3 and the system proxy are requested explicitly, and a GitHub rate limit says so plainly
+
+
 ## [2.3.0] - 2026-12-25
 
 ## What's different since 2.2.0
