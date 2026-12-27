@@ -207,7 +207,15 @@ fn percent_decode(text: &str) -> String {
 /// goes to the log and to `folio-startup-error.txt` beside the exe, as it
 /// does in 1.1.0.
 pub fn run() -> Result<()> {
-    let folder = paths::program_folder()?;
+    let exe_folder = paths::program_folder()?;
+    // A winget install keeps its data in Documents\\Folio: winget
+    // deletes its own folder on uninstall, notes included. Data an
+    // older winget copy left beside the exe is copied over first.
+    let folder = paths::data_folder(&exe_folder, shell::documents_dir().as_deref());
+    if folder != exe_folder {
+        let _ = std::fs::create_dir_all(&folder);
+        paths::migrate_data(&exe_folder, &folder);
+    }
     let log = Arc::new(Log::open(&folder));
     crate::panic::report_to(log.clone());
     let started = start(&folder, &log);
@@ -1572,6 +1580,12 @@ impl App {
 
     fn start_update_install(&mut self) {
         use crate::model::update::UpdateStatus;
+        // Winget owns this copy: swapping the exe inside its folder
+        // would fight winget's own version tracking.
+        if crate::model::update::winget_managed() {
+            self.toast("Installed with winget — update with: winget upgrade iK4w4.Folio");
+            return;
+        }
         let Some(release) = self.state.update.release().cloned() else {
             return;
         };

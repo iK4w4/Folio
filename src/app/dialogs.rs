@@ -1560,6 +1560,11 @@ fn update_controls(
         UpdateStatus::Available(r) if r.asset.is_none() => {
             ("View release".to_string(), DlgAct::UpdateViewRelease)
         }
+        // Winget owns this copy: no in-app swap inside its folder.
+        // The button explains the winget command instead.
+        UpdateStatus::Available(_) if crate::model::update::winget_managed() => {
+            ("Update with winget".to_string(), DlgAct::UpdateInstall)
+        }
         UpdateStatus::Available(r) => (
             format!("Install Folio {}", r.version),
             DlgAct::UpdateInstall,

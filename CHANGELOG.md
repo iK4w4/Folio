@@ -5,6 +5,16 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.4] - 2026-12-27
+
+## What's different since 2.3.3
+
+### Added
+- **Winget installs** — a copy installed with winget keeps its notes and settings in Documents\Folio, so uninstalling with winget cannot delete them, and data an older winget copy left beside the exe is copied over once without overwriting anything
+
+### Changed
+- **Updating a winget copy** — the update button now points to `winget upgrade iK4w4.Folio` instead of swapping the exe inside winget's folder, so winget's version tracking stays correct
+
 ## [2.3.3] - 2026-12-26
 
 ## What's different since 2.3.2

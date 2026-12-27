@@ -933,6 +933,16 @@ pub fn check_latest() -> Result<Release, String> {
     parse_release_json(&text)
 }
 
+/// True when this copy was installed by winget, which owns the exe
+/// folder and its version tracking: in-app install stays off and
+/// the user updates with `winget upgrade iK4w4.Folio`.
+pub fn winget_managed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(crate::model::paths::is_winget_install))
+        .unwrap_or(false)
+}
+
 /// Download + verify + install, reporting real phases: bytes downloaded over the asset size,
 /// then verifying, then installing. The UI shows these instead of a
 /// dead "Downloading..." label with no end in sight.
@@ -940,6 +950,11 @@ pub fn download_and_install_progress(
     release: &Release,
     progress: &mut dyn FnMut(UpdateProgress) -> bool,
 ) -> Result<PathBuf, String> {
+    if winget_managed() {
+        return Err(
+            "Folio was installed with winget; update with: winget upgrade iK4w4.Folio".into(),
+        );
+    }
     let asset = release.asset.as_ref().ok_or(
         "this release has no Folio.exe asset to install; use View release to download it by hand",
     )?;
