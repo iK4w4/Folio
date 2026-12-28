@@ -1,13 +1,16 @@
 //! One Folio per data folder. The first copy claims a named mutex
-//! whose name is hashed from the folder beside the exe
-//! (`pure::mutex_name`); a second launch from the same folder finds
+//! whose name is hashed from the data folder (`pure::mutex_name`);
+//! a second launch for the same data folder finds
 //! the first one's window and hands it the arguments it was launched
 //! with, so opening a `.md` file lands in the Folio that is already
 //! open. Two portable copies in different folders (a USB stick and a
 //! local copy, say) claim different mutexes and run side by side,
 //! each with its own library — the window handed to is matched by
-//! the owning process's exe folder, never just by window class, so a
-//! note can never land in the other copy's library.
+//! the owning process's data folder (derived from its exe folder:
+//! beside the exe for a portable copy, Documents\Folio for a
+//! winget copy), never just by window class, so a note can never
+//! land in the other copy's library. Matching the exe folder alone
+//! never found a winget copy's window, whose data folder differs.
 //!
 //! The mutex is session-local (`Local\`): the same folder opened
 //! from another logon session (fast user switching, RDP) is another
@@ -90,8 +93,7 @@ pub enum Claim {
     Failed(String),
 }
 
-/// Claim the single instance for `folder` (the data folder beside
-/// the exe). Prefer this over [`claim`]: it is the folder the mutex
+/// Claim the single instance for `folder` (the data folder). Prefer this over [`claim`]: it is the folder the mutex
 /// and the window match are hashed from, so a debug run with an
 /// overridden data folder still claims the right library.
 pub fn claim_for_folder(folder: &Path) -> Claim {
@@ -118,16 +120,22 @@ pub fn claim_for_folder(folder: &Path) -> Claim {
     }
 }
 
-/// Claim the single instance for the exe's own folder. `None` means
+/// Claim the single instance for this copy's data folder. `None` means
 /// another Folio for this folder already holds it, or the claim
 /// could not be made at all — hand over with [`send_to_first`] and
 /// leave. Kept for callers that do not have the data folder yet;
 /// [`claim_for_folder`] says which of the two happened.
 pub fn claim() -> Option<Guard> {
-    match claim_for_folder(&exe_folder()) {
+    match claim_for_folder(&own_data_folder()) {
         Claim::First(guard) => Some(guard),
         Claim::AlreadyRunning | Claim::Failed(_) => None,
     }
+}
+
+/// This copy's data folder: beside the exe, or Documents\Folio
+/// for a winget install.
+fn own_data_folder() -> PathBuf {
+    crate::model::paths::data_folder(&exe_folder(), crate::sys::shell::documents_dir().as_deref())
 }
 
 /// The folder the running exe is in, or the working folder when even
@@ -201,12 +209,12 @@ pub fn send_to_first_in(folder: &Path, args: &[String], cwd: &Path) -> bool {
     false
 }
 
-/// [`send_to_first_in`] for the exe's own folder. A handover that
+/// [`send_to_first_in`] for this copy's data folder. A handover that
 /// fails is surfaced here with a message box naming the folder,
 /// because the caller this shape exists for has no window of its own
 /// and would otherwise leave in silence.
 pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
-    let folder = exe_folder();
+    let folder = own_data_folder();
     let landed = send_to_first_in(&folder, args, cwd);
     if !landed {
         crate::sys::dialog::message(
@@ -223,14 +231,16 @@ pub fn send_to_first(args: &[String], cwd: &Path) -> bool {
     landed
 }
 
-/// The window of the Folio running from `folder`, if there is one.
-/// Every `FolioWindow` is asked which process owns it and where that
-/// process's exe lives; only an exact folder match counts, so with
-/// two portable copies open the handover cannot land in the wrong
-/// library. A window whose owner cannot be asked is skipped, never
-/// guessed at.
+/// The window of the Folio whose data lives in `folder`, if there
+/// is one. Every `FolioWindow` is asked which process owns it and
+/// where that process's exe lives; the owner's data folder is
+/// derived from its exe folder (a winget owner's data is in
+/// Documents, not beside its exe) and only an exact match counts,
+/// so with two portable copies open the handover cannot land in
+/// the wrong library. A window whose owner cannot be asked is
+/// skipped, never guessed at.
 fn window_for_folder(folder: &Path) -> Option<HWND> {
-    let wanted = pure::folder_hash(folder);
+    let documents = crate::sys::shell::documents_dir();
     let mut windows: Vec<HWND> = Vec::new();
     // SAFETY: the callback receives the vector pointer passed here
     // and only pushes to it while the call runs.
@@ -241,7 +251,9 @@ fn window_for_folder(folder: &Path) -> Option<HWND> {
         );
     }
     windows.into_iter().find(|window| {
-        process_folder_of_window(*window).is_some_and(|owner| pure::folder_hash(&owner) == wanted)
+        process_folder_of_window(*window).is_some_and(|owner| {
+            crate::model::paths::owner_matches_data_folder(&owner, folder, documents.as_deref())
+        })
     })
 }
 

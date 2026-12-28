@@ -564,8 +564,13 @@ pub const BINDINGS: &[Binding] = &[
         group: "EVERYWHERE",
     },
     Binding {
+        keys: "Ctrl + Tab / Ctrl + Shift + Tab",
+        what: "Move through search, folders, scopes, list and command bar, from anywhere",
+        group: "EVERYWHERE",
+    },
+    Binding {
         keys: "Tab / Shift + Tab",
-        what: "Move through search, folders, scopes, list and command bar",
+        what: "Same ring, outside the editor (Tab indents there; in a dialog it moves between controls)",
         group: "EVERYWHERE",
     },
     Binding {
@@ -575,8 +580,8 @@ pub const BINDINGS: &[Binding] = &[
     },
     Binding {
         keys: "Delete",
-        what: "Move the open note to Trash",
-        group: "EVERYWHERE",
+        what: "Move the open note to Trash, from the list (in Trash: delete forever, asks first)",
+        group: "NOTES LIST",
     },
     Binding {
         keys: "F2",

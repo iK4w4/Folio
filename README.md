@@ -27,6 +27,8 @@
 
 ## Screenshots
 
+Screenshots may lag the current release.
+
 <p align="center">
   <img src="screenshots/dark-split.png" alt="Folio in dark mode, editing and previewing a note side by side">
 </p>
@@ -47,6 +49,19 @@ Windows 10 or 11. One portable file, no installer — put it in any
 folder or on a USB drive. Everything it needs lives next to the exe.
 GitHub lists the SHA-256 digest of the exe beside the asset, so
 you can verify the download.
+
+Or install it with winget (once the package is accepted):
+
+```powershell
+winget install iK4w4.Folio
+```
+
+A winget install keeps its data in `Documents\Folio` instead of
+beside the exe (winget deletes its own folder on uninstall, and
+your notes must not go with it), and updates with
+`winget upgrade iK4w4.Folio` rather than the in-app installer.
+`winget uninstall iK4w4.Folio` removes the program and leaves
+`Documents\Folio` — notes, settings and backup — untouched.
 
 ## Features
 
@@ -70,18 +85,19 @@ you can verify the download.
 | **Crash recovery** | Work in progress is kept on disk as you type and offered back after a crash or power cut |
 | **Live updates** | Notes changed on disk by another program appear right away; opening a note file launches Folio on that note |
 | **Text encodings** | Notes saved as UTF-16 or in older text formats (Persian, Arabic, Western, Turkish, Hebrew, Russian) open with the right characters and convert to UTF-8 when saved |
-| **Backup file** | `All Notes.txt` next to the exe holds the whole collection and is rewritten after every change. The previous copy is kept, and every backup carries an integrity check |
+| **Backup file** | `All Notes.txt` in the data folder holds the whole collection and is rewritten after every change. The previous copy is kept, and every backup carries an integrity check |
 | **Themes** | Dark and Light mode, seventeen color palettes, twelve one-tap presets, an adjustable glass effect, zoom 90–150% |
 | **Motion** | Dialogs, menus, cards, and panes fade and slide in. Follows the Windows "Show animations" setting |
 | **Formatting toolbar** | Bold, italic, strikethrough, code, headings, lists, quote, link, image, divider |
 | **Right-to-left text** | Persian, Arabic, and Hebrew notes shape and edit correctly, including mixed-direction lines |
-| **One copy per folder** | Opening Folio again from the same folder focuses the running window. Two portable copies in different folders can run at the same time, each with its own notes |
-| **Updates** | Folio checks GitHub for a newer release on start and shows the release notes in About; installing is always your click, the download is verified against GitHub's SHA-256 digest, and the previous exe is kept until the new copy starts, so a failed update rolls back. The check can be turned off in Preferences |
+| **One copy per folder** | Opening Folio again for the same data folder focuses the running window. Two portable copies in different folders can run at the same time, each with its own notes |
+| **Updates** | Folio checks GitHub for a newer release on start and shows the release notes in About; installing is always your click, the download is verified against GitHub's SHA-256 digest, and the previous exe is kept until the new copy starts, so a failed update rolls back. A winget install updates with `winget upgrade iK4w4.Folio` instead. The check can be turned off in Preferences |
 | **Private** | No account, no cloud, no tracking; the only network use is the optional update check against GitHub releases, which can be turned off in Preferences |
 
 ## Where your data lives
 
-Everything sits next to the exe:
+Portable: everything sits next to the exe. Winget: the same
+files, minus the exe, sit in `Documents\Folio`. The layout:
 
 ```
 Folio.exe
@@ -107,23 +123,33 @@ Folio.exe.old     the previous exe, kept only until an update starts cleanly
 folio-startup-error.txt  appears only if the app could not start, with the reason
 ```
 
-A copy of `All Notes.txt` is also kept in a `Folio` folder in your
-Documents. Preferences → Backup can save a backup copy wherever you
-like.
+For a portable copy, a mirror of `All Notes.txt` is also kept in
+`Documents\Folio`. A winget copy's data already lives there, so
+there is no second mirror to keep. Preferences → Backup → Save a
+backup copy writes a distinct copy file: to `Documents\Folio` for
+a portable copy, to `Exports/` inside the data folder for a
+winget copy (where Documents is already home).
+
+Data an older winget copy kept beside its exe is copied into
+`Documents\Folio` once, on the first start that finds it, and a
+`.folio-migrated` marker there stops it ever running again — so a
+note you later delete from Documents stays deleted.
 
 ## Security
 
-Folio stores everything as plain files. Its only network use is checking GitHub for a newer release (Preferences, Backup can turn it off); installing an update is always your click, and the download is verified against GitHub's SHA-256 digest before anything is replaced.
+Folio stores everything as plain files: beside the exe for a portable copy, in `Documents\Folio` for a winget install. Its only network use is checking GitHub for a newer release (Preferences, Backup can turn it off); installing an update is always your click — in-app for a portable copy, `winget upgrade iK4w4.Folio` for a winget one — and the download is verified against GitHub's SHA-256 digest before anything is replaced.
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 **Plain files means no encryption.** Your notes are readable by
-anyone who can open the Folio folder; there is no password or lock.
+anyone who can open the data folder; there is no password or lock.
 Do not keep secrets in Folio unless the folder itself is protected.
 
-**The backup lives in the same folder.** `All Notes.txt` and its
+**The backup lives with the notes.** `All Notes.txt` and its
 previous copy protect against a bad save or a deleted note, not
-against losing the folder or the disk. Keep a second copy somewhere
-else.
+against losing the folder or the disk. A portable copy also
+mirrors the backup to `Documents\Folio`; a winget copy's data
+already lives there, so keep a second copy somewhere else either
+way.
 
 Each note is capped at 32 MB of text. A larger file is shown read-only and left untouched.
 

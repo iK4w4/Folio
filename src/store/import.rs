@@ -2,7 +2,11 @@
 //! tree is treated as hostile: links are never followed, names
 //! are sanitised, sizes and counts are capped, existing notes
 //! are never overwritten, and exact duplicates (hash filter,
-//! then byte compare) are skipped and reported.
+//! then byte compare) are skipped and reported. A Folio data
+//! folder in the tree (this copy's root, or another copy's) is
+//! recognised: its live `Notes/` import, but its `Trash/`,
+//! `Drafts/` and `History/` and its `All Notes.txt` backup are
+//! skipped and reported, never resurrected as live notes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -129,10 +133,13 @@ impl Store {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut visited = 0usize;
         let mut total_bytes = 0u64;
-        // (dir, depth, first-level folder label)
-        let mut stack: Vec<(PathBuf, usize, String)> =
-            vec![(source.to_path_buf(), 0, String::new())];
-        while let Some((dir, depth, top_folder)) = stack.pop() {
+        // (dir, depth, folder label, subfolder names become labels)
+        // The label flag is set at the source root, and again inside
+        // a Folio root's Notes/, so Notes/Work/x.md keeps Work.
+        let mut stack: Vec<(PathBuf, usize, String, bool)> =
+            vec![(source.to_path_buf(), 0, String::new(), true)];
+        while let Some((dir, depth, top_folder, label_level)) = stack.pop() {
+            let folio_root = is_folio_root(&dir);
             let entries = match fs::read_dir(crate::model::paths::verbatim(&dir)) {
                 Ok(entries) => entries,
                 Err(cause) => {
@@ -146,7 +153,7 @@ impl Store {
             let mut entries: Vec<_> = entries.flatten().collect();
             entries.sort_by_key(|entry| entry.file_name());
             // Push subfolders in reverse so the walk is sorted.
-            let mut subdirs: Vec<(PathBuf, usize, String)> = Vec::new();
+            let mut subdirs: Vec<(PathBuf, usize, String, bool)> = Vec::new();
             for entry in entries {
                 visited += 1;
                 if visited > MAX_ENTRIES_VISITED {
@@ -165,8 +172,29 @@ impl Store {
                     continue;
                 }
                 if crate::model::paths::verbatim(&path).is_dir() {
+                    let dir_name = entry.file_name().to_string_lossy().into_owned();
+                    if folio_root
+                        && ["Trash", "Drafts", "History"]
+                            .iter()
+                            .any(|name| dir_name.eq_ignore_ascii_case(name))
+                    {
+                        report.skipped.push(ImportSkip {
+                            source: path,
+                            reason: format!(
+                                "Folio's own {dir_name} folder is not imported as live notes"
+                            ),
+                        });
+                        continue;
+                    }
                     if options.recursive && depth < MAX_DEPTH {
-                        let label = if depth == 0 && options.preserve_folders {
+                        // A Folio root's Notes/ unwraps: its notes
+                        // are the live library, at the root and in
+                        // their own folders, not in a folder
+                        // called Notes.
+                        let unwrap_notes = folio_root && dir_name.eq_ignore_ascii_case("Notes");
+                        let label = if unwrap_notes {
+                            String::new()
+                        } else if label_level && options.preserve_folders {
                             entry
                                 .file_name()
                                 .to_str()
@@ -176,7 +204,7 @@ impl Store {
                         } else {
                             top_folder.clone()
                         };
-                        subdirs.push((path, depth + 1, label));
+                        subdirs.push((path, depth + 1, label, unwrap_notes));
                     } else if options.recursive {
                         report.skipped.push(ImportSkip {
                             source: path,
@@ -196,6 +224,18 @@ impl Store {
                     continue;
                 };
                 let lower = raw_name.to_ascii_lowercase();
+                if folio_root
+                    && matches!(
+                        lower.as_str(),
+                        "all notes.txt" | "all notes.previous.txt" | "all notes.before-heal.txt"
+                    )
+                {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "Folio's own backup file is not imported as a note".to_string(),
+                    });
+                    continue;
+                }
                 if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
                     continue;
                 }
@@ -474,6 +514,25 @@ impl Store {
     }
 }
 
+/// Whether `dir` is a Folio data folder: a `Notes/` folder plus
+/// at least one other thing only Folio makes there. A plain folder
+/// that happens to hold a `Trash/` of wanted notes is not one, and
+/// imports whole.
+fn is_folio_root(dir: &Path) -> bool {
+    let has = |name: &str| {
+        let path = dir.join(name);
+        !is_symlink_path(&path) && crate::model::paths::verbatim(&path).exists()
+    };
+    dir.join("Notes").is_dir()
+        && !is_symlink_path(&dir.join("Notes"))
+        && (has("settings.json")
+            || has("pins.json")
+            || has("All Notes.txt")
+            || has("Trash")
+            || has("Drafts")
+            || has("History"))
+}
+
 fn read_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
     let mut file = fs::File::open(crate::model::paths::verbatim(path)).ok()?;
     if file.metadata().ok()?.len() > max as u64 {
@@ -562,5 +621,75 @@ mod tests {
             notes.iter().all(|note| note.load_error.is_none()),
             "{notes:?}"
         );
+    }
+    #[test]
+    fn importing_a_folio_root_skips_trash_drafts_history_and_the_backup() {
+        let scratch = Scratch::new("import-folio-root");
+        let store = Store::for_test(scratch.path().join("mine").as_path());
+        // Another copy's data folder, whole.
+        let other = scratch.path().join("other");
+        for dir in ["Notes/Work", "Trash", "Drafts", "History", "Exports"] {
+            fs::create_dir_all(other.join(dir)).unwrap();
+        }
+        fs::write(other.join("Notes").join("live.md"), "live note").unwrap();
+        fs::write(
+            other.join("Notes").join("Work").join("plan.md"),
+            "work note",
+        )
+        .unwrap();
+        fs::write(other.join("Trash").join("gone.md"), "trashed note").unwrap();
+        fs::write(other.join("Drafts").join("parked.md"), "draft text").unwrap();
+        fs::write(other.join("History").join("old.md"), "old version").unwrap();
+        fs::write(other.join("All Notes.txt"), "the whole backup").unwrap();
+        fs::write(other.join("settings.json"), "{}").unwrap();
+
+        let report = store
+            .import_folder(&other, &ImportOptions::default())
+            .unwrap();
+        let imported: Vec<(&str, &str)> = report
+            .imported
+            .iter()
+            .map(|note| (note.folder.as_str(), note.file_name.as_str()))
+            .collect();
+        assert!(imported.contains(&("", "live.md")), "{imported:?}");
+        assert!(
+            imported.contains(&("Work", "plan.md")),
+            "Notes unwraps, folders keep: {imported:?}"
+        );
+        assert_eq!(report.imported.len(), 2, "{report:?}");
+        for name in ["Trash", "Drafts", "History", "All Notes.txt"] {
+            assert!(
+                report
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.source.ends_with(name)),
+                "{name} reported skipped: {report:?}"
+            );
+        }
+        let contents: Vec<String> = store
+            .scan_notes()
+            .unwrap()
+            .into_iter()
+            .map(|note| note.content)
+            .collect();
+        assert!(
+            !contents.iter().any(|c| c.contains("trashed")),
+            "{contents:?}"
+        );
+        assert!(
+            !contents.iter().any(|c| c.contains("backup")),
+            "{contents:?}"
+        );
+
+        // A plain folder with a Trash subfolder is not a Folio
+        // root and imports whole.
+        let plain = scratch.path().join("plain");
+        fs::create_dir_all(plain.join("Trash")).unwrap();
+        fs::write(plain.join("Trash").join("kept.md"), "wanted note").unwrap();
+        let report = store
+            .import_folder(&plain, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(report.imported[0].folder, "Trash");
     }
 }

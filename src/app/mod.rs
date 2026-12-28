@@ -210,7 +210,9 @@ pub fn run() -> Result<()> {
     let exe_folder = paths::program_folder()?;
     // A winget install keeps its data in Documents\\Folio: winget
     // deletes its own folder on uninstall, notes included. Data an
-    // older winget copy left beside the exe is copied over first.
+    // older winget copy left beside the exe is copied over first,
+    // once only (the marker in the data folder stops later launches
+    // resurrecting notes deleted from Documents).
     let folder = paths::data_folder(&exe_folder, shell::documents_dir().as_deref());
     if folder != exe_folder {
         let _ = std::fs::create_dir_all(&folder);
@@ -624,9 +626,11 @@ struct App {
     /// The main-window Tab stop, when keyboard focus is on a control
     /// (the ring hugs exactly this hit's rect).
     tab_current: Option<Hit>,
-    /// A danger confirm just opened: focus Cancel on first frame,
-    /// so a bare Enter can never delete forever.
-    focus_cancel_pending: bool,
+    /// A dialog just opened (or changed page): give it its
+    /// initial keyboard focus on the first frame, when the acts
+    /// exist — Cancel on a danger confirm, so a bare Enter can
+    /// never delete forever; the first content control otherwise.
+    dialog_focus_pending: bool,
     /// Tooltip hover timer and the hit it is timing.
     tooltip_timer: crate::ui::core::TooltipTimer,
     tooltip_hit: Option<Hit>,
@@ -748,7 +752,7 @@ impl App {
             launch_args: Vec::new(),
             closing: std::cell::Cell::new(false),
             tab_current: None,
-            focus_cancel_pending: false,
+            dialog_focus_pending: false,
             tooltip_timer: crate::ui::core::TooltipTimer::default(),
             tooltip_hit: None,
             tooltip_shown: false,
@@ -835,16 +839,15 @@ impl App {
         self.ask_frame();
     }
 
-    /// Open a dialog fresh: its page starts at the top, keyboard focus
-    /// starts unset (Tab picks the first control).
+    /// Open a dialog fresh: its page starts at the top and it
+    /// takes a sensible initial keyboard focus on the first
+    /// frame, ring visible, so keyboard users can see where they
+    /// are without a first Tab to find out.
     fn open_dialog(&mut self, dialog: Dialog) {
         if self.state.dialog.is_none() {
             self.focus_before_dialog = Some(self.state.focus);
         }
-        self.focus_cancel_pending = matches!(
-            &dialog,
-            Dialog::Confirm(confirm) if confirm.danger
-        );
+        self.dialog_focus_pending = true;
         self.state.dialog = Some(dialog);
         self.state.dialog_scroll = 0.0;
         self.dlg_focus = None;
@@ -2182,6 +2185,7 @@ impl App {
                 &mut draw,
                 &hits,
                 self.tab_current.as_ref(),
+                self.state.selected.as_ref(),
                 self.state.dialog.is_some() || self.state.menu.is_some(),
             );
             let (hit, shown) = draw_tooltip(
@@ -2232,12 +2236,16 @@ impl App {
         }
         self.hits = hits;
         self.dlg_acts = dlg_acts;
-        if self.focus_cancel_pending {
-            self.focus_cancel_pending = false;
-            self.dlg_focus = self
-                .dlg_acts
-                .iter()
-                .position(|hit| hit.act == DlgAct::Cancel);
+        if self.dialog_focus_pending {
+            self.dialog_focus_pending = false;
+            if let Some(dialog) = &self.state.dialog {
+                self.dlg_focus = initial_dialog_focus(&self.dlg_acts, dialog);
+                if self.dlg_focus.is_some() {
+                    // Visible from the start, danger Cancel above
+                    // all: focus the user cannot see is a trap.
+                    self.dlg_focus_visible.keyboard();
+                }
+            }
         }
         self.scene_scroll_regions = scene_regions;
         self.menu_scroll_views = menu_views;
@@ -3491,13 +3499,54 @@ impl App {
     }
 }
 
+/// Where keyboard focus starts in a dialog, as an index into its
+/// acts. A danger confirm starts on Cancel (a bare Enter must
+/// never delete forever); a confirm or folder form with a text
+/// field starts in the field; a plain confirm starts on its
+/// confirm button, which Enter already meant; Preferences starts
+/// on its first content control, past the header Close; the
+/// informational dialogs start on Close/Done, so Enter closes
+/// instead of firing the first link or restore inside them. The
+/// quick switcher keeps its caret and active row, no act focus.
+fn initial_dialog_focus(acts: &[DlgHit], dialog: &Dialog) -> Option<usize> {
+    let position = |wanted: DlgAct| acts.iter().position(|hit| hit.act == wanted);
+    match dialog {
+        Dialog::QuickSwitcher { .. } => None,
+        Dialog::Confirm(confirm) if confirm.danger => position(DlgAct::Cancel),
+        Dialog::Confirm(confirm) if confirm.input.is_some() => position(DlgAct::Field),
+        Dialog::Confirm(_) => position(DlgAct::Confirm),
+        Dialog::FolderForm { .. } => position(DlgAct::Field),
+        Dialog::Preferences { .. } => acts.iter().position(|hit| hit.act != DlgAct::Close),
+        Dialog::About | Dialog::Shortcuts | Dialog::Notice { .. } | Dialog::Versions { .. } => {
+            acts.iter().rposition(|hit| hit.act == DlgAct::Close)
+        }
+    }
+}
+
 /// The focus ring: exactly the Tab stop's rect, nothing wider.
-fn draw_tab_ring(draw: &mut Draw, hits: &Hits, current: Option<&Hit>, overlay: bool) {
+fn draw_tab_ring(
+    draw: &mut Draw,
+    hits: &Hits,
+    current: Option<&Hit>,
+    selected: Option<&(String, String)>,
+    overlay: bool,
+) {
     if overlay {
         return;
     }
     let Some(current) = current else {
         return;
+    };
+    // On the list stop the ring follows the selection: arrow keys
+    // and search-Down move the selection, and a ring left on the
+    // card Tab first landed on would point at the wrong note.
+    let followed;
+    let current = match (current, selected) {
+        (Hit::NoteCard(..), Some((folder, name))) => {
+            followed = Hit::NoteCard(folder.clone(), name.clone());
+            &followed
+        }
+        _ => current,
     };
     let Some((rect, _)) = hits
         .0
@@ -4070,23 +4119,25 @@ impl App {
         else {
             return false;
         };
-        // A draft whose note is in no pool — deleted outside
-        // Folio while its text was unsaved, then parked — has
-        // nothing to restore into: selecting the ghost and
-        // flushing would fail NotFound, drop the banner and
-        // strand the text again. Bring it back as a new note in
-        // its folder instead, as a recovered orphan is brought
-        // back in the root.
-        let vanished = ![&self.state.notes, &self.state.archive, &self.state.trash]
+        // Where the note itself is now decides how the text can
+        // land. In no pool (deleted outside Folio), only in the
+        // Archive or Trash (read-only places, never edited in
+        // place), or live but unreadable: selecting it and
+        // flushing would fail or be refused, drop the banner and
+        // strand the text again. Bring the text back as a new
+        // live note instead; the archived, trashed or unreadable
+        // original stays exactly as it is.
+        let live = self
+            .state
+            .notes
             .iter()
-            .any(|pool| {
-                pool.iter()
-                    .any(|note| note.folder == folder && note.file_name == name)
-            });
-        if draft.recovered_orphan || vanished {
-            // The note it belonged to is unknown, or gone: keep
-            // the text as a new note instead of dropping it into
-            // a note that may not be its own.
+            .find(|note| note.folder == folder && note.file_name == name);
+        let bring_back =
+            draft.recovered_orphan || live.is_none_or(|note| note.load_error.is_some());
+        if bring_back {
+            // The note it belonged to is unknown, gone, or cannot
+            // be written: keep the text as a new note instead of
+            // dropping it into a note that may not be its own.
             self.actions().flush_current();
             let home = if draft.recovered_orphan
                 || folder.eq_ignore_ascii_case(crate::model::names::ARCHIVE_FOLDER)
@@ -4114,9 +4165,22 @@ impl App {
                 Err(_) => false,
             };
         }
+        // Live note: leave a read-only scope (or a folder scope
+        // the note is not in) first, or the restore is refused
+        // and the banner is a dead end. Restore means go to it.
+        let in_scope = match &self.state.scope {
+            Scope::All => true,
+            Scope::NoFolder => folder.is_empty(),
+            Scope::Folder(scope_folder) => scope_folder == folder,
+            Scope::Trash | Scope::Archive => false,
+        };
+        if !in_scope {
+            self.actions().flush_current();
+            self.state.scope = Scope::All;
+        }
         self.actions()
             .select(folder.to_string(), name.to_string(), true);
-        if self.state.scope.read_only() || self.state.session().is_none_or(|s| s.read_only()) {
+        if self.state.session().is_none_or(|s| s.read_only()) {
             // Keep the draft: clearing it here would destroy the
             // recovery text without applying it anywhere.
             return false;
@@ -4133,7 +4197,13 @@ impl App {
         // only once the note lands, so a crash in between loses
         // nothing.
         self.actions().flush_current();
-        true
+        // The banner goes only when the save landed. A refused
+        // save (conflict, vanished file, write failure) keeps the
+        // banner and the parked draft, so Restore can be tried
+        // again instead of the text vanishing with the banner.
+        self.state
+            .session()
+            .is_some_and(|s| !s.dirty() && s.save == SaveState::Saved)
     }
 
     fn menu_item(
@@ -5101,10 +5171,11 @@ impl App {
                 if let Some(Dialog::Preferences { page: current }) = &mut self.state.dialog {
                     if *current != page {
                         *current = page;
-                        // A new page starts at the top, focus unset.
+                        // A new page starts at the top, with its
+                        // initial focus on the first frame.
                         self.state.dialog_scroll = 0.0;
                         self.dlg_focus = None;
-                        self.dlg_focus_visible.mouse();
+                        self.dialog_focus_pending = true;
                         self.dialog_scroll_view = None;
                     }
                 }
@@ -5165,8 +5236,8 @@ impl App {
                 let receiver = self.pool.run(move || {
                     Done::Export(
                         store
-                            .save_backup_copy(shell::documents_dir().as_deref())
-                            .map(|p| format!("Backup copy saved to {}", p.display()))
+                            .save_backup_copy_report(shell::documents_dir().as_deref())
+                            .map(|report| report.message)
                             .map_err(|e| e.to_string()),
                     )
                 });
@@ -6409,6 +6480,7 @@ impl App {
     /// Move dialog keyboard focus by `step` acts, wrapping. Field acts
     /// are focusable like any other control.
     fn cycle_dlg_focus(&mut self, step: i32) {
+        self.dialog_focus_pending = false;
         self.dlg_focus_visible.keyboard();
         let count = self.dlg_acts.len();
         if count == 0 {
@@ -6733,7 +6805,12 @@ impl App {
             let pool = app.state.pool();
             let note = &pool[visible[index]];
             let (folder, name) = (note.folder.clone(), note.file_name.clone());
-            app.actions().select(folder, name, false);
+            app.actions().select(folder.clone(), name.clone(), false);
+            // The Tab ring on the list stop follows the selection
+            // the arrows just moved (search-Down lands here too).
+            if matches!(app.tab_current, Some(Hit::NoteCard(..))) {
+                app.tab_current = Some(Hit::NoteCard(folder, name));
+            }
         };
         match vk {
             0x28 => {
@@ -7739,6 +7816,133 @@ mod drag_tests {
             Some("Kept title\nbody")
         );
         assert!(store.drafts().is_empty(), "draft cleared once landed");
+    }
+
+    #[test]
+    fn restoring_a_draft_from_archive_or_trash_scope_lands() {
+        // Live note, but the user is browsing the Archive when
+        // they click Restore: the read-only scope used to refuse
+        // and the banner was a dead end.
+        let scratch = crate::model::scratch::Scratch::new("restore-archive-scope");
+        let store = Arc::new(Store::for_test(scratch.path()));
+        let note = store.create_note("", "Original title\nbody").unwrap();
+        store
+            .save_draft("", &note.file_name, "Recovered title\nbody", "base")
+            .unwrap();
+        let state = State::new(crate::model::settings::Settings::default());
+        let mut app = App::new(
+            Arc::new(Log::open(scratch.path())),
+            scratch.path().to_path_buf(),
+            store.clone(),
+            state,
+        );
+        app.actions().refresh();
+        app.state.scope = Scope::Archive;
+        assert!(app.restore_draft("", &note.file_name));
+        assert_eq!(app.state.scope, Scope::All);
+        assert_eq!(
+            app.state.selected_note().map(|n| n.content.as_str()),
+            Some("Recovered title\nbody")
+        );
+
+        // The note itself archived after the draft was parked:
+        // the text comes back as a new live note and the archived
+        // original is untouched.
+        let archived = store.create_note("", "To archive\nbody").unwrap();
+        store
+            .archive_notes(&[(String::new(), archived.file_name.clone())])
+            .unwrap();
+        store
+            .save_draft(
+                crate::model::names::ARCHIVE_FOLDER,
+                &archived.file_name,
+                "Archived recovered\nbody",
+                "base",
+            )
+            .unwrap();
+        app.actions().refresh();
+        app.state.scope = Scope::Trash;
+        assert!(app.restore_draft(crate::model::names::ARCHIVE_FOLDER, &archived.file_name));
+        assert!(
+            app.state
+                .notes
+                .iter()
+                .any(|n| n.content == "Archived recovered\nbody"),
+            "recovered text is a live note"
+        );
+        assert!(
+            app.state
+                .archive
+                .iter()
+                .any(|n| n.content == "To archive\nbody"),
+            "archived original untouched"
+        );
+        assert!(store.drafts().is_empty(), "drafts cleared once landed");
+    }
+
+    #[test]
+    fn dialog_initial_focus_is_sensible() {
+        let acts = |list: &[DlgAct]| -> Vec<DlgHit> {
+            list.iter()
+                .map(|act| DlgHit {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    clip: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    act: *act,
+                })
+                .collect()
+        };
+        let confirm = |danger: bool, input: Option<String>| {
+            Dialog::Confirm(Confirm {
+                title: "T".into(),
+                message: "M".into(),
+                danger,
+                action: ConfirmAction::DraftConflict,
+                input,
+            })
+        };
+        // Danger starts on Cancel, never the destructive button.
+        let list = acts(&[DlgAct::Cancel, DlgAct::Confirm]);
+        assert_eq!(initial_dialog_focus(&list, &confirm(true, None)), Some(0));
+        assert_eq!(initial_dialog_focus(&list, &confirm(false, None)), Some(1));
+        // A field confirm starts in the field.
+        let list = acts(&[DlgAct::Field, DlgAct::Cancel, DlgAct::Confirm]);
+        assert_eq!(
+            initial_dialog_focus(&list, &confirm(false, Some("x".into()))),
+            Some(0)
+        );
+        // Preferences starts past the header Close, on content.
+        let list = acts(&[DlgAct::Close, DlgAct::Page(0), DlgAct::Page(1)]);
+        assert_eq!(
+            initial_dialog_focus(&list, &Dialog::Preferences { page: 0 }),
+            Some(1)
+        );
+        // Informational dialogs start on Close/Done, not a link
+        // or a restore inside them.
+        let list = acts(&[DlgAct::Close, DlgAct::Github, DlgAct::Close]);
+        assert_eq!(initial_dialog_focus(&list, &Dialog::About), Some(2));
+        let list = acts(&[DlgAct::Close, DlgAct::VersionRestore(0)]);
+        assert_eq!(
+            initial_dialog_focus(
+                &list,
+                &Dialog::Versions {
+                    folder: String::new(),
+                    file_name: "a.md".into(),
+                }
+            ),
+            Some(0)
+        );
+        // The quick switcher keeps caret + active row.
+        let list = acts(&[DlgAct::QuickPick(0)]);
+        assert_eq!(
+            initial_dialog_focus(
+                &list,
+                &Dialog::QuickSwitcher {
+                    query: String::new(),
+                    active: 0,
+                }
+            ),
+            None
+        );
     }
 
     #[test]

@@ -80,6 +80,16 @@ const _: fn() = || {
 /// folders, never links.
 pub(crate) const TOP_DIRS: [&str; 5] = ["Notes", "Trash", "Drafts", "History", "Exports"];
 
+/// Whether two paths name the same folder, by canonical form
+/// when both exist (case and link spelling aside), else by the
+/// spelling given.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(|taken| taken.into_inner())
 }
@@ -778,16 +788,25 @@ impl Store {
         // a future settings file.
         let _guard = self.lock_registry();
         let path = self.root.join("settings.json");
-        let staged = atomic::stage(
-            &path,
-            settings.to_json().as_bytes(),
-            atomic::RENAME_BUDGET_LOCKED_MS,
-        )?;
+        let previous = self.root.join("settings.previous.json");
+        // Unchanged settings are not rewritten: saving on every
+        // close rotated the previous generation into a copy of the
+        // main one, launch by launch, until the rescue copy held
+        // nothing older. The backup writer guards the same way.
+        // A missing previous copy still rotates once, so the
+        // rescue generation comes to exist.
+        let json = settings.to_json();
+        if previous.is_file()
+            && registries::read_text_lossy_bounded(&path, 4 * 1024 * 1024)
+                .is_some_and(|existing| existing == json)
+        {
+            return Ok(());
+        }
+        let staged = atomic::stage(&path, json.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
         // Rotate and publish in one step: the previous settings
         // are kept under their verified name before the new file
         // is published, so there is never a moment with neither
         // generation on disk.
-        let previous = self.root.join("settings.previous.json");
         // A corrupt main must not rotate over the previous copy
         // that recovery just used: publish plainly and keep the
         // rescue generation intact. A present main that cannot
@@ -994,9 +1013,12 @@ impl Store {
         // never delay or fail the local backup. A healed shrink
         // does not touch it, so the mirror keeps the larger
         // library until a normal rewrite. A linked Folio folder
-        // in Documents is never written through.
+        // in Documents is never written through. A winget copy's
+        // data folder IS Documents/Folio, so its mirror would be
+        // the primary backup itself: writing it twice is skipped.
         if let Some(documents) = documents
             && !healed
+            && !same_dir(&documents.join("Folio"), &self.root)
         {
             let dir = documents.join("Folio");
             if dir
@@ -1416,6 +1438,19 @@ mod tests {
             prev_settings.theme, "light",
             "rotation keeps the prior generation"
         );
+
+        // Saving the same settings again (every close does) must
+        // not rotate: the previous generation stays the older one
+        // instead of collapsing into a copy of the main file.
+        store.save_settings(&second).unwrap();
+        store.save_settings(&second).unwrap();
+        let prev_settings = Settings::from_json(&fs::read_to_string(&prev).unwrap()).unwrap();
+        assert_eq!(
+            prev_settings.theme, "light",
+            "unchanged save does not rotate"
+        );
+        let main_settings = Settings::from_json(&fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(main_settings.theme, "dark");
     }
 
     #[test]

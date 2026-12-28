@@ -849,10 +849,11 @@ impl<'a> Actions<'a> {
         match self.store.repair_name(folder, name) {
             Ok(note) => {
                 let id = note.id();
-                self.state
-                    .notes
-                    .retain(|n| !(n.folder == folder && n.file_name == name));
-                self.insert_note(note);
+                // Refresh rather than swapping one entry: a
+                // repaired duplicate shares its folder and name
+                // with the canonical note, and removing by that
+                // identity took both out of the list.
+                self.refresh();
                 self.state.selected = Some(id);
                 self.open_selected(true);
             }

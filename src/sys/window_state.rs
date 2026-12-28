@@ -1,5 +1,7 @@
 //! Where the window was: position, size and maximized state, kept in
-//! `folio-window.txt` beside the exe and restored on the next start.
+//! `folio-window.txt` in the data folder (beside the exe for a
+//! portable copy, Documents\Folio for a winget copy, whose exe
+//! folder winget deletes on uninstall) and restored next start.
 //!
 //! A small file of its own rather than a settings field: 2.0.4 does
 //! not know the file and ignores it, so going back a version loses
@@ -29,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::sys::pure::Placement;
 use crate::sys::window::{self, Window};
 
-/// The file's name beside the exe.
+/// The file's name in the data folder.
 pub const FILE_NAME: &str = "folio-window.txt";
 
 /// The placement file in a data folder.
@@ -37,11 +39,12 @@ pub fn path_in(folder: &Path) -> PathBuf {
     folder.join(FILE_NAME)
 }
 
-/// The folder whose placement is remembered automatically: the exe's
-/// own, and only when the exe really is `Folio.exe`. A test binary or
-/// a renamed copy neither reads nor writes the file, so tests keep
-/// opening at the size they ask for. `FOLIO_NO_WINDOW_STATE=1` turns
-/// remembering off entirely.
+/// The folder whose placement is remembered automatically: the
+/// data folder (beside the exe portable, Documents\Folio under
+/// winget), and only when the exe really is `Folio.exe`. A test
+/// binary or a renamed copy neither reads nor writes the file, so
+/// tests keep opening at the size they ask for.
+/// `FOLIO_NO_WINDOW_STATE=1` turns remembering off entirely.
 pub fn automatic_folder() -> Option<PathBuf> {
     if std::env::var_os("FOLIO_NO_WINDOW_STATE").is_some_and(|value| value != "0") {
         return None;
@@ -51,7 +54,11 @@ pub fn automatic_folder() -> Option<PathBuf> {
     if !name.eq_ignore_ascii_case("Folio.exe") {
         return None;
     }
-    exe.parent().map(Path::to_path_buf)
+    let exe_folder = crate::model::paths::program_folder().ok()?;
+    Some(crate::model::paths::data_folder(
+        &exe_folder,
+        crate::sys::shell::documents_dir().as_deref(),
+    ))
 }
 
 /// Load and validate the remembered placement from `folder`, made

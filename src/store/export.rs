@@ -335,13 +335,19 @@ impl Store {
     /// Documents folder is given and usable (never through a
     /// link), else `Exports/`. The file name is freed against
     /// different existing content, so a user's own file there
-    /// is never clobbered.
+    /// is never clobbered. A winget copy's data folder is
+    /// Documents/Folio itself, so a copy "saved" there would be
+    /// the primary backup under its own name, no copy at all:
+    /// those go to `Exports/`, a distinct file.
     fn backup_copy_dir(&self, documents: Option<&Path>) -> PathBuf {
         if let Some(documents) = documents {
             let dir = documents.join("Folio");
             let usable = !crate::model::notes::is_symlink_path(&dir)
                 && (dir.is_dir() || fs::create_dir_all(&dir).is_ok());
-            if usable && !crate::model::notes::is_symlink_path(&dir) {
+            if usable
+                && !crate::model::notes::is_symlink_path(&dir)
+                && !super::same_dir(&dir, &self.root)
+            {
                 return dir;
             }
         }
@@ -971,6 +977,31 @@ mod tests {
         assert_eq!(copy, documents.join("Folio").join("All Notes.txt"));
         assert!(fs::read_to_string(&copy).unwrap().contains("export me"));
         assert!(store.backup_path().is_file());
+    }
+
+    #[test]
+    fn a_winget_backup_copy_is_a_distinct_file_not_the_primary() {
+        // Data folder is Documents/Folio (the winget layout): the
+        // copy must not "save" onto the primary backup itself.
+        let scratch = Scratch::new("backup-copy-winget");
+        let documents = scratch.path().join("Documents");
+        let root = documents.join("Folio");
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::for_test(&root);
+        store.create_note("", "winget body").unwrap();
+        let report = store.save_backup_copy_report(Some(&documents)).unwrap();
+        assert_eq!(
+            report.path,
+            root.join("Exports").join("All Notes.txt"),
+            "{report:?}"
+        );
+        assert_ne!(report.path, store.backup_path());
+        assert!(
+            fs::read_to_string(&report.path)
+                .unwrap()
+                .contains("winget body")
+        );
+        assert!(report.message.contains("Exports"), "{}", report.message);
     }
 
     #[test]

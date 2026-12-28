@@ -11,18 +11,22 @@ when the report is confirmed.
 
 ## Scope notes
 
-Folio has no accounts and stores notes as plain Markdown files next to
-the exe. Its only network use is the update check: a GET of the public
-latest-release data from api.github.com, plus the Folio.exe asset from
-GitHub's release hosts when the user clicks Install. The download must
-match GitHub's SHA-256 digest or it is refused; the previous exe is kept
-beside the new one until the new copy has started successfully, and a
-failed start rolls back. The check can be turned off in Preferences. The most
-sensitive thing Folio handles is the content of your own notes on your
-own machine.
+Folio has no accounts and stores notes as plain Markdown files in its
+data folder: beside the exe for a portable copy, in `Documents\Folio`
+for a winget install (`winget install iK4w4.Folio`), so
+`winget uninstall` cannot delete them. Its only network use is the
+update check: a GET of the public latest-release data from
+api.github.com, plus the Folio.exe asset from GitHub's release hosts
+when the user clicks Install on a portable copy. A winget copy never
+swaps its own exe; it updates with `winget upgrade iK4w4.Folio`. The
+download must match GitHub's SHA-256 digest or it is refused; the
+previous exe is kept beside the new one until the new copy has started
+successfully, and a failed start rolls back. The check can be turned
+off in Preferences. The most sensitive thing Folio handles is the
+content of your own notes on your own machine.
 
 Notes are **not encrypted** and there is no app lock: anyone who can
-open the Folio folder can read every note. That is the deliberate
+open the data folder can read every note. That is the deliberate
 tradeoff of plain files you own — protect the folder itself if the
 notes are private.
 

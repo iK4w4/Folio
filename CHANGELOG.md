@@ -5,6 +5,30 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.5] - 2026-12-28
+
+## What's different since 2.3.4
+
+### Added
+- **Winget in the docs** — README and SECURITY now give the `winget install iK4w4.Folio` command, the Documents\Folio data folder, the `winget upgrade` update path and what uninstall keeps, beside the portable layout
+
+### Changed
+- **Winget migration runs once** — data beside a winget exe is copied to Documents\Folio a single time (known Folio files only, each landing atomically) and a `.folio-migrated` marker stops later launches resurrecting notes deleted from Documents; installs that already migrated get one last missing-only copy, then the marker
+- **Dialogs open focused** — a dialog starts on a sensible control with the ring visible (Cancel on a danger confirm, the field in a form, the first content control in Preferences, Close/Done in informational dialogs) instead of no focus until the first Tab
+- **Shortcuts dialog accuracy** — Ctrl+Tab is listed, plain Tab is scoped to outside the editor, and Delete is listed under the notes list with its Trash behaviour
+- **Backup copy honesty** — Save a backup copy reports where the copy really came from, and a winget copy saves a distinct file to Exports instead of naming the primary backup as its own copy
+
+### Fixed
+- **Winget links and machine installs** — a launch resolving through Microsoft\WinGet\Links, and a machine-wide Program Files\WinGet\Packages install, are recognised as winget, so their data lives in Documents\Folio
+- **Second winget launch** — the single-instance handover matches the running copy by its data folder, so opening a note file focuses the winget copy already open instead of failing to find its window
+- **Window place under winget** — the remembered window position lives in the data folder, so uninstall no longer takes it and migration can carry it over
+- **Importing a Folio folder** — importing a Folio data folder imports its live Notes with their folders, and skips and reports its Trash, Drafts, History and All Notes.txt backup instead of resurrecting them as live notes
+- **Settings rotation** — saving unchanged settings no longer rotates the previous copy on every close, so the rescue generation keeps holding genuinely older settings
+- **Draft restore dead ends** — Restore works from the Archive and Trash scopes and for archived, trashed or unreadable notes (the text returns as a new live note, the original untouched), and the banner is removed only when the save actually lands
+- **Repair in Notes/Root** — a flagged note inside a hand-placed Notes/Root folder is found and repaired, including the duplicate copy beside a canonical root note, without taking the canonical note out of the list
+- **Tab ring follows the list** — the keyboard ring on the list stop moves with arrow-key and search-Down selection instead of staying on the card Tab first landed on
+- **Documents mirror under winget** — the backup mirror write is skipped when Documents\Folio already is the data folder, instead of writing the primary backup twice
+
 ## [2.3.4] - 2026-12-27
 
 ## What's different since 2.3.3

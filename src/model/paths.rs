@@ -24,10 +24,13 @@ pub fn program_folder() -> Result<PathBuf> {
         .ok_or_else(|| Error::internal("Folio.exe has no folder of its own"))
 }
 
-/// True when `folder` is a winget portable install folder
-/// (`...\Microsoft\WinGet\Packages\<id>_...`). Winget owns that
-/// folder: uninstall deletes it whole, so nothing the user owns may
-/// live there.
+/// True when `folder` is a winget portable install folder. That is
+/// the package folder (`...\Microsoft\WinGet\Packages\<id>_...`,
+/// or the machine-wide `Program Files\WinGet\Packages\...`) and
+/// also the links folder (`...\Microsoft\WinGet\Links`), where
+/// winget puts the `Folio.exe` link a launch can resolve through.
+/// Winget owns both: uninstall deletes them, so nothing the user
+/// owns may live there.
 pub fn is_winget_install(folder: &Path) -> bool {
     // Split on both separators by hand: the tests name Windows
     // paths on any host, where `components` would not split them.
@@ -39,8 +42,38 @@ pub fn is_winget_install(folder: &Path) -> bool {
         .map(|part| part.to_ascii_lowercase())
         .collect();
     parts
-        .windows(3)
-        .any(|w| w == ["microsoft", "winget", "packages"])
+        .windows(2)
+        .any(|w| w == ["winget", "packages"] || w == ["winget", "links"])
+}
+
+/// Whether the Folio whose exe lives in `owner_exe_folder` is the
+/// one whose data lives in `data_folder`. A portable copy's two
+/// folders are one; a winget copy's exe folder is winget's while
+/// its data is in Documents, so the single-instance window match
+/// must compare data folders, not exe folders, or a second winget
+/// launch never finds the first one's window.
+pub fn owner_matches_data_folder(
+    owner_exe_folder: &Path,
+    wanted_data: &Path,
+    documents: Option<&Path>,
+) -> bool {
+    same_folder(owner_exe_folder, wanted_data)
+        || same_folder(&data_folder(owner_exe_folder, documents), wanted_data)
+}
+
+/// Folder equality as Windows sees it: case, separator spelling, a
+/// trailing separator and the `\\?\` prefix do not make two
+/// folders.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    fn normal(folder: &Path) -> String {
+        let text = folder
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches('\\').to_string()
+    }
+    normal(a) == normal(b)
 }
 
 /// Where the data lives for an exe in `exe_folder`: beside the exe,
@@ -70,33 +103,109 @@ pub fn data_folder(exe_folder: &Path, documents: Option<&Path>) -> PathBuf {
     folder
 }
 
+/// The marker left in the data folder once migration from beside
+/// the exe has run, so it runs once and never again: without it,
+/// every launch re-copied anything missing, and a note the user
+/// deleted from Documents came back from the stale copy beside the
+/// exe for as long as winget kept that folder.
+pub const MIGRATED_MARKER: &str = ".folio-migrated";
+
+/// The data folders Folio itself makes beside the exe. Migration
+/// copies these, and only these: anything else in a winget folder
+/// is winget's or the user's own stray file, not Folio data.
+/// (`Notes/assets/` and `Notes/Archive/` ride inside `Notes/`.)
+const MIGRATE_DIRS: [&str; 5] = ["Notes", "Trash", "Drafts", "History", "Exports"];
+
+/// The data files Folio itself makes beside the exe.
+const MIGRATE_FILES: [&str; 13] = [
+    "settings.json",
+    "settings.previous.json",
+    "pins.json",
+    "folders.json",
+    "trash.json",
+    "drafts.json",
+    "All Notes.txt",
+    "All Notes.previous.txt",
+    "All Notes.before-heal.txt",
+    "folio-window.txt",
+    "folio.log",
+    "folio.log.old",
+    "folio-startup-error.txt",
+];
+
 /// Copy data an older winget copy kept beside its exe into the safe
-/// folder. Copy, never move, and never overwrite: anything already
-/// in the safe folder wins, and the originals stay until winget
-/// removes them. Best effort per file; returns how many files moved.
+/// folder, once. Copy, never move, and never overwrite: anything
+/// already in the safe folder wins, and the originals stay until
+/// winget removes them. Each file lands by temp-then-rename, so a
+/// copy cut off half way never sits at the real name looking whole
+/// (and then winning over the good original on every later launch).
+/// When the copy finishes with no failures the marker is written
+/// and later launches skip migration entirely; a failure leaves no
+/// marker, so the next launch tries the missing files again. A
+/// user who already migrated under an older version has no marker:
+/// they get one last missing-only copy, then the marker. Returns
+/// how many files were copied.
 pub fn migrate_data(from: &Path, to: &Path) -> usize {
-    if from == to {
+    if from == to || to.join(MIGRATED_MARKER).symlink_metadata().is_ok() {
+        return 0;
+    }
+    if std::fs::create_dir_all(to).is_err() {
         return 0;
     }
     let mut copied = 0;
-    copy_tree(from, to, true, &mut copied);
+    let mut failed = 0;
+    for name in MIGRATE_DIRS {
+        let source = from.join(name);
+        if source.is_dir() && !is_link(&source) {
+            copy_tree(&source, &to.join(name), &mut copied, &mut failed);
+        }
+    }
+    for name in MIGRATE_FILES {
+        let source = from.join(name);
+        if source.is_file() && !is_link(&source) {
+            copy_missing(&source, &to.join(name), &mut copied, &mut failed);
+        }
+    }
+    if failed == 0 {
+        // Create-new: two launches racing here both copied the same
+        // missing files atomically; the loser just finds the marker.
+        use std::io::Write;
+        if let Ok(mut marker) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to.join(MIGRATED_MARKER))
+        {
+            let _ = marker
+                .write_all(b"Migrated from beside Folio.exe. Delete this file to migrate again.\n");
+            let _ = marker.sync_all();
+        }
+    }
     copied
 }
 
-fn copy_tree(from: &Path, to: &Path, top: bool, copied: &mut usize) {
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
     let Ok(entries) = std::fs::read_dir(from) else {
+        *failed += 1;
         return;
     };
+    if std::fs::create_dir_all(to).is_err() {
+        *failed += 1;
+        return;
+    }
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let lower = name.to_string_lossy().to_ascii_lowercase();
-        // The program and its update machinery are not data.
-        if top
-            && (lower == "folio.exe" || lower.starts_with("folio.exe.") || lower == "folio-update")
-        {
+        // A staged-write temp is a write that never landed; copying
+        // it would plant a truncated file in the safe folder.
+        if crate::model::atomic::is_temp_name(&name.to_string_lossy()) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
+            *failed += 1;
             continue;
         };
         if kind.is_symlink() {
@@ -104,15 +213,56 @@ fn copy_tree(from: &Path, to: &Path, top: bool, copied: &mut usize) {
         }
         let dest = to.join(&name);
         if kind.is_dir() {
-            if std::fs::create_dir_all(&dest).is_ok() {
-                copy_tree(&entry.path(), &dest, false, copied);
+            copy_tree(&entry.path(), &dest, copied, failed);
+        } else if kind.is_file() {
+            copy_missing(&entry.path(), &dest, copied, failed);
+        }
+    }
+}
+
+/// Copy one file only when the destination name is free, landing
+/// through a temp beside it so the real name only ever holds the
+/// whole file.
+fn copy_missing(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
+    if to.symlink_metadata().is_ok() {
+        return;
+    }
+    let Some(parent) = to.parent() else {
+        *failed += 1;
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        *failed += 1;
+        return;
+    }
+    let temp = parent.join(crate::model::atomic::temp_name());
+    let landed = (|| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(verbatim(from))?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        drop(input);
+        // The destination may have appeared while copying (the
+        // other racing launch); what is there wins, as always.
+        if to.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&temp);
+            return Ok(());
+        }
+        std::fs::rename(&temp, verbatim(to))
+    })();
+    match landed {
+        Ok(()) => {
+            if to.symlink_metadata().is_ok() {
+                *copied += 1;
             }
-        } else if kind.is_file()
-            && !dest.exists()
-            && std::fs::create_dir_all(to).is_ok()
-            && std::fs::copy(entry.path(), &dest).is_ok()
-        {
-            *copied += 1;
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+            *failed += 1;
         }
     }
 }
@@ -211,7 +361,18 @@ mod tests {
             r"c:\users\a\appdata\local\microsoft\winget\packages\x"
         )));
         assert!(!is_winget_install(Path::new(r"C:\Tools\Folio")));
-        assert!(!is_winget_install(Path::new(r"C:\Microsoft\WinGet\Links")));
+        // The links folder a winget launch resolves through, and
+        // the machine-wide package root, are winget's too.
+        assert!(is_winget_install(Path::new(
+            r"C:\Users\a\AppData\Local\Microsoft\WinGet\Links"
+        )));
+        assert!(is_winget_install(Path::new(
+            r"C:\Program Files\WinGet\Packages\iK4w4.Folio_x"
+        )));
+        assert!(!is_winget_install(Path::new(r"C:\WinGet")));
+        assert!(!is_winget_install(Path::new(
+            r"C:\Tools\WinGetTools\Packages"
+        )));
         let documents = Path::new(r"C:\Users\a\Documents");
         assert_eq!(
             data_folder_for(winget, Some(documents)),
@@ -253,8 +414,50 @@ mod tests {
             from.join("Notes").join("Work").join("a.md").exists(),
             "copy, not move"
         );
+        assert!(to.join(MIGRATED_MARKER).is_file(), "marker written");
+        // Once only: a note deleted from the safe folder stays
+        // deleted, even though the stale original still sits beside
+        // the exe, and a new stray beside the exe is not pulled in.
+        std::fs::remove_file(to.join("Notes").join("Work").join("a.md")).unwrap();
+        std::fs::write(from.join("Notes").join("late.md"), "late").unwrap();
+        std::fs::write(from.join("random.txt"), "not folio data").unwrap();
         assert_eq!(migrate_data(&from, &to), 0, "second run copies nothing");
+        assert!(!to.join("Notes").join("Work").join("a.md").exists());
+        assert!(!to.join("Notes").join("late.md").exists());
+        assert!(!to.join("random.txt").exists(), "only known data migrates");
         assert_eq!(migrate_data(&to, &to), 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn a_winget_window_is_matched_by_its_data_folder() {
+        let documents = Path::new(r"C:\Users\a\Documents");
+        let data = documents.join("Folio");
+        for owner in [
+            r"C:\Users\a\AppData\Local\Microsoft\WinGet\Packages\iK4w4.Folio_x",
+            r"C:\Users\a\AppData\Local\Microsoft\WinGet\Links",
+            r"C:\Program Files\WinGet\Packages\iK4w4.Folio_x",
+        ] {
+            assert!(
+                owner_matches_data_folder(Path::new(owner), &data, Some(documents)),
+                "{owner}"
+            );
+        }
+        // Portable: exe folder is the data folder, spelling aside.
+        assert!(owner_matches_data_folder(
+            Path::new(r"d:\folio\"),
+            Path::new(r"D:\Folio"),
+            Some(documents)
+        ));
+        // Another portable copy never matches.
+        assert!(!owner_matches_data_folder(
+            Path::new(r"E:\Folio"),
+            &data,
+            Some(documents)
+        ));
+        assert!(!owner_matches_data_folder(
+            Path::new(r"E:\Folio"),
+            Path::new(r"D:\Folio"),
+            Some(documents)
+        ));
     }
 }

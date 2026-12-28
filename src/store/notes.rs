@@ -406,6 +406,30 @@ impl Store {
         Ok(true)
     }
 
+    /// The copy of `file_name` inside a hand-placed `Notes/Root`
+    /// folder, if there is one. Links are never followed.
+    fn root_dir_copy(&self, file_name: &str) -> Option<std::path::PathBuf> {
+        let notes_dir = self.notes_dir();
+        let entries = fs::read_dir(&notes_dir).ok()?;
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("root"))
+                && entry.path().is_dir()
+                && !crate::model::notes::is_symlink_path(&entry.path())
+            {
+                let candidate = entry.path().join(file_name);
+                if crate::model::paths::verbatim(&candidate).is_file()
+                    && !crate::model::notes::is_symlink_path(&candidate)
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
     /// Rename a note whose name is unsafe or duplicated to a
     /// sanitised, unique name in the same folder. Its pin, draft
     /// and history follow.
@@ -428,7 +452,23 @@ impl Store {
             Ok(dir) => {
                 let path = dir.join(file_name);
                 let label = self.folder_label_of_dir(&dir);
-                (dir, path, label)
+                // A root note may live in a hand-placed Notes/Root
+                // folder, scanned with the root label. Repair must
+                // find that file: resolving the label alone looked
+                // in Notes/ itself and reported NotFound, and when
+                // a root copy also exists the Root copy is the
+                // flagged duplicate, so it is the one repaired
+                // (into the real root, under a unique name).
+                if folder.trim().is_empty() {
+                    let root_copy = self.root_dir_copy(file_name);
+                    if let Some(actual) = root_copy {
+                        (self.notes_dir(), actual, String::new())
+                    } else {
+                        (dir, path, label)
+                    }
+                } else {
+                    (dir, path, label)
+                }
             }
             Err(_) => {
                 let path = self
@@ -1074,6 +1114,42 @@ mod extra_tests {
         store
             .save_note(&plan.folder, "plan.md", "edited", None, false)
             .unwrap();
+    }
+
+    #[test]
+    fn repair_finds_a_note_in_the_root_folder() {
+        let scratch = Scratch::new("repair-root-dir");
+        let store = Store::for_test(scratch.path());
+        let root_dir = store.notes_dir().join("Root");
+        fs::create_dir_all(&root_dir).unwrap();
+        // Unsafe name inside Notes/Root: scanned as a root note,
+        // and Repair used to look in Notes/ itself and fail.
+        Scratch::write_unsafe(&root_dir.join("CON.md"), "reserved in Root");
+        let repaired = store.repair_name("", "CON.md").unwrap();
+        assert!(repaired.load_error.is_none(), "{repaired:?}");
+        assert_eq!(repaired.folder, "");
+        assert_eq!(repaired.content, "reserved in Root");
+        store
+            .save_note("", &repaired.file_name, "edited", None, false)
+            .unwrap();
+
+        // A Root copy duplicating a root note is the flagged one:
+        // repairing renames that copy, never the canonical root
+        // note, and both texts survive.
+        fs::write(store.notes_dir().join("dup.md"), "root copy").unwrap();
+        fs::write(root_dir.join("dup.md"), "Root copy").unwrap();
+        let repaired = store.repair_name("", "dup.md").unwrap();
+        assert_ne!(repaired.file_name, "dup.md");
+        assert_eq!(repaired.content, "Root copy");
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("dup.md")).unwrap(),
+            "root copy"
+        );
+        let notes = store.scan_notes().unwrap();
+        assert!(
+            notes.iter().all(|note| note.load_error.is_none()),
+            "{notes:?}"
+        );
     }
 
     #[test]
