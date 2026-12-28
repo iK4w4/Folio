@@ -63,15 +63,24 @@ pub fn skipped(notes: &[Note]) -> Vec<&Note> {
 /// given stamp. Notes are written in the order given; load-error
 /// and oversize notes are left out of the file and the count.
 pub fn render(notes: &[Note], exported_at: &str) -> String {
+    use std::fmt::Write as _;
     let writable = writable(notes);
     let divider = "=".repeat(80);
     // Reserve the whole file up front: growing by doubling copies
     // the accumulated backup again and again on a large library.
+    // Header first, entries after, in the one buffer: the trailer
+    // hashes the entries slice where it lies.
     let capacity: usize = writable
         .iter()
         .map(|note| note.content.len() + note.file_name.len() + 256)
-        .sum();
-    let mut entries = String::with_capacity(capacity);
+        .sum::<usize>()
+        + 320;
+    let mut out = String::with_capacity(capacity);
+    out.push_str("# FOLIO BACKUP - ATOMIC ALL NOTES\n");
+    out.push_str(&format!("# Total Notes: {}\n", writable.len()));
+    out.push_str(&format!("# Exported At: {exported_at}\n"));
+    out.push_str("# Format: Plain Markdown with dividers\n\n");
+    let entries_start = out.len();
     for note in &writable {
         let folder_label = if note.folder.is_empty() {
             "Root"
@@ -83,29 +92,28 @@ pub fn render(notes: &[Note], exported_at: &str) -> String {
         // inside, so a divider triplet in a note's own text cannot
         // split it into phantom entries.
         let body_lines = note.content.matches('\n').count() + 3;
-        entries.push_str(&divider);
-        entries.push('\n');
-        entries.push_str(&format!(
-            "FILE: {} | FOLDER: {} | CREATED: {} | MODIFIED: {}\n",
+        out.push_str(&divider);
+        out.push('\n');
+        // Written straight into the buffer: a format! temporary
+        // per note is an allocation the scan-sized library pays
+        // thousands of times.
+        let _ = writeln!(
+            out,
+            "FILE: {} | FOLDER: {} | CREATED: {} | MODIFIED: {}",
             note.file_name, folder_label, note.created_at, note.modified_at
-        ));
-        entries.push_str(&format!("LINES: {body_lines}\n"));
-        entries.push_str(&divider);
-        entries.push('\n');
-        entries.push('\n');
-        entries.push_str(&note.content);
-        entries.push_str("\n\n");
+        );
+        let _ = writeln!(out, "LINES: {body_lines}");
+        out.push_str(&divider);
+        out.push('\n');
+        out.push('\n');
+        out.push_str(&note.content);
+        out.push_str("\n\n");
     }
-    let mut out = String::with_capacity(entries.len() + 160);
-    out.push_str("# FOLIO BACKUP - ATOMIC ALL NOTES\n");
-    out.push_str(&format!("# Total Notes: {}\n", writable.len()));
-    out.push_str(&format!("# Exported At: {exported_at}\n"));
-    out.push_str("# Format: Plain Markdown with dividers\n\n");
-    out.push_str(&entries);
-    out.push_str(&format!(
+    let trailer = format!(
         "# Entries-FNV1a: {}\n",
-        fnv1a_hex(entries.as_bytes())
-    ));
+        fnv1a_hex(&out.as_bytes()[entries_start..])
+    );
+    out.push_str(&trailer);
     out
 }
 
@@ -127,7 +135,7 @@ pub fn total_notes(text: &str) -> Option<usize> {
 /// floor and a truncated entries section cannot lower it.
 /// `None` when the text holds no count and no entries at all.
 pub fn authenticated_count(text: &str) -> Option<usize> {
-    let parsed = parse(text).len();
+    let parsed = entry_count(text);
     match integrity(text) {
         Integrity::Valid => Some(parsed),
         Integrity::NoTrailer | Integrity::Invalid => {
@@ -203,7 +211,7 @@ pub fn trailer_verifies(text: &str) -> bool {
 pub fn integrity(text: &str) -> Integrity {
     let Some((trailer_start, expected)) = trailer(text) else {
         return match total_notes(text) {
-            Some(total) if parse(text).len() != total => Integrity::Invalid,
+            Some(total) if entry_count(text) != total => Integrity::Invalid,
             _ => Integrity::NoTrailer,
         };
     };
@@ -218,7 +226,7 @@ pub fn integrity(text: &str) -> Integrity {
         return Integrity::Invalid;
     }
     if let Some(total) = total_notes(text)
-        && parse(section).len() != total
+        && entry_count(section) != total
     {
         return Integrity::Invalid;
     }
@@ -311,11 +319,41 @@ fn parse_header(header: &str) -> (String, String, String, String) {
     )
 }
 
+/// How many entries a backup holds, without cloning every
+/// body: the integrity and count checks run on files that may
+/// hold the whole library, and only a restore needs the text.
+pub fn entry_count(text: &str) -> usize {
+    raw_entries(text).len()
+}
+
 /// Read a backup into entries. A framed entry is divider, `FILE:`,
 /// `LINES: n`, divider, then exactly n body lines read by count. A
 /// legacy entry has no count line and its body runs to the next
 /// entry. A divider is a line of at least 40 `=` characters.
 pub fn parse(text: &str) -> Vec<BackupEntry> {
+    raw_entries(text)
+        .into_iter()
+        .map(|(header, body_start, body_end)| {
+            let (file_name, folder, created_at, modified_at) = parse_header(header);
+            BackupEntry {
+                header: header.to_string(),
+                file_name,
+                folder: if folder.eq_ignore_ascii_case("root") {
+                    String::new()
+                } else {
+                    folder
+                },
+                created_at,
+                modified_at,
+                content: strip_framing(&text[body_start..body_end]).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The entry frames of a backup: (header line, body start, body
+/// end) per entry, borrowing the text.
+fn raw_entries(text: &str) -> Vec<(&str, usize, usize)> {
     // (line text without terminator, byte start, byte end with \n)
     let mut lines: Vec<(&str, usize, usize)> = Vec::new();
     let mut cursor = 0usize;
@@ -383,23 +421,7 @@ pub fn parse(text: &str) -> Vec<BackupEntry> {
         i += 1;
     }
 
-    raw.into_iter()
-        .map(|(header, body_start, body_end)| {
-            let (file_name, folder, created_at, modified_at) = parse_header(header);
-            BackupEntry {
-                header: header.to_string(),
-                file_name,
-                folder: if folder.eq_ignore_ascii_case("root") {
-                    String::new()
-                } else {
-                    folder
-                },
-                created_at,
-                modified_at,
-                content: strip_framing(&text[body_start..body_end]).to_string(),
-            }
-        })
-        .collect()
+    raw
 }
 
 // ---------------------------------------------------------------------
@@ -964,5 +986,39 @@ mod header_tests {
         assert_eq!(entries[0].file_name, "a|b.md");
         assert_eq!(entries[0].folder, "");
         assert_eq!(entries[0].created_at, "x");
+    }
+}
+
+#[cfg(test)]
+mod hostile_backup_tests {
+    use super::*;
+
+    #[test]
+    fn count_lies_and_fake_headers_do_not_verify() {
+        let divider = "=".repeat(80);
+        // Header promises two, one entry present, no trailer.
+        let text = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 2\n# Exported At: x\n# Format: Plain Markdown with dividers\n\n{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 3\n{divider}\n\nbody\n\n"
+        );
+        assert_eq!(integrity(&text), Integrity::Invalid);
+        assert_eq!(entry_count(&text), 1);
+        assert_eq!(authenticated_count(&text), Some(2));
+        // A LINES count past the end of the file reads to the
+        // end, never past it; an overflowing count is not a
+        // framed entry at all.
+        let text = format!(
+            "{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 999999\n{divider}\n\nbody\n"
+        );
+        let entries = parse(&text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "body");
+        let text = format!(
+            "{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 99999999999999999999999\n{divider}\n\nbody\n"
+        );
+        assert!(parse(&text).is_empty());
+        // Truncated mid-entry: no panic, no phantom entry.
+        assert!(parse(&format!("{divider}\nFILE: a.md")).is_empty());
+        assert_eq!(integrity(""), Integrity::NoTrailer);
+        assert_eq!(authenticated_count(""), None);
     }
 }

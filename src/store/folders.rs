@@ -347,6 +347,19 @@ impl Store {
     /// names. Non-note leftovers keep the folder and are reported,
     /// never deleted.
     pub fn delete_folder(&self, name: &str) -> Result<bool> {
+        self.delete_folder_pinned(name, None)
+    }
+
+    /// Delete a folder only while it still holds exactly the
+    /// notes the confirmation named: a note that arrived (or
+    /// left) after the dialog opened means the folder being
+    /// confirmed is no longer the folder on disk, so nothing
+    /// moves and the caller asks again with the true contents.
+    pub fn delete_folder_pinned(
+        &self,
+        name: &str,
+        expected_notes: Option<&[String]>,
+    ) -> Result<bool> {
         self.check_top_dirs()?;
         let clean = clean_folder_name(name.trim())
             .filter(|clean| clean == name.trim())
@@ -357,6 +370,30 @@ impl Store {
         let folder_path = self.resolve_folder_dir(&clean)?;
         let existed_on_disk =
             folder_path.exists() && folder_path.is_dir() && !is_symlink_path(&folder_path);
+        if let Some(expected) = expected_notes {
+            let mut current: Vec<String> = Vec::new();
+            if existed_on_disk && let Ok(entries) = fs::read_dir(&folder_path) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !is_symlink_path(&path)
+                        && path.is_file()
+                        && has_md_extension(&path)
+                        && let Some(file_name) = path.file_name().and_then(|f| f.to_str())
+                    {
+                        current.push(file_name.to_string());
+                    }
+                }
+            }
+            let mut expected: Vec<String> = expected.to_vec();
+            current.sort();
+            expected.sort();
+            if current != expected {
+                return Err(Error::new(
+                    Kind::Conflict,
+                    "That folder's notes changed since you were asked. Nothing was deleted.",
+                ));
+            }
+        }
         if existed_on_disk {
             // Names taken anywhere outside this folder: a name free
             // in the root can still be taken in another folder.
@@ -569,6 +606,33 @@ mod tests {
                 .join(&note.file_name)
                 .exists()
         );
+    }
+
+    #[test]
+    fn delete_folder_pinned_refuses_when_contents_drifted() {
+        let scratch = Scratch::new("folder-pinned");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("Work").unwrap());
+        let note = store.create_note("Work", "confirmed note").unwrap();
+        // A note arriving after the dialog opened: refuse whole.
+        fs::write(store.notes_dir().join("Work").join("late.md"), "late").unwrap();
+        let err = store
+            .delete_folder_pinned("Work", Some(std::slice::from_ref(&note.file_name)))
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Conflict);
+        assert!(
+            store
+                .notes_dir()
+                .join("Work")
+                .join(&note.file_name)
+                .exists()
+        );
+        assert!(store.notes_dir().join("Work").join("late.md").exists());
+        // The exact confirmed set deletes.
+        let mut names = vec![note.file_name.clone(), "late.md".to_string()];
+        names.sort();
+        assert!(store.delete_folder_pinned("Work", Some(&names)).unwrap());
+        assert!(!store.notes_dir().join("Work").exists());
     }
 
     #[test]

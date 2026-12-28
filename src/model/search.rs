@@ -649,11 +649,9 @@ pub fn fold_with_map(text: &str) -> FoldedMap {
                 while i < bytes.len() && bytes[i].is_ascii() {
                     i += 1;
                 }
-                folded.extend(
-                    text[start..i]
-                        .bytes()
-                        .map(|b| b.to_ascii_lowercase() as char),
-                );
+                let run_start = folded.len();
+                folded.push_str(&text[start..i]);
+                folded[run_start..].make_ascii_lowercase();
                 map.extend(start..i);
                 orig_lens.resize(orig_lens.len() + (i - start), 1);
             } else {
@@ -738,6 +736,9 @@ pub struct Query {
 /// (`YYYY-MM-DD`, digits in any of the three digit sets), or
 /// `None` when it names no real date.
 fn parse_filter_date(value: &str) -> Option<Moment> {
+    if value.len() > 32 {
+        return None;
+    }
     let folded = fold(value);
     let mut parts = folded.split('-');
     let year: i32 = parts.next()?.parse().ok()?;
@@ -761,7 +762,10 @@ fn parse_filter_date(value: &str) -> Option<Moment> {
 /// Whether `body` (after a `#`) is hashtag-shaped, the same shape
 /// `stats::tags_all` extracts.
 fn is_tag_body(body: &str) -> bool {
-    !body.is_empty()
+    // 29 characters of at most 4 bytes each; longer is out
+    // without counting a crafted megabyte token.
+    body.len() <= 116
+        && !body.is_empty()
         && body.chars().count() < 30
         && body.chars().any(|c| c.is_alphabetic())
         && body
@@ -776,8 +780,22 @@ impl Query {
     /// unfinished exclusion), and an unterminated quote degrades
     /// to plain terms.
     pub fn parse(query: &str) -> Query {
+        // A pasted query is bounded: at most 128 items per list,
+        // each cut to 512 characters. Past that the search box
+        // held a document, not a query, and every extra term
+        // cost a scan of every note (and the de-duplication
+        // scan made parsing itself quadratic).
+        const MAX_ITEMS: usize = 128;
+        const MAX_ITEM_CHARS: usize = 512;
+        fn cap(value: String) -> String {
+            match value.char_indices().nth(MAX_ITEM_CHARS) {
+                Some((at, _)) => value[..at].to_string(),
+                None => value,
+            }
+        }
         fn push(list: &mut Vec<String>, value: String) {
-            if !value.is_empty() && !list.contains(&value) {
+            let value = cap(value);
+            if !value.is_empty() && list.len() < MAX_ITEMS && !list.contains(&value) {
                 list.push(value);
             }
         }
@@ -847,12 +865,16 @@ impl Query {
             false
         }
         let mut parsed = Query::default();
-        let chars: Vec<(usize, char)> = query.char_indices().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let (byte, c) = chars[i];
+        let mut byte = 0usize;
+        // Once a quote search has run to the end of the query
+        // without finding one, no later token can be quoted
+        // either; re-scanning per token was quadratic on a
+        // query of unterminated folder:" filters.
+        let mut no_more_quotes = false;
+        while byte < query.len() {
+            let c = query[byte..].chars().next().expect("char boundary");
             if c.is_whitespace() {
-                i += 1;
+                byte += c.len_utf8();
                 continue;
             }
             // -"..." first, then "...", then a plain token — the
@@ -868,39 +890,60 @@ impl Query {
                 }
                 Some(1 + close + 1)
             };
-            if let Some(after_dash) = rest.strip_prefix("-\"")
-                && let Some(len) = quoted(&rest[1..])
-            {
-                let phrase = &after_dash[..len - 2];
-                push(&mut parsed.excluded_phrases, fold(phrase.trim()));
-                i += query[byte..byte + len + 1].chars().count();
-                continue;
+            if !no_more_quotes && let Some(after_dash) = rest.strip_prefix("-\"") {
+                match quoted(&rest[1..]) {
+                    Some(len) => {
+                        let phrase = &after_dash[..len - 2];
+                        push(&mut parsed.excluded_phrases, fold(phrase.trim()));
+                        byte += len + 1;
+                        continue;
+                    }
+                    None if !rest[2..].contains('"') => no_more_quotes = true,
+                    None => {}
+                }
             }
-            if rest.starts_with('"')
-                && let Some(len) = quoted(rest)
-            {
-                push(&mut parsed.phrases, fold(rest[1..len - 1].trim()));
-                i += query[byte..byte + len].chars().count();
-                continue;
+            if !no_more_quotes && rest.starts_with('"') {
+                match quoted(rest) {
+                    Some(len) => {
+                        push(&mut parsed.phrases, fold(rest[1..len - 1].trim()));
+                        byte += len;
+                        continue;
+                    }
+                    None if !rest[1..].contains('"') => no_more_quotes = true,
+                    None => {}
+                }
             }
             // folder:"my folder" / tag:"…" (optionally negated):
             // the quoted value may hold spaces. folder:"" is the
             // no-folder filter.
             let negated = rest.starts_with('-');
             let body = if negated { &rest[1..] } else { rest };
-            let quoted_filter = ["folder:", "tag:"].iter().find_map(|prefix| {
-                if body.len() > prefix.len()
-                    && body.is_char_boundary(prefix.len())
-                    && body[..prefix.len()].eq_ignore_ascii_case(prefix)
-                    && body[prefix.len()..].starts_with('"')
-                {
-                    let inner = &body[prefix.len() + 1..];
-                    let close = inner.find('"')?;
-                    Some((*prefix, &inner[..close], prefix.len() + close + 2))
-                } else {
-                    None
+            let quoted_filter = if no_more_quotes {
+                None
+            } else {
+                ["folder:", "tag:"].iter().find_map(|prefix| {
+                    if body.len() > prefix.len()
+                        && body.is_char_boundary(prefix.len())
+                        && body[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        && body[prefix.len()..].starts_with('"')
+                    {
+                        let inner = &body[prefix.len() + 1..];
+                        let close = inner.find('"')?;
+                        Some((*prefix, &inner[..close], prefix.len() + close + 2))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if quoted_filter.is_none() && !no_more_quotes {
+                let opener = ["folder:\"", "tag:\""].iter().any(|prefix| {
+                    body.get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                });
+                if opener && !body[body.find('"').unwrap_or(0) + 1..].contains('"') {
+                    no_more_quotes = true;
                 }
-            });
+            }
             if let Some((prefix, value, len)) = quoted_filter {
                 let total = len + usize::from(negated);
                 if prefix == "folder:" {
@@ -909,8 +952,8 @@ impl Query {
                     } else {
                         &mut parsed.folders
                     };
-                    let folded = fold(value.trim());
-                    if !list.contains(&folded) {
+                    let folded = cap(fold(value.trim()));
+                    if list.len() < MAX_ITEMS && !list.contains(&folded) {
                         list.push(folded);
                     }
                 } else if is_tag_body(value) {
@@ -923,7 +966,7 @@ impl Query {
                 } else {
                     push(&mut parsed.terms, fold(&rest[..total]));
                 }
-                i += query[byte..byte + total].chars().count();
+                byte += total;
                 continue;
             }
             // Plain token: up to the next whitespace. A quote inside
@@ -944,7 +987,7 @@ impl Query {
             } else if !apply_filter(&mut parsed, raw, false) {
                 push(&mut parsed.terms, fold(strip_unterminated_quote(raw)));
             }
-            i += raw.chars().count();
+            byte += raw.len();
         }
         parsed
     }
@@ -1019,9 +1062,10 @@ struct FoldedNote {
     folded_folder: String,
     folded_content: String,
     body_folded: String,
-    /// Character count of `folded_content`, cached so scoring
-    /// does not recount it per term per note.
-    folded_len: usize,
+    /// Square root of `folded_content`'s character count (floored
+    /// at 1), cached for the body score so scoring does not
+    /// recount or re-root it per term per note.
+    folded_sqrt_len: f64,
     /// Unique folded words, sorted: prefix matching is a binary
     /// search instead of a set scan.
     folded_words: Vec<String>,
@@ -1124,11 +1168,12 @@ fn build_folded(doc: &Doc) -> FoldedNote {
         .iter()
         .map(|t| fold(t))
         .collect();
+    let folded_len = folded_content.chars().count();
     FoldedNote {
         content: doc.body.clone(),
         folder: doc.folder.clone(),
         title: doc.title.clone(),
-        folded_len: folded_content.chars().count(),
+        folded_sqrt_len: (folded_len.max(1) as f64).sqrt(),
         folded_title,
         folded_folder,
         folded_content,
@@ -1223,23 +1268,37 @@ fn prev_char(haystack: &str, at: usize) -> Option<char> {
 }
 
 /// Occurrences that start at a word boundary.
-fn count_word_start_occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
+/// Total occurrences (capped at `cap`) and word-start occurrences
+/// (capped at `word_cap`) in one scan. The scan runs until both
+/// caps are met, so a word start past the total cap still counts,
+/// exactly as the two separate scans this replaces counted it.
+fn count_occurrences_and_word_starts(
+    haystack: &str,
+    needle: &str,
+    cap: usize,
+    word_cap: usize,
+) -> (usize, usize) {
     if needle.is_empty() {
-        return 0;
+        return (0, 0);
     }
-    let mut count = 0;
+    let (mut count, mut word_starts) = (0, 0);
     let mut from = 0;
-    while count < cap {
+    while count < cap || word_starts < word_cap {
         let Some(found) = haystack[from..].find(needle) else {
             break;
         };
         let at = from + found;
-        if at == 0 || !prev_char(haystack, at).is_some_and(|c| c.is_alphanumeric()) {
+        if count < cap {
             count += 1;
+        }
+        if word_starts < word_cap
+            && (at == 0 || !prev_char(haystack, at).is_some_and(|c| c.is_alphanumeric()))
+        {
+            word_starts += 1;
         }
         from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
     }
-    count
+    (count, word_starts)
 }
 
 /// True when `a` and `b` are within one insertion, deletion or
@@ -1335,6 +1394,7 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
         return out;
     }
 
+    let term_lens: Vec<usize> = parsed.terms.iter().map(|t| t.chars().count()).collect();
     let mut scored: Vec<(usize, f64)> = Vec::new();
     for (index, doc) in docs.iter().enumerate() {
         let f = folded_note(doc);
@@ -1364,9 +1424,11 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
         let mut typo_spent = false;
         for (ti, term) in parsed.terms.iter().enumerate() {
             let is_last = ti + 1 == parsed.terms.len();
-            let in_title = count_occurrences(&f.folded_title, term, 20);
+            let (in_title, title_word_starts) =
+                count_occurrences_and_word_starts(&f.folded_title, term, 20, 3);
             let in_folder = count_occurrences(&f.folded_folder, term, 5);
-            let in_body = count_occurrences(&f.body_folded, term, 20);
+            let (in_body, body_word_starts) =
+                count_occurrences_and_word_starts(&f.body_folded, term, 20, 5);
             let mut present = in_title + in_folder + in_body > 0;
             // The last term is still being typed: it is also present
             // as a prefix of one of the note's words, scored below a
@@ -1377,7 +1439,7 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
                 prefix_only = true;
             }
             let mut typo = false;
-            let term_len = term.chars().count();
+            let term_len = term_lens[ti];
             if !present && !typo_spent && term_len >= 5 && f.has_typo_word(term, term_len) {
                 typo = true;
                 present = true;
@@ -1400,7 +1462,7 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
                 if f.folded_title.starts_with(term.as_str()) {
                     score += 15.0;
                 }
-                score += count_word_start_occurrences(&f.folded_title, term, 3).min(3) as f64;
+                score += title_word_starts.min(3) as f64;
             }
             if in_folder > 0 {
                 score += 3.0 * (1.0 + (in_folder as f64).ln());
@@ -1409,9 +1471,8 @@ pub fn search(docs: &[Doc], query: &str) -> Vec<(usize, f64)> {
                 // BM25-shaped: saturated frequency over sqrt(length).
                 // 1.1.0 measured the folded length in UTF-16 units;
                 // 2.0.0 counts characters.
-                let len = f.folded_len.max(1) as f64;
-                score += 8.0 * (1.0 + (in_body as f64).ln()) / len.sqrt();
-                score += count_word_start_occurrences(&f.body_folded, term, 5).min(5) as f64 * 0.5;
+                score += 8.0 * (1.0 + (in_body as f64).ln()) / f.folded_sqrt_len;
+                score += body_word_starts.min(5) as f64 * 0.5;
             }
         }
         if matches {
@@ -1543,6 +1604,37 @@ fn collect_matches(
     if text.is_empty() || folded_terms.is_empty() {
         return (Vec::new(), false);
     }
+    if text.is_ascii() {
+        // Folding ASCII is bytewise lowercase and every folded
+        // character is the original byte, so matches map back by
+        // identity and no per-character offset vectors are built.
+        // On a 10 MB note those vectors were most of Find's cost.
+        // A folded term holding non-ASCII simply never matches.
+        let folded = text.to_ascii_lowercase();
+        let mut raw: Vec<(usize, usize)> = Vec::new();
+        let mut truncated = false;
+        'ascii: for term in &folded_terms {
+            let mut from = 0;
+            while let Some(found) = folded[from..].find(term.as_str()) {
+                let at = from + found;
+                let end = at + term.len();
+                let overlaps_last = !overlapping && raw.last().is_some_and(|last| at < last.1);
+                if !overlaps_last {
+                    raw.push((at, end));
+                    if raw.len() > cap {
+                        truncated = true;
+                        raw.truncate(cap);
+                        break 'ascii;
+                    }
+                }
+                from = if overlapping { at + 1 } else { end.max(at + 1) };
+            }
+        }
+        if !overlapping {
+            raw.sort();
+        }
+        return (raw, truncated);
+    }
     let folded_map = fold_with_map(text);
     let mut raw: Vec<(usize, usize)> = Vec::new();
     let mut truncated = false;
@@ -1615,6 +1707,20 @@ mod find_matches_tests {
     #[test]
     fn folding_still_applies() {
         assert_eq!(find_matches("Café cafe", "cafe").ranges.len(), 2);
+    }
+
+    #[test]
+    fn ascii_text_finds_by_identity_offsets() {
+        // The ASCII fast path: case folds, a folded non-ASCII
+        // query still matches, a non-ASCII term never does, and
+        // the display cap truncates the same way.
+        assert_eq!(find_matches("River river RIVER", "river").ranges.len(), 3);
+        assert_eq!(find_matches("cafe", "café").ranges, vec![(0, 4)]);
+        assert!(find_matches("cafe", "ß").ranges.is_empty());
+        let many = "a".repeat(6000);
+        let found = find_matches(&many, "a");
+        assert_eq!(found.ranges.len(), 5000);
+        assert!(found.truncated);
     }
 
     #[test]
@@ -2563,5 +2669,36 @@ mod extra_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hostile_query_tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_document_is_a_bounded_query() {
+        let query: String = (0..20_000).map(|i| format!("term{i} ")).collect();
+        let parsed = Query::parse(&query);
+        assert_eq!(parsed.terms.len(), 128);
+        assert_eq!(parsed.terms[0], "term0");
+        let parsed = Query::parse(&"z".repeat(100_000));
+        assert_eq!(parsed.terms.len(), 1);
+        assert_eq!(parsed.terms[0].chars().count(), 512);
+        // Unterminated quoted filters degrade to terms, bounded.
+        // An unterminated quoted folder degrades to the plain
+        // folder: filter on the token as typed.
+        let parsed = Query::parse("folder:\"x y z");
+        assert_eq!(parsed.folders, ["\"x"]);
+        assert_eq!(parsed.terms, ["y", "z"]);
+    }
+
+    #[test]
+    fn ordinary_queries_are_unchanged_by_the_caps() {
+        let parsed = Query::parse("tag:work folder:\"my folder\" -draft \"exact phrase\" #home");
+        assert_eq!(parsed.tags, ["work", "home"]);
+        assert_eq!(parsed.folders, ["my folder"]);
+        assert_eq!(parsed.excluded, ["draft"]);
+        assert_eq!(parsed.phrases, ["exact phrase"]);
     }
 }

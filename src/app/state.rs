@@ -163,14 +163,42 @@ pub struct Confirm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfirmAction {
-    TrashNote { folder: String, file_name: String },
-    DeleteForever { file_name: String },
-    EmptyTrash,
-    DeleteFolder { name: String },
-    RenameFolder { name: String },
-    DraftConflict,
+    TrashNote {
+        folder: String,
+        file_name: String,
+    },
+    /// Pinned to the note the dialog named, by content hash: a
+    /// different note taking the name before the confirm is
+    /// never destroyed on this confirmation.
+    DeleteForever {
+        file_name: String,
+        content_hash: String,
+    },
+    /// Pinned to the exact notes counted in the dialog: one
+    /// arriving in Trash afterwards was never confirmed.
+    EmptyTrash {
+        file_names: Vec<String>,
+    },
+    /// Pinned to the folder's notes at the dialog: drift means
+    /// ask again, nothing moves.
+    DeleteFolder {
+        name: String,
+        note_names: Vec<String>,
+    },
+    RenameFolder {
+        name: String,
+    },
+    /// The draft's identity rides in the action itself, never
+    /// in side state another banner could overwrite.
+    DraftConflict {
+        folder: String,
+        file_name: String,
+    },
     RestoreBackup,
     ResetSettings,
+    /// Closing would lose text that could be neither saved nor
+    /// parked as a draft; only this explicit confirm closes.
+    CloseUnsaved,
 }
 
 /// The exact words on a confirm dialog's confirm button: the act
@@ -181,12 +209,13 @@ pub fn confirm_button_label(action: &ConfirmAction) -> &'static str {
     match action {
         ConfirmAction::TrashNote { .. } => "Move to Trash",
         ConfirmAction::DeleteForever { .. } => "Delete Forever",
-        ConfirmAction::EmptyTrash => "Empty Trash",
+        ConfirmAction::EmptyTrash { .. } => "Empty Trash",
         ConfirmAction::DeleteFolder { .. } => "Delete Folder",
         ConfirmAction::RenameFolder { .. } => "Rename",
-        ConfirmAction::DraftConflict => "Restore",
+        ConfirmAction::DraftConflict { .. } => "Restore",
         ConfirmAction::RestoreBackup => "Restore",
         ConfirmAction::ResetSettings => "Reset Settings",
+        ConfirmAction::CloseUnsaved => "Close Anyway",
     }
 }
 
@@ -354,7 +383,6 @@ pub struct State {
     pub list_error: Option<String>,
     pub versions_list: Vec<(String, String, String)>,
     pub folder_name: String,
-    pub pending_draft: Option<(String, String)>,
     /// Settings file could not be read at start: defaults are in
     /// use and saves are held so the file is not overwritten.
     pub settings_corrupt: bool,
@@ -413,7 +441,6 @@ impl State {
             list_error: None,
             versions_list: Vec::new(),
             folder_name: String::new(),
-            pending_draft: None,
             settings_corrupt: false,
             update: crate::model::update::UpdateStatus::Idle,
             visible_cache: std::cell::RefCell::new(None),
@@ -624,8 +651,8 @@ pub const BINDINGS: &[Binding] = &[
         group: "NOTES LIST",
     },
     Binding {
-        keys: "Shift + F10",
-        what: "Open the note's menu",
+        keys: "Shift + F10 / Menu",
+        what: "Open the note's or folder's menu (on its Tab stop)",
         group: "NOTES LIST",
     },
     Binding {
@@ -691,6 +718,16 @@ pub const BINDINGS: &[Binding] = &[
     Binding {
         keys: "Tab / Shift + Tab",
         what: "Indent / outdent",
+        group: "EDITOR",
+    },
+    Binding {
+        keys: "Ctrl + Enter",
+        what: "Replace all (in the replace field)",
+        group: "EDITOR",
+    },
+    Binding {
+        keys: "↑ / ↓ / PgUp / PgDn / Space",
+        what: "Scroll the preview while reading it",
         group: "EDITOR",
     },
 ];

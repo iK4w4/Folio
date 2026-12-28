@@ -36,6 +36,20 @@ pub struct SaveOutcome {
     pub revision_warning: Option<String>,
 }
 
+/// Whether the file at `path` still holds exactly what `read`
+/// saw: same decoded text, same size, same transcode state, and
+/// still readable. The save's last check before publishing, so
+/// an outside change in the read-to-write gap is a conflict,
+/// never a silent overwrite.
+fn unchanged_since_read(path: &Path, read: &crate::model::notes::NoteRead) -> bool {
+    let now = read_note_file(path);
+    now.load_error.is_none()
+        && now.size_bytes == read.size_bytes
+        && now.needs_transcode == read.needs_transcode
+        && fnv1a_hex(now.content.as_bytes()) == fnv1a_hex(read.content.as_bytes())
+        && now.content == read.content
+}
+
 impl Store {
     /// The whole library, full bodies, newest created first.
     pub fn scan_notes(&self) -> Result<Vec<Note>> {
@@ -67,13 +81,26 @@ impl Store {
                 Error::caused(Kind::Io, "cannot create the folder", cause).with_path(&target_dir)
             })?;
         }
-        let file_name = self.unique_bare_name(&generated_name(content, Moment::now()));
-        let file_path = target_dir.join(&file_name);
-        atomic::write_with_budget(
-            &file_path,
-            content.as_bytes(),
-            atomic::RENAME_BUDGET_LOCKED_MS,
-        )?;
+        // No-replace publish, retried under a fresh generated
+        // name: a file planted at the chosen name between the
+        // uniqueness check and the write wins and is never
+        // overwritten, and the new note simply lands beside it.
+        let mut attempt = 0;
+        let (file_name, file_path) = loop {
+            let file_name = self.unique_bare_name(&generated_name(content, Moment::now()));
+            let file_path = target_dir.join(&file_name);
+            match atomic::write_new_with_budget(
+                &file_path,
+                content.as_bytes(),
+                atomic::RENAME_BUDGET_LOCKED_MS,
+            ) {
+                Ok(()) => break (file_name, file_path),
+                Err(error) if error.kind == Kind::NameExists && attempt < 16 => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         self.note_written(&file_path, content);
         // The creation time is the one in the generated name, so
         // this note already agrees with what a scan reports.
@@ -172,7 +199,22 @@ impl Store {
                 revision_warning = Some(warning);
             }
         }
-        atomic::write_with_budget(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
+        // Stage first, then look again before publishing: an
+        // outside edit that landed while the revision snapshot
+        // was being written (or in any gap since the read above)
+        // must not be silently overwritten by this save, force
+        // included — the force was given against the version
+        // read above, not against one nobody has seen. The
+        // staged temp is dropped, the outside text stays, and
+        // the save reports the conflict it is.
+        let staged = atomic::stage(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
+        if !unchanged_since_read(&path, &current) {
+            return Err(Error::new(
+                Kind::Conflict,
+                "This note changed on disk since it was loaded.",
+            ));
+        }
+        staged.commit()?;
         self.note_written(&path, content);
         // The draft clear is guarded by the draft bodies
         // themselves, never by the registry hash: a draft parked
@@ -574,6 +616,31 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::scratch::Scratch;
+
+    #[test]
+    fn an_outside_change_in_the_read_to_write_gap_is_caught() {
+        let scratch = Scratch::new("save-gap-change");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "original text").unwrap();
+        let path = store.notes_dir().join(&note.file_name);
+        let read = read_note_file(&path);
+        assert!(unchanged_since_read(&path, &read), "untouched file matches");
+        // The outside edit the re-check exists for.
+        fs::write(&path, "outside edit, longer").unwrap();
+        assert!(
+            !unchanged_since_read(&path, &read),
+            "a changed file no longer matches the read"
+        );
+        // Same length, different text: size alone must not pass.
+        let read = read_note_file(&path);
+        fs::write(&path, "outside edit, longee").unwrap();
+        assert!(!unchanged_since_read(&path, &read));
+        // Gone entirely: never a match, so a save cannot
+        // resurrect it through the publish.
+        let read = read_note_file(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(!unchanged_since_read(&path, &read));
+    }
 
     #[test]
     fn save_note_round_trips_and_rejects_missing_note() {

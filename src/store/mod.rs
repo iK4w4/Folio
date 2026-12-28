@@ -57,7 +57,10 @@ pub struct Store {
     guard: Mutex<Guard>,
     /// Path to hash of what Folio itself last wrote there, so the
     /// watcher can tell its own writes from outside changes.
-    own_writes: Mutex<HashMap<PathBuf, String>>,
+    /// `None` is a tombstone: Folio itself removed the file, so
+    /// its absence is Folio's doing, while a file reappearing at
+    /// that path is an outside change again.
+    own_writes: Mutex<HashMap<PathBuf, Option<String>>>,
     /// Serialises export-all runs among themselves, so the
     /// registry lock is not held for a whole export.
     export_lock: Mutex<()>,
@@ -300,14 +303,14 @@ impl Store {
         self.own_writes
             .lock()
             .unwrap_or_else(|taken| taken.into_inner())
-            .insert(path.to_path_buf(), fnv1a_hex(content.as_bytes()));
+            .insert(path.to_path_buf(), Some(fnv1a_hex(content.as_bytes())));
     }
 
     pub(crate) fn note_removed(&self, path: &Path) {
         self.own_writes
             .lock()
             .unwrap_or_else(|taken| taken.into_inner())
-            .remove(path);
+            .insert(path.to_path_buf(), None);
     }
 
     /// Something changed; a backup rewrite is owed.
@@ -1341,8 +1344,11 @@ impl Store {
 
     /// Drop the paths that are Folio's own writes: a path whose
     /// content still hashes to what Folio last wrote there is not
-    /// an outside change. A baselined path whose file has vanished
-    /// is an outside delete and is reported.
+    /// an outside change, and neither is the absence of a file
+    /// Folio itself removed (a tombstone). A baselined path whose
+    /// file has vanished without Folio removing it is an outside
+    /// delete and is reported, as is a file reappearing where a
+    /// tombstone stands.
     pub fn filter_external_paths(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let snapshot = self
             .own_writes
@@ -1359,18 +1365,28 @@ impl Store {
             {
                 continue;
             }
-            if let Some(expected) = snapshot.get(&path) {
-                if !path.is_file() {
+            match snapshot.get(&path) {
+                Some(Some(expected)) => {
+                    if !path.is_file() {
+                        drop_from_table.push(path.clone());
+                        external.push(path);
+                        continue;
+                    }
+                    if fnv1a_hex(read_note_file(&path).content.as_bytes()) == *expected {
+                        continue;
+                    }
                     drop_from_table.push(path.clone());
                     external.push(path);
-                    continue;
                 }
-                if fnv1a_hex(read_note_file(&path).content.as_bytes()) == *expected {
-                    continue;
+                Some(None) => {
+                    if path.symlink_metadata().is_err() {
+                        continue;
+                    }
+                    drop_from_table.push(path.clone());
+                    external.push(path);
                 }
-                drop_from_table.push(path.clone());
+                None => external.push(path),
             }
-            external.push(path);
         }
         if !drop_from_table.is_empty() {
             let mut table = self.own_writes.lock().unwrap_or_else(|t| t.into_inner());
@@ -1381,6 +1397,86 @@ impl Store {
             }
         }
         external
+    }
+
+    /// Whether a burst of watcher paths (absolute, under the
+    /// data folder) needs a library rescan. Folio's own note
+    /// writes and removals, its drafts, history, settings, log
+    /// and backup do not: rescanning the whole library after
+    /// every autosave burst was the cost this avoids (a full
+    /// scan reads every note body). Anything the filter cannot
+    /// vouch for — an outside note change, a folder appearing
+    /// or going, a registry the list reads — rescans, exactly
+    /// as before. Callers pass `unknown` bursts (watcher
+    /// overflow, paths lost) straight to a rescan themselves.
+    pub fn watcher_needs_rescan(&self, paths: &[PathBuf]) -> bool {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(atomic::is_temp_name)
+            {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                return true;
+            };
+            let parts: Vec<String> = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let is_md = parts
+                .last()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".md"));
+            match parts
+                .first()
+                .map(|part| part.to_ascii_lowercase())
+                .as_deref()
+            {
+                // The registries the list itself reads.
+                _ if parts.len() == 1
+                    && matches!(
+                        parts[0].to_ascii_lowercase().as_str(),
+                        "pins.json" | "folders.json" | "trash.json"
+                    ) =>
+                {
+                    return true;
+                }
+                Some("notes") => {
+                    if parts.len() == 1 {
+                        return true;
+                    }
+                    if parts[1].eq_ignore_ascii_case("assets") {
+                        continue;
+                    }
+                    if parts.len() == 2 && !is_md {
+                        // A folder appearing, going or renamed
+                        // (or a stray file, rarely): the folder
+                        // list may have changed.
+                        return true;
+                    }
+                    if is_md && parts.len() <= 3 {
+                        candidates.push(path.clone());
+                    }
+                    // Deeper or non-note files are outside the
+                    // scan's reach and change nothing it shows.
+                }
+                Some("trash") => {
+                    if parts.len() == 1 {
+                        return true;
+                    }
+                    if is_md && parts.len() == 2 {
+                        candidates.push(path.clone());
+                    }
+                }
+                // Drafts, History, Exports, settings, the log,
+                // the backup and everything else at the root:
+                // a rescan reads none of it.
+                _ => {}
+            }
+        }
+        !self.filter_external_paths(candidates).is_empty()
     }
 
     pub(crate) fn read_trash_entries(&self) -> Vec<TrashEntry> {
@@ -1694,9 +1790,49 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(
             store.filter_external_paths(vec![path.clone()]),
-            vec![path],
+            vec![path.clone()],
             "a vanished file with a standing baseline is an external delete"
         );
+        // Folio's own removal is a tombstone: the absence is its
+        // doing, a reappearance is an outside change.
+        store.note_removed(&path);
+        assert!(store.filter_external_paths(vec![path.clone()]).is_empty());
+        fs::write(&path, "back again").unwrap();
+        assert_eq!(
+            store.filter_external_paths(vec![path.clone()]),
+            vec![path.clone()]
+        );
+    }
+
+    #[test]
+    fn watcher_paths_decide_rescan_without_reading_the_library() {
+        let scratch = Scratch::new("watcher-decision");
+        let store = Store::for_test(scratch.path());
+        let root = scratch.path().to_path_buf();
+        let note = store.create_note("", "own text").unwrap();
+        let note_path = store.notes_dir().join(&note.file_name);
+        // Folio's own save, draft, history, settings, log and
+        // backup writes: no rescan.
+        assert!(!store.watcher_needs_rescan(&[
+            note_path.clone(),
+            root.join("Drafts").join("x.draft"),
+            root.join("drafts.json"),
+            root.join("History").join(&note.file_name).join("2026.md"),
+            root.join("settings.json"),
+            root.join("folio.log"),
+            root.join("All Notes.txt"),
+            store.notes_dir().join(".tmp-1-abc-def"),
+        ]));
+        // An outside edit of that same note: rescan.
+        fs::write(&note_path, "outside text").unwrap();
+        assert!(store.watcher_needs_rescan(std::slice::from_ref(&note_path)));
+        // A note Folio never wrote, a folder change and a
+        // registry the list reads: rescan.
+        assert!(store.watcher_needs_rescan(&[store.notes_dir().join("new.md")]));
+        assert!(store.watcher_needs_rescan(&[store.notes_dir().join("Work")]));
+        assert!(store.watcher_needs_rescan(&[root.join("pins.json")]));
+        // A path outside the data folder cannot be vouched for.
+        assert!(store.watcher_needs_rescan(&[PathBuf::from("/elsewhere/note.md")]));
     }
 
     #[test]

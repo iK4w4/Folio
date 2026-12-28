@@ -609,6 +609,11 @@ struct App {
     ime_candidate: Option<Rect>,
     watcher: Option<watcher::Watcher>,
     watch_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Relative paths the watcher reported since the last
+    /// reconcile decision, and whether any burst could not name
+    /// its paths (overflow, a stumble): unknown always rescans.
+    watch_paths: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    watch_unknown: Arc<std::sync::atomic::AtomicBool>,
     jobs: Vec<Receiver<Done>>,
     /// One worker for backups, exports and restores, kept for the life of
     /// the window so a job never runs on the window's own thread.
@@ -744,6 +749,8 @@ impl App {
             ime_candidate: None,
             watcher: None,
             watch_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watch_paths: Arc::new(std::sync::Mutex::new(Vec::new())),
+            watch_unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             jobs: Vec::new(),
             pool: pool::Pool::new(1),
             backup_job: None,
@@ -873,8 +880,23 @@ impl App {
 impl App {
     fn start_watcher(&mut self, window: Window) {
         let dirty = self.watch_dirty.clone();
+        let paths = self.watch_paths.clone();
+        let unknown = self.watch_unknown.clone();
         let wake = window.0.0 as isize;
-        match watcher::Watcher::start(&self.folder, move || {
+        match watcher::Watcher::start(&self.folder, move |changed, unnamed| {
+            if unnamed {
+                unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if let Ok(mut queued) = paths.lock() {
+                queued.extend(changed);
+                if queued.len() > 4096 {
+                    // A storm too large to vouch for path by
+                    // path: rescan, and stop growing the queue.
+                    queued.clear();
+                    unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            } else {
+                unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             dirty.store(true, std::sync::atomic::Ordering::SeqCst);
             window::post(
                 Window(windows::Win32::Foundation::HWND(
@@ -890,6 +912,8 @@ impl App {
                     // The watch was down: anything that changed in
                     // the gap is picked up by one rescan. A first
                     // start needs none — the startup scan just ran.
+                    self.watch_unknown
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     self.watch_dirty
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1203,6 +1227,10 @@ impl App {
     }
 
     fn close(&mut self, window: Window) {
+        self.close_inner(window, false);
+    }
+
+    fn close_inner(&mut self, window: Window, force: bool) {
         if self.closing.get() {
             return;
         }
@@ -1214,6 +1242,38 @@ impl App {
         ) {
             self.toast("Installing the update — Folio will reopen in a moment");
             return;
+        }
+        if !force {
+            // Save first, then park whatever is still dirty. Text
+            // that could be neither saved nor parked (a full
+            // disk fails both) must not vanish with the window:
+            // stay open and ask, with the loss named, instead of
+            // exiting over a failure banner nobody will see.
+            // Nothing is torn down yet, so staying is whole.
+            self.actions().flush_current();
+            let at_risk = self.actions().park_dirty_sessions();
+            if !at_risk.is_empty() {
+                let message = if at_risk.len() == 1 {
+                    format!(
+                        "“{}” could not be saved or parked as a draft, so closing now would lose its unsaved text. Free some space and close again, or close anyway.",
+                        at_risk[0]
+                    )
+                } else {
+                    format!(
+                        "{} notes could not be saved or parked as drafts, so closing now would lose their unsaved text. Free some space and close again, or close anyway.",
+                        at_risk.len()
+                    )
+                };
+                self.open_dialog(Dialog::Confirm(Confirm {
+                    title: "Unsaved Text Would Be Lost".into(),
+                    message,
+                    danger: true,
+                    action: ConfirmAction::CloseUnsaved,
+                    input: None,
+                }));
+                self.ask_frame();
+                return;
+            }
         }
         self.update_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1281,7 +1341,11 @@ impl App {
             .map(|n| {
                 (
                     (n.folder.clone(), n.file_name.clone()),
-                    n.content_hash.clone(),
+                    if n.load_error.is_none() {
+                        n.content_hash.clone()
+                    } else {
+                        String::new()
+                    },
                 )
             })
             .collect();
@@ -1441,8 +1505,24 @@ impl App {
                 self.watch_dirty_since = None;
                 self.watch_last_wake = None;
                 self.last_reconcile = Some(now);
-                self.reconcile();
-                redraw = true;
+                // Folio's own writes wake the watcher too, and a
+                // full rescan reads every note body: only rescan
+                // when the burst holds something Folio cannot
+                // vouch for as its own (or could not name).
+                let unknown = self
+                    .watch_unknown
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                let changed: Vec<PathBuf> = self
+                    .watch_paths
+                    .lock()
+                    .map(|mut queued| std::mem::take(&mut *queued))
+                    .unwrap_or_default();
+                let absolute: Vec<PathBuf> =
+                    changed.iter().map(|rel| self.folder.join(rel)).collect();
+                if unknown || self.store.watcher_needs_rescan(&absolute) {
+                    self.reconcile();
+                    redraw = true;
+                }
             }
         }
         if now >= self.backup_due {
@@ -1519,13 +1599,9 @@ impl App {
             }
             redraw = true;
         }
-        if let Some((_, since)) = &self.state.toast {
+        if let Some((text, since)) = &self.state.toast {
             let elapsed = since.elapsed().as_millis();
-            let toast_ms = if self.state.toast_action.is_some() {
-                TOAST_ACTION_MS
-            } else {
-                TOAST_MS
-            };
+            let toast_ms = toast_ms(text, self.state.toast_action.is_some());
             if elapsed >= toast_ms {
                 self.state.toast = None;
                 self.state.toast_action = None;
@@ -2348,10 +2424,16 @@ const ANIMATION_TIMER: usize = 2;
 /// Sent once the pointer leaves the window, after `TrackMouseEvent`.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// How long a toast stays, and how long it takes to fade away at the end.
-const TOAST_MS: u128 = 2600;
-/// A toast with an Undo button stays long enough to reach it.
-const TOAST_ACTION_MS: u128 = 6000;
+/// How long a toast stays, scaled to its words: a short "Saved"
+/// needs a glance, a long failure sentence needs reading time
+/// (about 55 ms a character past the first beat, capped so a
+/// pathological error cannot squat). A toast with an Undo button
+/// stays at least long enough to reach it.
+fn toast_ms(text: &str, has_action: bool) -> u128 {
+    let reading = 1200 + 55 * text.chars().count() as u128;
+    let floor = if has_action { 6000 } else { 2600 };
+    reading.clamp(floor, 12000)
+}
 const TOAST_FADE_MS: u128 = 320;
 
 fn draw_toast(
@@ -2366,11 +2448,7 @@ fn draw_toast(
     };
     let t = draw.theme;
     let elapsed = since.elapsed().as_millis();
-    let toast_ms = if state.toast_action.is_some() {
-        TOAST_ACTION_MS
-    } else {
-        TOAST_MS
-    };
+    let toast_ms = toast_ms(text, state.toast_action.is_some());
     let leave = if elapsed + TOAST_FADE_MS >= toast_ms {
         draw.motion.hold();
         (toast_ms.saturating_sub(elapsed)) as f32 / TOAST_FADE_MS as f32
@@ -2401,12 +2479,19 @@ fn draw_toast(
         .min((points.x - draw.z(24.0) - chrome).max(0.0))
         .max(0.0);
     let width = (text_w + chrome).min((points.x - draw.z(24.0)).max(0.0));
+    // A long message in a small window wraps instead of clipping
+    // mid-word: the pill grows upward, capped at a third of the
+    // window so it never covers the note.
+    let text_h = draw.measure_paragraph(text, font, text_w.max(1.0));
+    let height = (text_h + draw.z(20.0))
+        .max(draw.z(40.0))
+        .min((points.y / 3.0).max(draw.z(40.0)));
     let rise = (1.0 - appear) * draw.z(18.0);
     let rect = Rect::new(
         (points.x - width) / 2.0,
-        points.y - draw.z(64.0) + rise,
+        points.y - draw.z(24.0) - height + rise,
         width,
-        draw.z(40.0),
+        height,
     );
     draw.painter.push_opacity(opacity);
     let mut style = crate::ui::paint::Style::dialog(
@@ -2416,7 +2501,7 @@ fn draw_toast(
         color(t.shadow),
     )
     .scaled(draw.zoom);
-    style.radius = rect.height / 2.0;
+    style.radius = (rect.height / 2.0).min(draw.z(20.0));
     draw.surface(rect, &style);
     let failed = text.contains("failed") || text.contains("Could not") || text.contains("Couldn");
     let (icon, tint) = if failed {
@@ -2434,12 +2519,12 @@ fn draw_toast(
         ),
         tint,
     );
-    draw.label(
+    draw.paragraph_mid(
         Rect::new(
             rect.left() + draw.z(16.0) + icon_side + draw.z(10.0),
-            rect.top(),
+            rect.top() + draw.z(10.0),
             text_w,
-            rect.height,
+            (rect.height - draw.z(20.0)).max(0.0),
         ),
         text,
         font,
@@ -2448,9 +2533,9 @@ fn draw_toast(
     if state.toast_action.is_some() {
         let undo = Rect::new(
             rect.right() - draw.z(8.0) - undo_w,
-            rect.top() + draw.z(6.0),
+            rect.top() + (rect.height - draw.z(28.0)) / 2.0,
             undo_w,
-            rect.height - draw.z(12.0),
+            draw.z(28.0),
         );
         let _ = draw.button(undo, "Undo", draw::ButtonKind::Ghost, true);
         hits.push((undo, Hit::ToastUndo));
@@ -3336,21 +3421,28 @@ fn tab_rank(hit: &Hit) -> Option<usize> {
         | Hit::ScopeArchive
         | Hit::ScopeTrash => 8,
         Hit::EmptyTrash => 9,
-        Hit::NoteCard(..) => 10,
-        Hit::FolderPick => 11,
-        Hit::PinToggle => 12,
-        Hit::ViewMode(_) => 13,
-        Hit::FocusMode => 14,
-        Hit::Undo => 15,
-        Hit::Redo => 16,
-        Hit::FindOpen => 17,
-        Hit::Versions => 18,
-        Hit::ExportNote => 19,
-        Hit::TrashNote => 20,
-        Hit::MoreMenu => 21,
-        Hit::ToolbarOverflow => 22,
-        Hit::Toolbar(_) => 23,
-        Hit::EditorArea => 24,
+        // The empty state's button stands where the list would be.
+        Hit::NoteCard(..) | Hit::EmptyAction => 10,
+        // A flagged card's Repair button, then the banner buttons
+        // above the editor (Restore/Dismiss, Retry): every action
+        // the pointer can take, the keyboard can reach. These are
+        // individual stops, not one group stop — see tab_stops_of.
+        Hit::Repair(..) => 11,
+        Hit::BannerButton(..) => 12,
+        Hit::FolderPick => 13,
+        Hit::PinToggle => 14,
+        Hit::ViewMode(_) => 15,
+        Hit::FocusMode => 16,
+        Hit::Undo => 17,
+        Hit::Redo => 18,
+        Hit::FindOpen => 19,
+        Hit::Versions => 20,
+        Hit::ExportNote => 21,
+        Hit::TrashNote => 22,
+        Hit::MoreMenu => 23,
+        Hit::ToolbarOverflow => 24,
+        Hit::Toolbar(_) => 25,
+        Hit::EditorArea | Hit::PreviewArea => 26,
         _ => return None,
     })
 }
@@ -3421,48 +3513,68 @@ fn tooltip_text(hit: &Hit, state: &State) -> Option<String> {
     Some(text.to_string())
 }
 
-impl App {
-    /// The Tab stops of the last frame, in order, one per group.
-    /// The list stop is the selected card when it is on screen.
-    fn tab_stops(&self) -> Vec<(Rect, Hit)> {
-        let mut stops: Vec<(usize, Rect, Hit)> = Vec::new();
-        for (rect, hit) in &self.hits.0 {
-            let Some(rank) = tab_rank(hit) else {
-                continue;
-            };
-            if rect.width <= 0.0 || rect.height <= 0.0 {
-                continue;
-            }
-            match stops.iter_mut().find(|(r, _, _)| *r == rank) {
-                Some(slot) => {
-                    // Prefer the current member of a group.
-                    let better = match (&slot.2, hit) {
-                        (Hit::NoteCard(f, n), Hit::NoteCard(f2, n2)) => {
-                            self.state.selected.as_ref().is_some_and(|(sf, sn)| {
-                                f2 == sf && n2 == sn && !(f == sf && n == sn)
-                            })
-                        }
-                        (Hit::ViewMode(_), Hit::ViewMode(mode)) => {
-                            *mode == self.state.settings.view_mode
-                        }
-                        (Hit::ScopeFolder(_), Hit::ScopeFolder(name)) => {
-                            self.state.scope == Scope::Folder(name.clone())
-                        }
-                        _ => false,
-                    };
-                    if better {
-                        slot.1 = *rect;
-                        slot.2 = hit.clone();
-                    }
-                }
-                None => stops.push((rank, *rect, hit.clone())),
-            }
+/// The Tab stops among `hits`, in ring order. Groups that act as
+/// one stop (scopes, view modes, toolbar tools, the note list)
+/// collapse to their current member; banner buttons and Repair
+/// buttons each keep their own stop, in draw order.
+fn tab_stops_of(
+    hits: &[(Rect, Hit)],
+    selected: Option<&(String, String)>,
+    view_mode: &str,
+    scope: &Scope,
+) -> Vec<(Rect, Hit)> {
+    let mut stops: Vec<(usize, usize, Rect, Hit)> = Vec::new();
+    for (seq, (rect, hit)) in hits.iter().enumerate() {
+        let Some(rank) = tab_rank(hit) else {
+            continue;
+        };
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
         }
-        stops.sort_by_key(|(rank, _, _)| *rank);
-        stops
-            .into_iter()
-            .map(|(_, rect, hit)| (rect, hit))
-            .collect()
+        let own_stop = matches!(hit, Hit::BannerButton(..) | Hit::Repair(..));
+        let slot = if own_stop {
+            None
+        } else {
+            stops.iter_mut().find(|(r, _, _, _)| *r == rank)
+        };
+        match slot {
+            Some(slot) => {
+                // Prefer the current member of a group.
+                let better = match (&slot.3, hit) {
+                    (Hit::NoteCard(f, n), Hit::NoteCard(f2, n2)) => selected
+                        .is_some_and(|(sf, sn)| f2 == sf && n2 == sn && !(f == sf && n == sn)),
+                    (Hit::ViewMode(_), Hit::ViewMode(mode)) => *mode == view_mode,
+                    (Hit::ScopeFolder(_), Hit::ScopeFolder(name)) => {
+                        *scope == Scope::Folder(name.clone())
+                    }
+                    _ => false,
+                };
+                if better {
+                    slot.2 = *rect;
+                    slot.3 = hit.clone();
+                }
+            }
+            None => stops.push((rank, seq, *rect, hit.clone())),
+        }
+    }
+    stops.sort_by_key(|(rank, seq, _, _)| (*rank, *seq));
+    stops
+        .into_iter()
+        .map(|(_, _, rect, hit)| (rect, hit))
+        .collect()
+}
+
+impl App {
+    /// The Tab stops of the last frame, in order, one per group
+    /// (banner and Repair buttons are stops of their own). The
+    /// list stop is the selected card when it is on screen.
+    fn tab_stops(&self) -> Vec<(Rect, Hit)> {
+        tab_stops_of(
+            &self.hits.0,
+            self.state.selected.as_ref(),
+            &self.state.settings.view_mode,
+            &self.state.scope,
+        )
     }
 
     /// Move the Tab ring. From the editor, Ctrl+Tab is the way out
@@ -3475,7 +3587,12 @@ impl App {
         let current = self.tab_current.as_ref().and_then(|current| {
             stops
                 .iter()
-                .position(|(_, hit)| tab_rank(hit) == tab_rank(current))
+                .position(|(_, hit)| hit == current)
+                .or_else(|| {
+                    stops
+                        .iter()
+                        .position(|(_, hit)| tab_rank(hit) == tab_rank(current))
+                })
         });
         let next = crate::ui::core::ring_next(current, stops.len(), shift).unwrap_or(0);
         let hit = stops[next].1.clone();
@@ -3487,7 +3604,7 @@ impl App {
                     crate::ui::core::FieldEdit::at_end(&self.state.search.clone());
             }
             Hit::NoteCard(..) => self.state.focus = Focus::List,
-            Hit::EditorArea => self.state.focus = Focus::Editor,
+            Hit::EditorArea | Hit::PreviewArea => self.state.focus = Focus::Editor,
             _ => {
                 if self.state.focus == Focus::Editor {
                     self.state.focus = Focus::List;
@@ -3548,16 +3665,21 @@ fn draw_tab_ring(
         }
         _ => current,
     };
+    // Banner/Repair stops are individual buttons: only the exact
+    // one may wear the ring, never a same-rank neighbour.
+    let own_stop = matches!(current, Hit::BannerButton(..) | Hit::Repair(..));
     let Some((rect, _)) = hits
         .0
         .iter()
         .rev()
         .find(|(_, hit)| tab_rank(hit) == tab_rank(current) && hit == current)
         .or_else(|| {
-            hits.0
-                .iter()
-                .rev()
-                .find(|(_, hit)| tab_rank(hit) == tab_rank(current))
+            (!own_stop).then(|| {
+                hits.0
+                    .iter()
+                    .rev()
+                    .find(|(_, hit)| tab_rank(hit) == tab_rank(current))
+            })?
         })
     else {
         return;
@@ -3662,20 +3784,32 @@ impl App {
     }
 
     fn delete_forever_confirm(&mut self, name: String) {
-        let title = self
+        let (title, content_hash) = self
             .state
             .trash
             .iter()
             .find(|n| n.file_name == name)
-            .map(|n| actions::cached_title(&self.state, n))
-            .unwrap_or_else(|| "Untitled".into());
+            .map(|n| {
+                (
+                    actions::cached_title(&self.state, n),
+                    if n.load_error.is_none() {
+                        n.content_hash.clone()
+                    } else {
+                        String::new()
+                    },
+                )
+            })
+            .unwrap_or_else(|| ("Untitled".into(), String::new()));
         self.open_dialog(Dialog::Confirm(Confirm {
             title: "Delete Forever?".into(),
             message: format!(
                 "\u{201c}{title}\u{201d} will be deleted forever. This cannot be undone."
             ),
             danger: true,
-            action: ConfirmAction::DeleteForever { file_name: name },
+            action: ConfirmAction::DeleteForever {
+                file_name: name,
+                content_hash,
+            },
             input: None,
         }));
     }
@@ -3958,7 +4092,13 @@ impl App {
             Hit::ScopeArchive => self.change_scope(Scope::Archive),
             Hit::ScopeTrash => self.change_scope(Scope::Trash),
             Hit::EmptyTrash => {
-                let count = self.state.trash.len();
+                let file_names: Vec<String> = self
+                    .state
+                    .trash
+                    .iter()
+                    .map(|n| n.file_name.clone())
+                    .collect();
+                let count = file_names.len();
                 self.open_dialog(Dialog::Confirm(Confirm {
                     title: "Empty Trash?".into(),
                     message: format!(
@@ -3966,7 +4106,7 @@ impl App {
                         if count == 1 { "note" } else { "notes" }
                     ),
                     danger: true,
-                    action: ConfirmAction::EmptyTrash,
+                    action: ConfirmAction::EmptyTrash { file_names },
                     input: None,
                 }));
             }
@@ -4078,10 +4218,12 @@ impl App {
                             title: "Restore Unsaved Text?".into(),
                             message: "The file also changed on disk since this text was written. Restoring replaces the current file text with the recovered text.".into(),
                             danger: false,
-                            action: ConfirmAction::DraftConflict,
+                            action: ConfirmAction::DraftConflict {
+                                folder: folder.clone(),
+                                file_name: file_name.clone(),
+                            },
                             input: None,
                         }));
-                        self.state.pending_draft = Some((folder, file_name));
                     } else if self.restore_draft(&folder, &file_name) {
                         self.state.banners.remove(index);
                     }
@@ -4969,13 +5111,25 @@ impl App {
                 self.state.focus = Focus::Dialog;
             }
             (MenuKind::Folder { name }, MenuAction::DeleteFolder) => {
+                let note_names: Vec<String> = self
+                    .state
+                    .notes
+                    .iter()
+                    .filter(|n| &n.folder == name)
+                    .map(|n| n.file_name.clone())
+                    .collect();
+                let count = note_names.len();
                 self.open_dialog(Dialog::Confirm(Confirm {
                     title: "Delete Folder?".into(),
                     message: format!(
-                        "“{name}” will be deleted. The notes inside it move to No folder."
+                        "“{name}” will be deleted. Its {count} {} move to No folder.",
+                        if count == 1 { "note" } else { "notes" }
                     ),
                     danger: true,
-                    action: ConfirmAction::DeleteFolder { name: name.clone() },
+                    action: ConfirmAction::DeleteFolder {
+                        name: name.clone(),
+                        note_names,
+                    },
                     input: None,
                 }));
             }
@@ -5127,7 +5281,13 @@ impl App {
                 if self.state.trash.is_empty() {
                     self.toast("Trash is empty");
                 } else {
-                    let count = self.state.trash.len();
+                    let file_names: Vec<String> = self
+                        .state
+                        .trash
+                        .iter()
+                        .map(|n| n.file_name.clone())
+                        .collect();
+                    let count = file_names.len();
                     self.open_dialog(Dialog::Confirm(Confirm {
                         title: "Empty Trash?".into(),
                         message: format!(
@@ -5135,7 +5295,7 @@ impl App {
                             if count == 1 { "note" } else { "notes" }
                         ),
                         danger: true,
-                        action: ConfirmAction::EmptyTrash,
+                        action: ConfirmAction::EmptyTrash { file_names },
                         input: None,
                     }));
                 }
@@ -5420,19 +5580,30 @@ impl App {
                 self.cache.lines.clear();
                 self.show_adapter(answer);
             }
-            ConfirmAction::DeleteForever { file_name } => {
-                if self.actions().delete_forever(&file_name) && self.state.dialog.is_none() {
+            ConfirmAction::DeleteForever {
+                file_name,
+                content_hash,
+            } => {
+                if self.actions().delete_forever(&file_name, &content_hash)
+                    && self.state.dialog.is_none()
+                {
                     self.toast("Deleted forever");
                 }
             }
-            ConfirmAction::EmptyTrash => {
-                self.actions().empty_trash();
+            ConfirmAction::EmptyTrash { file_names } => {
+                let emptied = self.actions().empty_trash(&file_names);
                 if self.state.dialog.is_none() {
-                    self.toast("Trash emptied");
+                    if emptied {
+                        self.toast("Trash emptied");
+                    } else if !self.state.trash.is_empty() {
+                        self.toast(
+                            "Deleted the notes that were in Trash when you confirmed — newer arrivals were kept",
+                        );
+                    }
                 }
             }
-            ConfirmAction::DeleteFolder { name } => {
-                if self.actions().delete_folder(&name) && self.state.dialog.is_none() {
+            ConfirmAction::DeleteFolder { name, note_names } => {
+                if self.actions().delete_folder(&name, &note_names) && self.state.dialog.is_none() {
                     self.toast("Folder deleted — its notes moved to No folder");
                 }
             }
@@ -5440,14 +5611,20 @@ impl App {
                 let new_name = confirm.input.unwrap_or_default();
                 self.actions().rename_folder(&name, &new_name);
             }
-            ConfirmAction::DraftConflict => {
-                if let Some((folder, name)) = self.state.pending_draft.take()
-                    && self.restore_draft(&folder, &name)
-                {
+            ConfirmAction::DraftConflict {
+                folder,
+                file_name: name,
+            } => {
+                if self.restore_draft(&folder, &name) {
                     // Only a restore that landed drops the banner;
                     // a refused one keeps it, like the plain
                     // Restore button.
                     self.state.banners.retain(|b| !matches!(b, Banner::Draft { folder: f, file_name: n, .. } if f == &folder && n == &name));
+                }
+            }
+            ConfirmAction::CloseUnsaved => {
+                if let Some(window) = self.window {
+                    self.close_inner(window, true);
                 }
             }
             ConfirmAction::RestoreBackup => {
@@ -5513,6 +5690,11 @@ impl App {
     }
 
     fn insert_text(&mut self, text: &str) {
+        // Preview is for reading, whichever path the text took
+        // (typing, IME commit, paste): never edit unseen text.
+        if self.state.settings.view_mode == "preview" {
+            return;
+        }
         let text = text.to_string();
         self.edit_kind(crate::model::history::Kind::Type, false, |session| {
             session.buffer.insert(&text);
@@ -6047,7 +6229,7 @@ impl App {
                         self.state.focus = Focus::Editor;
                         self.tab_current = None;
                     }
-                    Hit::EditorArea => {
+                    Hit::EditorArea | Hit::PreviewArea => {
                         self.state.focus = Focus::Editor;
                         self.tab_current = None;
                     }
@@ -6061,13 +6243,57 @@ impl App {
                         self.activate(current, window);
                     }
                     hit => {
+                        // A banner/Repair/empty-state button removes
+                        // itself when it fires; the ring must not be
+                        // left pointing at whatever takes its place.
+                        let self_removing = matches!(
+                            hit,
+                            Hit::BannerButton(..) | Hit::Repair(..) | Hit::EmptyAction
+                        );
                         self.activate(hit, window);
                         // Menus and dialogs take the keyboard now.
-                        if self.state.menu.is_some() || self.state.dialog.is_some() {
+                        if self_removing || self.state.menu.is_some() || self.state.dialog.is_some()
+                        {
                             self.tab_current = None;
                         }
                     }
                 }
+                self.ask_frame();
+                true
+            }
+            // Shift+F10 / the Menu key: the context menu of the
+            // stop the ring is on — a folder's Rename/Delete menu
+            // was right-click only before this.
+            0x5D | 0x79 if vk == 0x5D || key_down_now(VK_SHIFT.0 as i32) => {
+                let anchor = self
+                    .hits
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(_, hit)| hit == &current)
+                    .map(|(rect, _)| Point::new(rect.left() + 8.0, rect.bottom()));
+                match current {
+                    Hit::ScopeFolder(name) => {
+                        if let Some(at) = anchor {
+                            self.mouse = at;
+                        }
+                        self.open_folder_menu(name);
+                    }
+                    Hit::NoteCard(folder, name) => {
+                        self.actions().select(folder.clone(), name.clone(), false);
+                        if let Some(at) = anchor {
+                            self.mouse = at;
+                        }
+                        let trash = self.state.scope == Scope::Trash;
+                        self.open_note_menu(folder, name, trash);
+                    }
+                    _ => return false,
+                }
+                if let Some(menu) = &mut self.state.menu {
+                    menu.keyboard = true;
+                    menu.active = Some(first_menu_index(menu));
+                }
+                self.tab_current = None;
                 self.ask_frame();
                 true
             }
@@ -6291,6 +6517,10 @@ impl App {
                     self.state.search.clear();
                     self.state.search_applied.clear();
                     self.state.search_edit = crate::ui::core::FieldEdit::default();
+                } else if self.state.focus == Focus::Search {
+                    // Search already clear: Esc leaves the field
+                    // for the list instead of doing nothing.
+                    self.state.focus = Focus::List;
                 } else if self.state.focus == Focus::Editor {
                     self.state.focus = Focus::List;
                 }
@@ -6333,6 +6563,9 @@ impl App {
                 }
             }
             _ => match self.state.focus {
+                Focus::Editor if self.state.settings.view_mode == "preview" => {
+                    self.preview_key(vk, shift)
+                }
                 Focus::Editor => self.editor_key(vk, ctrl, shift, alt),
                 Focus::Search => self.search_key(vk, ctrl, shift),
                 Focus::Find => self.find_key(vk, ctrl, shift),
@@ -6673,6 +6906,51 @@ impl App {
         true
     }
 
+    /// Keys on a focused dialog button (not the text field):
+    /// Space presses it, arrows/Home/End move between controls.
+    /// Without this, Tabbing to Cancel in a rename dialog and
+    /// pressing Space or Left edited the name invisibly instead.
+    /// True when the key was taken.
+    fn dlg_button_key(&mut self, vk: u32) -> bool {
+        let Some(act) = self
+            .dlg_focus
+            .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
+        else {
+            return false;
+        };
+        if act == DlgAct::Field {
+            return false;
+        }
+        match vk {
+            0x20 => self.dialog_action(act),
+            0x25 | 0x26 => self.cycle_dlg_focus(-1),
+            0x27 | 0x28 => self.cycle_dlg_focus(1),
+            0x24 => {
+                self.dlg_focus_visible.keyboard();
+                if !self.dlg_acts.is_empty() {
+                    self.dlg_focus = Some(0);
+                    self.reveal_focused_act();
+                }
+            }
+            0x23 => {
+                self.dlg_focus_visible.keyboard();
+                if !self.dlg_acts.is_empty() {
+                    self.dlg_focus = Some(self.dlg_acts.len() - 1);
+                    self.reveal_focused_act();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Is a dialog button (not its text field) keyboard-focused?
+    fn dlg_button_focused(&self) -> bool {
+        self.dlg_focus
+            .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
+            .is_some_and(|act| act != DlgAct::Field)
+    }
+
     fn dialog_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match self.state.dialog.clone() {
             Some(Dialog::QuickSwitcher { query, active }) => match vk {
@@ -6728,20 +7006,9 @@ impl App {
                     }
                     return true;
                 }
-                0x20 if confirm.input.is_none() => {
-                    // Space presses the focused button; with a text
-                    // field it types a space instead (char_input).
-                    if let Some(act) = self
-                        .dlg_focus
-                        .and_then(|i| self.dlg_acts.get(i).map(|hit| hit.act))
-                    {
-                        if act != DlgAct::Field {
-                            self.dialog_action(act);
-                        }
-                    }
-                }
+                _ if self.dlg_button_key(vk) => {}
                 _ => {
-                    if confirm.input.is_none() {
+                    if confirm.input.is_none() || self.dlg_button_focused() {
                         return false;
                     }
                     let mut text = confirm.input.clone().unwrap_or_default();
@@ -6772,7 +7039,11 @@ impl App {
                     }
                     return true;
                 }
+                _ if self.dlg_button_key(vk) => {}
                 _ => {
+                    if self.dlg_button_focused() {
+                        return false;
+                    }
                     let mut text = std::mem::take(&mut self.state.folder_name);
                     let mut edit = self.state.folder_edit;
                     let handled = Self::field_key(&mut text, &mut edit, vk, ctrl, shift);
@@ -6847,8 +7118,8 @@ impl App {
                 self.state.focus = Focus::Editor;
                 true
             }
-            0x79 if shift => {
-                // Shift+F10 menu
+            0x5D | 0x79 if vk == 0x5D || shift => {
+                // Shift+F10 / Menu key: the note's menu
                 if let Some((folder, name)) = self.state.selected.clone() {
                     let trash = self.state.scope == Scope::Trash;
                     self.mouse = Point::new(160.0, 200.0);
@@ -6942,6 +7213,12 @@ impl App {
 
     fn replace_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
+            // Ctrl+Enter replaces all: the Replace All button's
+            // keyboard path (Enter alone replaces one).
+            0x0D if ctrl => {
+                self.replace_all();
+                true
+            }
             0x0D => {
                 self.replace_one();
                 true
@@ -7037,7 +7314,9 @@ impl App {
                 self.state.dialog = Some(Dialog::QuickSwitcher { query, active: 0 });
             }
             Some(Dialog::Confirm(confirm)) => {
-                if let Some(input) = &confirm.input {
+                if self.dlg_button_focused() {
+                    // Focus is on a button: letters do not edit.
+                } else if let Some(input) = &confirm.input {
                     let mut text = input.clone();
                     let mut edit = self.state.confirm_edit;
                     edit.insert(&mut text, &ch.to_string());
@@ -7048,6 +7327,10 @@ impl App {
                 }
             }
             Some(Dialog::FolderForm { .. }) => {
+                if self.dlg_button_focused() {
+                    self.ask_frame();
+                    return;
+                }
                 let mut text = std::mem::take(&mut self.state.folder_name);
                 let mut edit = self.state.folder_edit;
                 edit.insert(&mut text, &ch.to_string());
@@ -7056,7 +7339,11 @@ impl App {
             }
             Some(_) => {}
             None => match self.state.focus {
-                Focus::Editor => self.insert_text(&ch.to_string()),
+                // Preview is for reading: typed characters must
+                // not edit a note the user cannot see.
+                Focus::Editor if self.state.settings.view_mode != "preview" => {
+                    self.insert_text(&ch.to_string())
+                }
                 Focus::Search => {
                     let mut text = std::mem::take(&mut self.state.search);
                     let mut edit = self.state.search_edit;
@@ -7129,6 +7416,35 @@ fn next_menu_index(menu: &Menu, step: i32) -> usize {
 }
 
 impl App {
+    /// A key while reading the preview: the standard reading
+    /// keys scroll it (arrows, Page Up/Down, Space, Home/End).
+    /// Editing keys do nothing here — the toolbar is already
+    /// disabled in preview, and the keyboard must match it
+    /// instead of editing text nobody can see. Global bindings
+    /// (Ctrl+E back to editing, Ctrl+N, …) are handled earlier.
+    fn preview_key(&mut self, vk: u32, shift: bool) -> bool {
+        let page = (self.cache.preview_rect.height * 0.9).max(0.0);
+        let line = crate::model::caret::line_height(
+            self.state.settings.editor_font_size as f32 * self.zoom(),
+        ) * 3.0;
+        let max = (self.cache.preview_total - self.cache.preview_rect.height).max(0.0);
+        let delta = match vk {
+            0x28 => line,              // Down
+            0x26 => -line,             // Up
+            0x22 => page,              // PageDown
+            0x21 => -page,             // PageUp
+            0x20 if shift => -page,    // Shift+Space
+            0x20 => page,              // Space
+            0x24 => f32::NEG_INFINITY, // Home
+            0x23 => f32::INFINITY,     // End
+            _ => return false,
+        };
+        if let Some(session) = self.state.session() {
+            session.preview_scroll = (session.preview_scroll + delta).clamp(0.0, max);
+        }
+        true
+    }
+
     /// A key in the editor. Whatever it did, the caret stays in view.
     fn editor_key(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
         let mark = |app: &mut App| {
@@ -7581,6 +7897,51 @@ mod drag_tests {
     use super::*;
 
     #[test]
+    fn toast_stays_long_enough_to_read() {
+        // Short confirmations keep the glance-length floor.
+        assert_eq!(toast_ms("Saved", false), 2600);
+        assert_eq!(toast_ms("Moved to Trash", true), 6000);
+        // A long failure sentence gets reading time, capped.
+        let long = "Backup failed — ".repeat(6);
+        assert!(toast_ms(&long, false) > 6000);
+        assert_eq!(toast_ms(&"x".repeat(1000), false), 12000);
+        // Monotonic in length.
+        assert!(toast_ms(&"x".repeat(80), false) > toast_ms(&"x".repeat(40), false));
+    }
+
+    #[test]
+    fn banner_and_repair_buttons_are_individual_tab_stops() {
+        let r = Rect::new(0.0, 0.0, 40.0, 28.0);
+        let hits = vec![
+            (r, Hit::EditorArea),
+            (r, Hit::BannerButton(0, 1)),
+            (r, Hit::BannerButton(0, 0)),
+            (r, Hit::Repair("".into(), "a.md".into())),
+            (r, Hit::NoteCard("".into(), "a.md".into())),
+            (r, Hit::NoteCard("".into(), "b.md".into())),
+            (r, Hit::Tag("work".into())),
+            (r, Hit::EmptyAction),
+        ];
+        let selected = (String::new(), "b.md".to_string());
+        let stops = tab_stops_of(&hits, Some(&selected), "edit", &Scope::All);
+        let order: Vec<&Hit> = stops.iter().map(|(_, hit)| hit).collect();
+        // List group collapses to the selected card; Repair and
+        // both banner buttons keep their own stops in draw order,
+        // all before the editor. Tag chips are not stops (the
+        // search field's tag: query is their keyboard path).
+        assert_eq!(
+            order,
+            vec![
+                &Hit::NoteCard("".into(), "b.md".into()),
+                &Hit::Repair("".into(), "a.md".into()),
+                &Hit::BannerButton(0, 1),
+                &Hit::BannerButton(0, 0),
+                &Hit::EditorArea,
+            ]
+        );
+    }
+
+    #[test]
     fn slider_press_move_release_outside_clamps_to_the_ends() {
         // Zoom slider track as the dialog reports it: act rect = track.
         let track = Rect::new(100.0, 50.0, 300.0, 32.0);
@@ -7896,7 +8257,10 @@ mod drag_tests {
                 title: "T".into(),
                 message: "M".into(),
                 danger,
-                action: ConfirmAction::DraftConflict,
+                action: ConfirmAction::DraftConflict {
+                    folder: String::new(),
+                    file_name: String::new(),
+                },
                 input,
             })
         };

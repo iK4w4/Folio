@@ -62,6 +62,12 @@ pub const PALETTE_IDS: [&str; 17] = [
 /// the same name spelled with different normalisation or case is
 /// the same note, the way the filesystem sees it.
 pub fn name_identity(file_name: &str) -> String {
+    // ASCII is already composed, lowercases bytewise, and holds
+    // neither sigma nor long s: one allocation instead of four.
+    // The scan keys every name in the library through here.
+    if file_name.is_ascii() {
+        return file_name.to_ascii_lowercase();
+    }
     // NTFS upcases before comparing: final sigma and long s fold
     // onto sigma and s there, so they are the same name here too.
     props::to_lowercase(&props::compose_nfc(file_name))
@@ -254,28 +260,49 @@ pub fn stem_fitting(stem: &str, suffix: &str) -> String {
 /// cut to 36 characters. Dots become separators so a generated
 /// name never contains `..`.
 pub fn slug(content: &str) -> String {
-    let first_line = content
+    // Streamed and stopped at 36 characters: the first line of
+    // a crafted note can be megabytes, and cleaning and joining
+    // all of it to keep 36 characters was pure waste on save.
+    let Some(first_line) = content
         .lines()
         .map(|line| line.trim())
         .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let clean: String = first_line
-        .chars()
-        .map(|c| {
-            if c == '.'
-                || c == '\u{feff}'
-                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || c.is_control()
-                || is_spoofing_char(c)
-            {
-                ' '
-            } else {
-                c
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut pending_dash = false;
+    for c in first_line.chars() {
+        if out_chars >= 36 {
+            break;
+        }
+        let c = if c == '.'
+            || c == '\u{feff}'
+            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || c.is_control()
+            || is_spoofing_char(c)
+        {
+            ' '
+        } else {
+            c
+        };
+        if c.is_whitespace() {
+            pending_dash = !out.is_empty();
+            continue;
+        }
+        if pending_dash {
+            out.push('-');
+            out_chars += 1;
+            pending_dash = false;
+            if out_chars >= 36 {
+                break;
             }
-        })
-        .collect();
-    let words: Vec<&str> = clean.split_whitespace().collect();
-    words.join("-").chars().take(36).collect()
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+    out
 }
 
 /// A fresh note file name for this content at this moment:
@@ -355,19 +382,29 @@ pub fn created_moment_from_name(file_name: &str) -> Option<Moment> {
 /// name is prefixed, and the result fits the cap.
 pub fn sanitize_bare_md_name(name: &str) -> String {
     let stem = md_stem(name);
-    let cleaned: String = stem
-        .chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || c.is_control()
-                || is_spoofing_char(c)
-            {
-                '-'
-            } else {
-                c
-            }
-        })
-        .collect();
+    // Only the first stretch can survive the 200-byte cap, so a
+    // crafted megabyte stem (a backup header name) is not
+    // cleaned whole. Leading dots/spaces are skipped as the
+    // trim would, and the collected stretch is trimmed again
+    // below, so trailing dots past the cap cannot change it.
+    let mut cleaned = String::new();
+    for c in stem.chars() {
+        let c = if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || c.is_control()
+            || is_spoofing_char(c)
+        {
+            '-'
+        } else {
+            c
+        };
+        if cleaned.is_empty() && (c == '.' || c == ' ') {
+            continue;
+        }
+        cleaned.push(c);
+        if cleaned.len() >= 320 {
+            break;
+        }
+    }
     let mut cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
     if cleaned.is_empty() {
         cleaned = "note".to_string();
@@ -544,5 +581,43 @@ mod identity_tests {
         assert_eq!(name_identity("ΟΣ.md"), name_identity("οσ.md"));
         assert_eq!(name_identity("ΟΣ.md"), name_identity("ος.md"));
         assert_eq!(name_identity("ſ.md"), name_identity("s.md"));
+    }
+}
+
+#[cfg(test)]
+mod hostile_name_tests {
+    use super::*;
+
+    #[test]
+    fn traversal_and_reserved_names_never_survive_sanitising() {
+        for raw in [
+            "../../evil.md",
+            "..\\..\\evil.md",
+            "CON.md",
+            "aux.txt.md",
+            "nul .md",
+            "com1.md",
+            "...md",
+            "a/b/c.md",
+            "\u{202e}evil.md",
+        ] {
+            let name = sanitize_bare_md_name(raw);
+            assert!(is_safe_bare_md_name(&name), "{raw:?} -> {name:?}");
+            assert!(!name.contains('/') && !name.contains('\\'));
+        }
+        assert!(!clean_folder_name("../../etc").unwrap().contains('/'));
+        assert_eq!(clean_folder_name(".."), None);
+        assert_eq!(clean_folder_name("CON"), None);
+    }
+
+    #[test]
+    fn slug_and_sanitise_stop_at_the_cap() {
+        let made = slug(&"word ".repeat(100_000));
+        assert_eq!(made.chars().count(), 36);
+        assert_eq!(slug("..."), "");
+        let name = sanitize_bare_md_name(&format!("{}.md", "a".repeat(100_000)));
+        assert!(is_safe_bare_md_name(&name));
+        let name = sanitize_bare_md_name(&format!("{}.md", ".".repeat(100_000)));
+        assert_eq!(name, "note.md");
     }
 }

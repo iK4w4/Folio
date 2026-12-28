@@ -389,7 +389,7 @@ pub fn draw_editor(
             draw,
             cache,
             &tags,
-            Rect::new(left, y, width, draw.z(22.0)),
+            Rect::new(left, y, width, draw.z(24.0)),
             hits,
         );
         y += tags_h;

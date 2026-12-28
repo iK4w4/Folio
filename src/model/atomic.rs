@@ -309,6 +309,53 @@ impl Staged {
         Ok(())
     }
 
+    /// Commit only onto a free name: a file that appeared at the
+    /// target since the caller checked (planted, synced in, or
+    /// written by another program in the gap) is never replaced.
+    /// The publish is a hard link of the staged temp onto the
+    /// target name, which the filesystem refuses atomically when
+    /// the name is taken, then the temp name is dropped. A
+    /// filesystem without hard links (a FAT USB stick) falls back
+    /// to check-then-rename, which keeps the old behaviour there
+    /// rather than failing every create.
+    pub(crate) fn commit_new(mut self) -> Result<()> {
+        let linked = fs::hard_link(
+            crate::model::paths::verbatim(&self.temp),
+            crate::model::paths::verbatim(&self.target),
+        );
+        match linked {
+            Ok(()) => {
+                self.committed = true;
+                let _ = fs::remove_file(&self.temp);
+                sync_parent_dir(&self.target);
+                Ok(())
+            }
+            Err(cause) if is_already_exists(&cause) => Err(Error::new(
+                Kind::NameExists,
+                "A file with that name already exists.",
+            )
+            .with_path(&self.target)),
+            Err(_) if self.target.symlink_metadata().is_ok() => Err(Error::new(
+                Kind::NameExists,
+                "A file with that name already exists.",
+            )
+            .with_path(&self.target)),
+            Err(_) => {
+                // No hard links here: rename onto the still-free
+                // name, as a plain write would.
+                rename_with_retry_budget(&self.temp, &self.target, self.budget_ms).map_err(
+                    |cause| {
+                        Error::caused(Kind::Io, "cannot finish saving the file", cause)
+                            .with_path(&self.target)
+                    },
+                )?;
+                sync_parent_dir(&self.target);
+                self.committed = true;
+                Ok(())
+            }
+        }
+    }
+
     /// Commit and, when the target already exists, keep its exact
     /// bytes at `keep` before the target is touched: the verified
     /// copy lands at `keep` first, then the target is renamed over
@@ -434,6 +481,44 @@ fn write_and_close(path: &Path, mut file: File, bytes: &[u8]) -> Result<()> {
         .map_err(|cause| Error::caused(Kind::Io, "cannot write the file", cause).with_path(path))?;
     drop(file);
     Ok(())
+}
+
+/// Whether a link/rename failure means the name was taken.
+/// Windows reports a taken hard-link name as ERROR_FILE_EXISTS
+/// (80) or ERROR_ALREADY_EXISTS (183); both map to the same kind
+/// on current Rust, and the raw codes are checked too so a
+/// mapping change cannot turn a planted file into a fallback
+/// rename over it.
+fn is_already_exists(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(80 | 183))
+}
+
+/// Publish an already-staged temp file onto a free name only.
+/// The temp is consumed either way: on success it is renamed or
+/// linked away, on a taken name it is removed and the file that
+/// won the name is left exactly as it was.
+pub(crate) fn publish_new(temp: &Path, target: &Path, budget_ms: u64) -> Result<()> {
+    let staged = Staged {
+        temp: temp.to_path_buf(),
+        target: target.to_path_buf(),
+        budget_ms,
+        committed: false,
+    };
+    staged.commit_new()
+}
+
+/// Write `bytes` only when `path` is still a free name: the
+/// no-overwrite publish for create, import and restore, where
+/// the caller chose the name because nothing sat there and a
+/// file appearing in the gap must win, never be replaced.
+pub(crate) fn write_new_with_budget(path: &Path, bytes: &[u8], budget_ms: u64) -> Result<()> {
+    if path.symlink_metadata().is_ok() {
+        return Err(
+            Error::new(Kind::NameExists, "A file with that name already exists.").with_path(path),
+        );
+    }
+    stage(path, bytes, budget_ms)?.commit_new()
 }
 
 /// Replace `path` with `bytes` in one rename, after flushing.
@@ -641,6 +726,32 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["note.md"], "no temp file is left behind");
+    }
+
+    #[test]
+    fn a_no_replace_write_never_clobbers_a_planted_file() {
+        let scratch = Scratch::new("atomic-write-new");
+        let path = scratch.path().join("note.md");
+        write_new_with_budget(&path, b"first", RENAME_BUDGET_FULL_MS).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        // The planted-file race: the name was free when the
+        // caller checked, then something landed there. The
+        // second write must refuse and leave those bytes alone.
+        let err = write_new_with_budget(&path, b"second", RENAME_BUDGET_FULL_MS).unwrap_err();
+        assert_eq!(err.kind, Kind::NameExists);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        // A staged publish onto a name taken after staging too.
+        let other = scratch.path().join("other.md");
+        let staged = stage(&other, b"staged", RENAME_BUDGET_FULL_MS).unwrap();
+        fs::write(&other, b"planted").unwrap();
+        let err = staged.commit_new().unwrap_err();
+        assert_eq!(err.kind, Kind::NameExists);
+        assert_eq!(fs::read(&other).unwrap(), b"planted");
+        let names: Vec<String> = fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp file is left behind: {names:?}");
     }
 
     #[cfg(unix)]

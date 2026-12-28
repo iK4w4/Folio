@@ -278,6 +278,10 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
             // ordered item with the same indent, quote and delimiter.
             let mut expected = n + 2;
             let mut scan = cursor;
+            // Renumbering is collected and spliced once at the
+            // end: rebuilding the whole note per following item
+            // made Enter in a long ordered list quadratic.
+            let mut renumber: Vec<(usize, usize, u64)> = Vec::new();
             while let Some(nl) = new[scan..].find('\n').map(|i| scan + i) {
                 let next_start = nl + 1;
                 let next_end = new[next_start..]
@@ -324,15 +328,20 @@ pub fn enter(text: &str, start: usize, end: usize) -> Option<Edit> {
                     }
                     break;
                 }
-                let num_start = next_start + digits_start;
-                let num_text = expected.to_string();
-                new = format!(
-                    "{}{num_text}{}",
-                    &new[..num_start],
-                    &new[num_start + digits..]
-                );
+                renumber.push((next_start + digits_start, digits, expected));
                 expected += 1;
-                scan = next_start + (next_end - next_start) + num_text.len() - digits;
+                scan = next_end;
+            }
+            if !renumber.is_empty() {
+                let mut spliced = String::with_capacity(new.len() + renumber.len() * 2);
+                let mut at = 0;
+                for (num_start, digits, number) in renumber {
+                    spliced.push_str(&new[at..num_start]);
+                    spliced.push_str(&number.to_string());
+                    at = num_start + digits;
+                }
+                spliced.push_str(&new[at..]);
+                new = spliced;
             }
         }
         return Some(edit_between(text, &new, cursor));
@@ -607,5 +616,27 @@ mod extra_tests {
         // LF notes are unchanged.
         let (out, _) = entered("- one\n- two\n", 5);
         assert_eq!(out, "- one\n- \n- two\n");
+    }
+}
+
+#[cfg(test)]
+mod long_list_tests {
+    use super::*;
+
+    #[test]
+    fn renumbering_a_long_list_stays_exact() {
+        let text: String = (1..=2_000).map(|i| format!("{i}. item\n")).collect();
+        let edit = enter(&text, 7, 7).unwrap();
+        let out = edit.apply(&text);
+        assert!(
+            out.starts_with("1. item\n2. \n3. item\n4. item\n"),
+            "{}",
+            &out[..60]
+        );
+        assert!(out.ends_with("2001. item\n"));
+        // A loose list still renumbers across the blank line.
+        let text = "1. a\n\n2. b\n";
+        let edit = enter(text, 4, 4).unwrap();
+        assert_eq!(edit.apply(text), "1. a\n2. \n\n3. b\n");
     }
 }

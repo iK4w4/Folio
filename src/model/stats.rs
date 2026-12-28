@@ -32,6 +32,25 @@ fn is_cjk_word_char(c: char) -> bool {
     )
 }
 
+/// ASCII byte classes for [`count_words_chars`]: bit 0 set for
+/// alphanumeric, bit 1 for whitespace (`u8::is_ascii_whitespace`:
+/// space, tab, newline, form feed, carriage return).
+const ASCII_CLASS: [u8; 128] = {
+    let mut table = [0u8; 128];
+    let mut b = 0usize;
+    while b < 128 {
+        let byte = b as u8;
+        if byte.is_ascii_alphanumeric() {
+            table[b] |= 1;
+        }
+        if byte.is_ascii_whitespace() {
+            table[b] |= 2;
+        }
+        b += 1;
+    }
+    table
+};
+
 fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
@@ -55,10 +74,13 @@ fn count_words_chars(text: &str) -> (usize, usize) {
         if b < 0x80 {
             i += 1;
             chars += 1;
-            if !b.is_ascii_whitespace() {
+            // One table lookup instead of two range tests a byte:
+            // bit 0 = alphanumeric, bit 1 = whitespace.
+            let class = ASCII_CLASS[b as usize];
+            if class & 2 == 0 {
                 any_non_ws = true;
             }
-            if b.is_ascii_alphanumeric() {
+            if class & 1 != 0 {
                 if !in_run {
                     words += 1;
                     in_run = true;

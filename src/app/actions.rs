@@ -747,8 +747,8 @@ impl<'a> Actions<'a> {
 
     /// True only when the note was actually destroyed: the
     /// caller gates its "Deleted forever" toast on it.
-    pub fn delete_forever(&mut self, name: &str) -> bool {
-        match self.store.delete_permanent(name) {
+    pub fn delete_forever(&mut self, name: &str, content_hash: &str) -> bool {
+        match self.store.delete_permanent_pinned(name, Some(content_hash)) {
             Ok(true) => {
                 self.state.trash.retain(|n| n.file_name != name);
                 self.state.notes_changed();
@@ -759,6 +759,14 @@ impl<'a> Actions<'a> {
                 self.already_gone();
                 false
             }
+            Err(error) if error.kind == Kind::Conflict => {
+                // The note changed under the dialog: refresh to
+                // the truth and say nothing was deleted.
+                self.refresh();
+                self.state
+                    .toast("That note in Trash changed — nothing was deleted");
+                false
+            }
             Err(error) => {
                 self.notice("Delete Failed", &error);
                 false
@@ -766,14 +774,19 @@ impl<'a> Actions<'a> {
         }
     }
 
-    pub fn empty_trash(&mut self) {
-        match self.store.empty_trash() {
+    /// Empty only the notes the confirmation named. True when
+    /// Trash is now empty; a note that arrived after the dialog
+    /// survives and the caller says so instead of "emptied".
+    pub fn empty_trash(&mut self, file_names: &[String]) -> bool {
+        match self.store.empty_trash_pinned(Some(file_names)) {
             Ok(_) => {
-                self.state.trash.clear();
-                self.state.notes_changed();
-                self.ensure_selection();
+                self.refresh();
+                self.state.trash.is_empty()
             }
-            Err(error) => self.notice("Empty Trash Failed", &error),
+            Err(error) => {
+                self.notice("Empty Trash Failed", &error);
+                false
+            }
         }
     }
 
@@ -953,8 +966,8 @@ impl<'a> Actions<'a> {
 
     /// True only when the folder was actually deleted: the
     /// caller gates its "Folder deleted" toast on it.
-    pub fn delete_folder(&mut self, name: &str) -> bool {
-        match self.store.delete_folder(name) {
+    pub fn delete_folder(&mut self, name: &str, note_names: &[String]) -> bool {
+        match self.store.delete_folder_pinned(name, Some(note_names)) {
             Ok(true) => {
                 if self.state.scope == Scope::Folder(name.to_string()) {
                     self.state.scope = Scope::All;
@@ -978,11 +991,50 @@ impl<'a> Actions<'a> {
                 self.already_gone();
                 false
             }
+            Err(error) if error.kind == Kind::Conflict => {
+                self.refresh();
+                self.state
+                    .toast("That folder's notes changed — nothing was deleted");
+                false
+            }
             Err(error) => {
                 self.notice("Delete Failed", &error);
                 false
             }
         }
+    }
+
+    /// Park every dirty session's text as a draft, for the
+    /// close path: returns the titles whose text could be
+    /// neither saved (the caller flushed first) nor parked, so
+    /// closing would lose them. A corrupt drafts registry still
+    /// parks the body (adopted on next launch), so that error
+    /// alone does not put text at risk.
+    pub fn park_dirty_sessions(&mut self) -> Vec<String> {
+        let dirty: Vec<(String, String, String, String)> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.dirty())
+            .filter_map(|(key, session)| {
+                let (folder, name) = key.split_once('\n')?;
+                Some((
+                    folder.to_string(),
+                    name.to_string(),
+                    session.buffer.text().to_string(),
+                    session.base_hash.clone(),
+                ))
+            })
+            .collect();
+        let mut at_risk = Vec::new();
+        for (folder, name, text, base) in dirty {
+            match self.store.save_draft(&folder, &name, &text, &base) {
+                Ok(_) => {}
+                Err(error) if error.kind == Kind::Corrupt => {}
+                Err(_) => at_risk.push(display::title(&text)),
+            }
+        }
+        at_risk
     }
 
     /// Adopt text that arrived from disk (watcher, reload, restore) into the
@@ -1295,7 +1347,7 @@ mod tests {
             state: &mut state,
             store: &store,
         };
-        assert!(!actions.delete_forever("ghost.md"));
+        assert!(!actions.delete_forever("ghost.md", ""));
         assert_eq!(toast_text(&state), "Already gone — refreshed");
         assert!(state.trash.is_empty());
     }
@@ -1340,7 +1392,7 @@ mod tests {
             state: &mut state,
             store: &store,
         };
-        assert!(!actions.delete_folder("Ghost"));
+        assert!(!actions.delete_folder("Ghost", &[]));
         assert_eq!(toast_text(&state), "Already gone — refreshed");
         assert_eq!(state.scope, Scope::Folder("Ghost".to_string()));
         assert!(state.sessions.contains_key("Ghost\nghost.md"));

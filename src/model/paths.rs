@@ -61,19 +61,38 @@ pub fn owner_matches_data_folder(
         || same_folder(&data_folder(owner_exe_folder, documents), wanted_data)
 }
 
+/// The folder itself, with every alias spelling resolved: a
+/// junction, a symlink, an 8.3 short name or a substituted drive
+/// naming the data folder canonicalises to the one real folder,
+/// so two launches through different spellings claim the same
+/// single instance instead of opening the same library twice.
+/// A folder that cannot be canonicalised (not created yet, a
+/// share that will not answer) keeps its given spelling.
+pub fn canonical_folder(folder: &Path) -> PathBuf {
+    std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
+}
+
 /// Folder equality as Windows sees it: case, separator spelling, a
 /// trailing separator and the `\\?\` prefix do not make two
-/// folders.
+/// folders, and neither do alias spellings (junction, symlink,
+/// 8.3) of one real folder when both sides exist to resolve.
 fn same_folder(a: &Path, b: &Path) -> bool {
-    fn normal(folder: &Path) -> String {
-        let text = folder
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        text.trim_end_matches('\\').to_string()
+    if let (Ok(a_real), Ok(b_real)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        // Canonical forms still differ in case and prefix
+        // spelling across spellings of one folder; compare them
+        // with the same normalisation as the raw paths.
+        return normal_folder(&a_real) == normal_folder(&b_real);
     }
-    normal(a) == normal(b)
+    normal_folder(a) == normal_folder(b)
+}
+
+fn normal_folder(folder: &Path) -> String {
+    let text = folder
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_string()
 }
 
 /// Where the data lives for an exe in `exe_folder`: beside the exe,
@@ -248,11 +267,21 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) 
         drop(input);
         // The destination may have appeared while copying (the
         // other racing launch); what is there wins, as always.
+        // The publish is no-replace, so a destination appearing
+        // even after this check is kept, never overwritten.
         if to.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&temp);
             return Ok(());
         }
-        std::fs::rename(&temp, verbatim(to))
+        match crate::model::atomic::publish_new(
+            &temp,
+            to,
+            crate::model::atomic::RENAME_BUDGET_FULL_MS,
+        ) {
+            Ok(()) => Ok(()),
+            Err(cause) if cause.kind == crate::error::Kind::NameExists => Ok(()),
+            Err(cause) => Err(std::io::Error::other(cause.message)),
+        }
     })();
     match landed {
         Ok(()) => {
@@ -428,6 +457,28 @@ mod tests {
         assert_eq!(migrate_data(&to, &to), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_spelling_is_the_same_folder() {
+        // A link naming the data folder (a junction or symlink
+        // on Windows, an 8.3 name likewise) must resolve to the
+        // one real folder, or two launches through the two
+        // spellings would open the same library twice.
+        let base = std::env::temp_dir().join(format!("folio-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(canonical_folder(&alias), canonical_folder(&real));
+        assert!(same_folder(&alias, &real));
+        assert!(owner_matches_data_folder(&alias, &real, None));
+        // A folder that does not exist keeps its spelling.
+        let missing = base.join("missing");
+        assert_eq!(canonical_folder(&missing), missing);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_winget_window_is_matched_by_its_data_folder() {
         let documents = Path::new(r"C:\Users\a\Documents");

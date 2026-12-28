@@ -491,3 +491,29 @@ mod tests {
         assert_eq!(parse(&value.to_string_compact()), Some(value));
     }
 }
+
+#[cfg(test)]
+mod hostile_json_tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_and_huge_numbers_are_bounded() {
+        let deep = "[".repeat(100_000) + &"]".repeat(100_000);
+        assert_eq!(parse(&deep), None);
+        let deep_object = "{\"a\":".repeat(50_000) + "1" + &"}".repeat(50_000);
+        assert_eq!(parse(&deep_object), None);
+        // A number past f64 range reads as infinity, never a
+        // whole number, and writes back as null.
+        let value = parse("1e999").unwrap();
+        assert_eq!(value.as_i64(), None);
+        assert_eq!(value.to_string_compact(), "null");
+        assert_eq!(parse(&"9".repeat(100_000)).unwrap().as_i64(), None);
+        // Duplicate keys: the last wins for `get`.
+        let value = parse("{\"a\":1,\"a\":2}").unwrap();
+        assert_eq!(value.get("a").unwrap().as_i64(), Some(2));
+        // Control characters and lone surrogates are refused.
+        assert_eq!(parse("\"\u{1}\""), None);
+        assert_eq!(parse("\"\\ud800\""), None);
+        assert_eq!(parse("\"\\udc00\""), None);
+    }
+}

@@ -94,6 +94,9 @@ impl Store {
         atomic::rename_with_retry_locked(path, &dest).map_err(|cause| {
             Error::caused(Kind::Io, "cannot move the note to Trash", cause).with_path(path)
         })?;
+        // Baseline the trashed copy for the watcher: its arrival
+        // in Trash is Folio's own doing, not an outside change.
+        self.note_written(&dest, &read_note_file(&dest).content);
         let mut entries = self.read_trash_entries();
         // Drop only a stale entry for this name: when there was a
         // collision, the earlier trashed file's entry must survive.
@@ -113,17 +116,23 @@ impl Store {
             },
         });
         if let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries) {
-            if let Err(rollback) = atomic::rename_with_retry_locked(&dest, path) {
-                // Neither the file nor its record moved back: the
-                // note sits in Trash without a folder record.
-                // Said in the log, where it is at least findable.
-                self.log_line(&format!(
+            match atomic::rename_with_retry_locked(&dest, path) {
+                Ok(()) => {
+                    self.note_removed(&dest);
+                    self.note_written(path, &read_note_file(path).content);
+                }
+                Err(rollback) => {
+                    // Neither the file nor its record moved back: the
+                    // note sits in Trash without a folder record.
+                    // Said in the log, where it is at least findable.
+                    self.log_line(&format!(
                     "the note could not be moved back out of Trash ({}) after its Trash record failed ({}); it is in {} under the name {}",
                     rollback,
                     cause.message,
                     trash_dir.display(),
                     dest.file_name().unwrap_or_default().to_string_lossy()
                 ));
+                }
             }
             return Err(cause);
         }
@@ -248,6 +257,7 @@ impl Store {
             Error::caused(Kind::Io, "cannot restore the note", cause).with_path(&src)
         })?;
         self.note_written(&dest, &read_note_file(&dest).content);
+        self.note_removed(&src);
         if restore_name != file_name {
             self.transfer_pin(&folder, file_name, &folder, &restore_name);
             self.retag_draft(&folder, file_name, &folder, &restore_name);
@@ -266,9 +276,16 @@ impl Store {
         Ok(true)
     }
 
-    /// Destroy one trashed note for good. Its pin, history and
-    /// drafts go too, unless a live note carries the same name.
-    pub fn delete_permanent(&self, file_name: &str) -> Result<bool> {
+    /// Destroy one trashed note for good, only while it still
+    /// holds the content the confirmation named (`expected_hash`
+    /// from the dialog's opening): a different note that took
+    /// the name in between is a conflict, never destroyed on a
+    /// confirmation given for another note.
+    pub fn delete_permanent_pinned(
+        &self,
+        file_name: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<bool> {
         self.check_top_dirs()?;
         if !is_safe_bare_md_name(file_name) {
             return Err(Error::new(Kind::InvalidName, "Invalid note file name"));
@@ -276,9 +293,22 @@ impl Store {
         let _guard = self.lock_registry();
         let path = self.trash_dir().join(file_name);
         if path.is_file() && !is_symlink_path(&path) {
+            // An empty hash is no pin: a note too large or
+            // unreadable to hash at the dialog must still be
+            // deletable forever by name.
+            if let Some(expected) = expected_hash.filter(|hash| !hash.is_empty()) {
+                let read = read_note_file(&path);
+                if read.load_error.is_some() || fnv1a_hex(read.content.as_bytes()) != expected {
+                    return Err(Error::new(
+                        Kind::Conflict,
+                        "That note in Trash changed since you were asked. Nothing was deleted.",
+                    ));
+                }
+            }
             remove_file_force(&path).map_err(|cause| {
                 Error::caused(Kind::Io, "cannot delete the note", cause).with_path(&path)
             })?;
+            self.note_removed(&path);
             let mut entries = self.read_trash_entries();
             entries.retain(|entry| entry.file_name != file_name);
             let _ = registries::write_trash(&self.trash_registry_path(), &entries);
@@ -297,6 +327,14 @@ impl Store {
     /// Destroy every trashed note. Returns how many went; files
     /// that could not be deleted are reported after the rest.
     pub fn empty_trash(&self) -> Result<usize> {
+        self.empty_trash_pinned(None)
+    }
+
+    /// Destroy the trashed notes a confirmation named, and only
+    /// those: a note that arrived in Trash after the dialog
+    /// opened was never confirmed and survives. `None` empties
+    /// the whole Trash (the unconfirmed callers).
+    pub fn empty_trash_pinned(&self, only: Option<&[String]>) -> Result<usize> {
         self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let dir = self.trash_dir();
@@ -309,6 +347,15 @@ impl Store {
                     continue;
                 }
                 if path.is_file() && has_md_extension(&path) {
+                    let named = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            only.is_none_or(|names| names.iter().any(|n| n == name))
+                        });
+                    if !named {
+                        continue;
+                    }
                     if remove_file_force(&path).is_ok() {
                         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                             emptied.push(name.to_string());
@@ -336,6 +383,9 @@ impl Store {
                 .filter(|entry| self.trash_dir().join(&entry.file_name).is_file())
                 .collect();
             let _ = registries::write_trash(&self.trash_registry_path(), &survivors);
+        }
+        for name in &emptied {
+            self.note_removed(&dir.join(name));
         }
         let orphaned: Vec<String> = emptied
             .iter()
@@ -446,6 +496,43 @@ mod tests {
     }
 
     #[test]
+    fn pinned_destroy_only_takes_what_was_confirmed() {
+        let scratch = Scratch::new("trash-pinned");
+        let store = Store::for_test(scratch.path());
+        let dir = store.trash_dir();
+        fs::write(dir.join("asked.md"), "the asked note").unwrap();
+        fs::write(dir.join("later.md"), "arrived after the dialog").unwrap();
+        // Emptying only the confirmed names leaves the later
+        // arrival in Trash.
+        let gone = store
+            .empty_trash_pinned(Some(&["asked.md".to_string()]))
+            .unwrap();
+        assert_eq!(gone, 1);
+        assert!(!dir.join("asked.md").exists());
+        assert!(
+            dir.join("later.md").exists(),
+            "never confirmed, never destroyed"
+        );
+        // A name whose content changed since the confirmation
+        // is refused whole.
+        let hash = fnv1a_hex(b"arrived after the dialog");
+        fs::write(dir.join("later.md"), "a different note took the name").unwrap();
+        let err = store
+            .delete_permanent_pinned("later.md", Some(&hash))
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Conflict);
+        assert!(dir.join("later.md").exists());
+        // The matching hash destroys it.
+        let hash = fnv1a_hex(b"a different note took the name");
+        assert!(
+            store
+                .delete_permanent_pinned("later.md", Some(&hash))
+                .unwrap()
+        );
+        assert!(!dir.join("later.md").exists());
+    }
+
+    #[test]
     fn permanent_delete_does_not_tally_against_the_backup_guard() {
         let scratch = Scratch::new("trash-tally");
         let store = Store::for_test(scratch.path());
@@ -459,7 +546,11 @@ mod tests {
         assert_eq!(store.guard_deletions(), 0);
         // Destroying the trashed copy is not another departure
         // from the library.
-        assert!(store.delete_permanent(&drop.file_name).unwrap());
+        assert!(
+            store
+                .delete_permanent_pinned(&drop.file_name, None)
+                .unwrap()
+        );
         assert_eq!(store.guard_deletions(), 0);
         assert_eq!(store.guard_count_floor(), Some(1));
         let _ = keep;

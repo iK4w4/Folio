@@ -1,9 +1,11 @@
 //! Watching the notes folder: one thread, `ReadDirectoryChangesW`,
-//! recursive. It reports only "something changed" — which paths, and
-//! whether the change was Folio's own write, is the app's to work out
-//! from content hashes, debounced there. A report can also mean "the
-//! watch itself stumbled" (buffer overflow, folder replaced); the app
-//! rescans either way, which is the safe answer to both.
+//! recursive. It reports the relative paths that changed; whether
+//! a change was Folio's own write is the app's to work out from
+//! content hashes, debounced there, so an autosave burst need not
+//! rescan the whole library. A report can also mean "the watch
+//! itself stumbled" (buffer overflow, folder replaced): that is
+//! reported as unnamed, and the app rescans, which is the safe
+//! answer to both.
 //!
 //! The wake callback runs on the watcher thread. It must only signal —
 //! post a message, set a flag — never touch app state.
@@ -42,7 +44,10 @@ impl Watcher {
     /// folder cannot be opened, so the app knows watching never began;
     /// later trouble (the folder vanishing, being replaced) is reported
     /// through `wake` while the watch reopens it.
-    pub fn start(dir: &Path, wake: impl Fn() + Send + 'static) -> Result<Watcher> {
+    pub fn start(
+        dir: &Path,
+        wake: impl Fn(Vec<PathBuf>, bool) + Send + 'static,
+    ) -> Result<Watcher> {
         let handle = open_dir(dir).ok_or_else(|| {
             Error::at(
                 crate::error::Kind::Io,
@@ -154,7 +159,7 @@ fn open_dir(dir: &Path) -> Option<HANDLE> {
     }
 }
 
-fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
+fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn(Vec<PathBuf>, bool)) {
     let mut handle = Some(first);
     let mut outage_reported = false;
     let mut failures: u32 = 0;
@@ -166,7 +171,7 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
             // The folder is gone. Say so once per outage, then wait to
             // be stopped or for it to come back.
             if !outage_reported {
-                wake();
+                wake(Vec::new(), true);
                 outage_reported = true;
             }
             // SAFETY: waiting on our own stop event with a timeout.
@@ -213,7 +218,7 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
             };
             if issued.is_err() {
                 if failures == 0 {
-                    wake();
+                    wake(Vec::new(), true);
                 }
                 failures = failures.saturating_add(1);
                 break;
@@ -238,14 +243,24 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
             // SAFETY: the io event said this read is done.
             let collected = unsafe { GetOverlappedResult(current, &overlapped, &mut moved, false) };
             // Something changed, or the buffer overflowed, or the folder
-            // was replaced — all three mean "rescan". `moved == 0` on a
-            // success is the overflow case; the names are not read, by
-            // design (see the module note).
+            // was replaced. `moved == 0` on a success is the overflow
+            // case: the paths are unnamed and the app rescans. Named
+            // paths go up for the own-write filter; a buffer that
+            // does not parse whole is unnamed too, never guessed at.
             if collected.is_ok() {
                 failures = 0;
-                wake();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buffer.as_ptr() as *const u8,
+                        (moved as usize).min(buffer.len() * 4),
+                    )
+                };
+                match parse_notify_records(bytes) {
+                    Some(paths) if !paths.is_empty() => wake(paths, false),
+                    _ => wake(Vec::new(), true),
+                }
             } else if failures == 0 {
-                wake();
+                wake(Vec::new(), true);
             }
             if collected.is_err() {
                 failures = failures.saturating_add(1);
@@ -274,6 +289,44 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn()) {
     }
 }
 
+/// The relative paths in one `ReadDirectoryChangesW` buffer:
+/// `FILE_NOTIFY_INFORMATION` records chained by offset, each a
+/// UTF-16 name relative to the watched folder. `None` when the
+/// buffer does not parse whole — a truncated or malformed record
+/// must become an unnamed rescan, never a partial path list the
+/// own-write filter might vouch for.
+fn parse_notify_records(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        // NextEntryOffset, Action, FileNameLength: three u32s.
+        let header = bytes.get(offset..offset + 12)?;
+        let next = u32::from_ne_bytes(header[0..4].try_into().ok()?) as usize;
+        let name_len = u32::from_ne_bytes(header[8..12].try_into().ok()?) as usize;
+        if !name_len.is_multiple_of(2) {
+            return None;
+        }
+        let name_bytes = bytes.get(offset + 12..offset + 12 + name_len)?;
+        let units: Vec<u16> = name_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_ne_bytes(*pair))
+            .collect();
+        paths.push(PathBuf::from(String::from_utf16_lossy(&units)));
+        if next == 0 {
+            return Some(paths);
+        }
+        // Records are DWORD-aligned; a next offset that does
+        // not move forward, or lands outside the buffer, is
+        // malformed.
+        if next < 12 + name_len || offset + next >= bytes.len() {
+            return None;
+        }
+        offset += next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +345,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
-        let watcher = Watcher::start(&dir, move || {
+        let watcher = Watcher::start(&dir, move |_paths, _unnamed| {
             counter.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
@@ -315,8 +368,46 @@ mod tests {
     }
 
     #[test]
+    fn notify_records_parse_whole_or_not_at_all() {
+        let record = |next: u32, name: &str| -> Vec<u8> {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&next.to_ne_bytes());
+            bytes.extend_from_slice(&1u32.to_ne_bytes());
+            bytes.extend_from_slice(&((units.len() * 2) as u32).to_ne_bytes());
+            for unit in units {
+                bytes.extend_from_slice(&unit.to_ne_bytes());
+            }
+            bytes
+        };
+        let first = record(0, "Notes\\a.md");
+        let mut both = record(first.len() as u32 + 4, "Notes\\a.md");
+        while both.len() % 4 != 0 {
+            both.push(0);
+        }
+        // Fix the offset to the padded length, then append.
+        let offset = both.len() as u32;
+        both[0..4].copy_from_slice(&offset.to_ne_bytes());
+        both.extend_from_slice(&record(0, "Trash\\b.md"));
+        assert_eq!(
+            parse_notify_records(&both),
+            Some(vec![
+                PathBuf::from("Notes\\a.md"),
+                PathBuf::from("Trash\\b.md")
+            ])
+        );
+        assert_eq!(
+            parse_notify_records(&first),
+            Some(vec![PathBuf::from("Notes\\a.md")])
+        );
+        // Truncated and empty buffers never parse as a path list.
+        assert_eq!(parse_notify_records(&first[..first.len() - 2]), None);
+        assert_eq!(parse_notify_records(&[]), None);
+    }
+
+    #[test]
     fn a_missing_folder_fails_at_once() {
         let dir = std::env::temp_dir().join("folio-watch-no-such-folder-xyz");
-        assert!(Watcher::start(&dir, || {}).is_err());
+        assert!(Watcher::start(&dir, |_, _| {}).is_err());
     }
 }

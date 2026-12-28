@@ -43,13 +43,20 @@ pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/Folio/releases";
 /// Parse "v1.2.3" / "1.2" / "1.2.3-beta" into comparable parts.
 /// A pre-release suffix sorts before the plain release.
 pub fn parse_version(s: &str) -> Option<(Vec<u64>, bool)> {
-    let s = s.trim().trim_start_matches(['v', 'V']);
+    if s.len() > 64 {
+        return None;
+    }
+    let s = s.trim();
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
         Some((c, _)) => (c, true),
         None => (s, false),
     };
     let mut parts = Vec::new();
     for p in core.split('.') {
+        if parts.len() >= 8 {
+            return None;
+        }
         if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -96,6 +103,9 @@ pub fn pick_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
 /// and asset CDN hosts. Anything else is rejected before any request,
 /// so crafted release data cannot point the installer elsewhere.
 pub fn update_url_allowed(url: &str) -> bool {
+    if url.len() > 2048 {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -148,6 +158,12 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             if !update_url_allowed(url) {
                 continue;
             }
+            // Only the installable name is ever picked; cloning
+            // every asset of a crafted payload (thousands of
+            // entries inside the response cap) is waste.
+            if !name.eq_ignore_ascii_case("Folio.exe") {
+                continue;
+            }
             let sha256 = a
                 .get("digest")
                 .and_then(|d| d.as_str())
@@ -170,11 +186,15 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let html_url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://github.com/"))
+        .filter(|u| u.len() <= 2048 && u.starts_with("https://github.com/"))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
-        version: tag.trim().trim_start_matches(['v', 'V']).to_string(),
+        version: tag
+            .trim()
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(tag.trim())
+            .to_string(),
         notes,
         html_url,
         asset,
@@ -211,10 +231,18 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
     let mut spans: Vec<NoteSpan> = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
+    // A closer search that runs to the end of the text proves
+    // no later opener of that kind can close either. Without
+    // remembering that, a line of bare `[` (or backticks, or
+    // `**`) re-scanned the whole line per character.
+    let (mut dead_bold, mut dead_code, mut dead_link) = (false, false, false);
+    let (mut dead_star, mut dead_underscore) = (false, false);
     while !rest.is_empty() {
         let mut consumed = false;
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**").filter(|&e| e > 0) {
+        if !dead_bold && let Some(after) = rest.strip_prefix("**") {
+            if after.find("**").is_none() {
+                dead_bold = true;
+            } else if let Some(end) = after.find("**").filter(|&e| e > 0) {
                 if !plain.is_empty() {
                     spans.push(NoteSpan {
                         text: std::mem::take(&mut plain),
@@ -230,8 +258,10 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                 rest = &after[end + 2..];
                 consumed = true;
             }
-        } else if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`').filter(|&e| e > 0) {
+        } else if !dead_code && let Some(after) = rest.strip_prefix('`') {
+            if after.find('`').is_none() {
+                dead_code = true;
+            } else if let Some(end) = after.find('`').filter(|&e| e > 0) {
                 if !plain.is_empty() {
                     spans.push(NoteSpan {
                         text: std::mem::take(&mut plain),
@@ -247,19 +277,31 @@ pub fn parse_note_spans(text: &str) -> Vec<NoteSpan> {
                 rest = &after[end + 1..];
                 consumed = true;
             }
-        } else if rest.starts_with('[') {
-            if let Some(close) = rest.find("](") {
-                if let Some(end) = rest[close + 2..].find(')') {
-                    plain.push_str(&rest[1..close]);
-                    rest = &rest[close + 2 + end + 1..];
-                    consumed = true;
-                }
+        } else if !dead_link && rest.starts_with('[') {
+            match rest.find("](") {
+                Some(close) => match rest[close + 2..].find(')') {
+                    Some(end) => {
+                        plain.push_str(&rest[1..close]);
+                        rest = &rest[close + 2 + end + 1..];
+                        consumed = true;
+                    }
+                    None => dead_link = true,
+                },
+                None => dead_link = true,
             }
-        } else if rest.starts_with('*') || rest.starts_with('_') {
+        } else if (rest.starts_with('*') && !dead_star)
+            || (rest.starts_with('_') && !dead_underscore)
+        {
             let mark = rest.chars().next().unwrap();
             let after = &rest[mark.len_utf8()..];
             if !after.starts_with(mark) {
-                if let Some(end) = after.find(mark).filter(|&e| e > 0) {
+                if after.find(mark).is_none() {
+                    if mark == '*' {
+                        dead_star = true;
+                    } else {
+                        dead_underscore = true;
+                    }
+                } else if let Some(end) = after.find(mark).filter(|&e| e > 0) {
                     let inner = &after[..end];
                     if !inner.contains(char::is_whitespace) {
                         plain.push_str(inner);
@@ -1779,5 +1821,69 @@ mod tests {
         for code in [12007, 12017, 12044, 12175, 0] {
             assert!(!winhttp_transient(code), "{code}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hostile_payload_tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_markers_stay_literal() {
+        for text in ["[".repeat(5_000), "`".repeat(5_000), "**".repeat(2_000)] {
+            let spans = parse_note_spans(&text);
+            let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(joined, text);
+        }
+        // A real link after bare brackets still parses.
+        let spans = parse_note_spans("[[see [docs](https://example.com)]]");
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "[see [docs]]");
+    }
+
+    #[test]
+    fn malformed_release_payloads_are_refused_or_bounded() {
+        for bad in [
+            "",
+            "null",
+            "[]",
+            "{}",
+            "{\"tag_name\": 3}",
+            "{\"tag_name\": \"v1.2.3.4.5.6.7.8.9\"}",
+            "{\"tag_name\": \"vv1.2.3\"}",
+            "{\"tag_name\": \"v1.2.3-beta\"}",
+            "{\"tag_name\": \"v1.2.3\", \"draft\": true}",
+            "{\"tag_name\": \"v1.2.3\", \"prerelease\": true}",
+        ] {
+            assert!(parse_release_json(bad).is_err(), "{bad}");
+        }
+        // Wrong-typed fields degrade; only Folio.exe on a GitHub
+        // host is picked, however many assets precede it.
+        let mut assets = String::new();
+        for i in 0..5_000 {
+            assets.push_str(&format!(
+                "{{\"name\":\"x{i}.exe\",\"browser_download_url\":\"https://github.com/a/b\"}},"
+            ));
+        }
+        assets.push_str(
+            "{\"name\":\"Folio.exe\",\"browser_download_url\":\"https://github.com/iK4w4/Folio/releases/download/v9.9.9/Folio.exe\",\"size\":\"big\",\"digest\":\"sha256:XYZ\"}",
+        );
+        let payload = format!(
+            "{{\"tag_name\":\"v9.9.9\",\"body\":42,\"html_url\":\"https://evil.example/x\",\"assets\":[{assets}]}}"
+        );
+        let release = parse_release_json(&payload).unwrap();
+        assert_eq!(release.version, "9.9.9");
+        assert_eq!(release.notes, "");
+        assert_eq!(release.html_url, RELEASES_PAGE);
+        let asset = release.asset.unwrap();
+        assert_eq!(asset.size, 0);
+        assert_eq!(asset.sha256, None);
+        // A userinfo-spoofed host is not GitHub.
+        assert!(!update_url_allowed(
+            "https://github.com@evil.example/Folio.exe"
+        ));
+        assert!(!update_url_allowed(
+            "https://github.com.evil.example/Folio.exe"
+        ));
     }
 }

@@ -144,6 +144,10 @@ pub(crate) struct NoteRead {
     pub load_error: Option<String>,
     pub needs_transcode: bool,
     pub size_bytes: u64,
+    /// The open file's own facts (times included), when it opened:
+    /// the scan takes created/modified from here instead of
+    /// stat-ing every entry a second time.
+    pub metadata: Option<fs::Metadata>,
 }
 
 /// Read one note file with a size guard and decoding. The file is
@@ -153,32 +157,39 @@ pub(crate) struct NoteRead {
 /// silently empty note.
 pub(crate) fn read_note_file(path: &Path) -> NoteRead {
     use std::io::Read;
-    let unreadable = |size_bytes| NoteRead {
+    let unreadable = |size_bytes, metadata| NoteRead {
         content: String::new(),
         load_error: Some("unreadable".to_string()),
         needs_transcode: false,
         size_bytes,
+        metadata,
     };
     let mut file = match fs::File::open(crate::model::paths::verbatim(path)) {
         Ok(file) => file,
-        Err(_) => return unreadable(0),
+        Err(_) => return unreadable(0, None),
     };
-    let size_bytes = match file.metadata() {
-        Ok(meta) => meta.len(),
-        Err(_) => return unreadable(0),
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return unreadable(0, None),
     };
+    let size_bytes = metadata.len();
     if size_bytes > MAX_CONTENT_BYTES as u64 {
         return NoteRead {
             content: String::new(),
             load_error: Some("too_large".to_string()),
             needs_transcode: false,
             size_bytes,
+            metadata: Some(metadata),
         };
     }
     // Read at most one byte past the cap from the open handle, so
     // a file that grows between the measure and the read is
     // flagged, never read whole.
-    let mut bytes = Vec::new();
+    // Sized from the measure above: an unsized read grows from a
+    // few dozen bytes, re-reading and reallocating several times
+    // per note, which the scan pays for every file in the library.
+    // One byte past the measured size still catches growth.
+    let mut bytes = Vec::with_capacity((size_bytes as usize).saturating_add(1));
     match file
         .by_ref()
         .take(MAX_CONTENT_BYTES as u64 + 1)
@@ -189,6 +200,7 @@ pub(crate) fn read_note_file(path: &Path) -> NoteRead {
             load_error: Some("too_large".to_string()),
             needs_transcode: false,
             size_bytes: size_bytes.max(bytes.len() as u64),
+            metadata: Some(metadata),
         },
         Ok(_) => {
             let (content, needs_transcode) = decode_note_bytes(&bytes);
@@ -197,9 +209,10 @@ pub(crate) fn read_note_file(path: &Path) -> NoteRead {
                 load_error: None,
                 needs_transcode,
                 size_bytes,
+                metadata: Some(metadata),
             }
         }
-        Err(_) => unreadable(size_bytes),
+        Err(_) => unreadable(size_bytes, Some(metadata)),
     }
 }
 
@@ -233,13 +246,16 @@ pub(crate) fn note_from_path(
     pins: &HashSet<String>,
 ) -> Note {
     let read = read_note_file(path);
+    // The open file's facts win; the caller's copy is the fallback
+    // for a file that could not be opened at all.
+    let metadata = read.metadata.as_ref().or(metadata.as_ref());
     // The name prefix is the stable creation time; the file's own
     // times are only a fallback for names without one, and the
     // modified time stands in when there is no birth time, never
     // the scan's "now", which would re-date the note every scan.
     let created = created_moment_from_name(file_name)
         .or_else(|| {
-            metadata.as_ref().and_then(|meta| {
+            metadata.and_then(|meta| {
                 meta.created()
                     .ok()
                     .or_else(|| meta.modified().ok())
@@ -248,7 +264,6 @@ pub(crate) fn note_from_path(
         })
         .unwrap_or_else(Moment::now);
     let modified = metadata
-        .as_ref()
         .and_then(|meta| meta.modified().ok())
         .map(moment_of)
         .unwrap_or_else(Moment::now);
@@ -310,7 +325,7 @@ pub(crate) fn sorted_subfolders(notes_dir: &Path) -> Vec<(String, PathBuf)> {
 /// mid-scan is skipped.
 pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<Vec<Note>> {
     let mut notes = Vec::new();
-    let mut root_files: Vec<(PathBuf, String, Option<fs::Metadata>)> = Vec::new();
+    let mut root_files: Vec<(PathBuf, String)> = Vec::new();
     let root_entries = fs::read_dir(crate::model::paths::verbatim(notes_dir)).map_err(|cause| {
         Error::caused(Kind::Io, "Could not read the Notes folder", cause).with_path(notes_dir)
     })?;
@@ -326,21 +341,15 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
                 .and_then(|n| n.to_str())
                 .map(str::to_string);
             if let Some(file_name) = file_name {
-                root_files.push((path, file_name, entry.metadata().ok()));
+                root_files.push((path, file_name));
             }
         }
     }
     // Sorted, so which identity twin is canonical never depends
     // on directory order.
     root_files.sort_by_cached_key(|a| (name_identity(&a.1), a.1.clone()));
-    for (path, file_name, metadata) in root_files {
-        notes.push(note_from_path(
-            &path,
-            &file_name,
-            String::new(),
-            metadata,
-            pins,
-        ));
+    for (path, file_name) in root_files {
+        notes.push(note_from_path(&path, &file_name, String::new(), None, pins));
     }
     for (folder_name, dir_path) in sorted_subfolders(notes_dir) {
         let sub_entries = match fs::read_dir(crate::model::paths::verbatim(&dir_path)) {
@@ -357,7 +366,7 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
         };
         let folder_label = folder_label_for(&folder_name);
         let mut subs: Vec<_> = sub_entries.flatten().collect();
-        subs.sort_by_key(|entry| {
+        subs.sort_by_cached_key(|entry| {
             entry
                 .file_name()
                 .to_str()
@@ -376,7 +385,7 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
                     &sub_path,
                     file_name,
                     folder_label.clone(),
-                    sub.metadata().ok(),
+                    None,
                     pins,
                 ));
             }
@@ -598,7 +607,7 @@ pub(crate) fn collect_note_metas(
         };
         let folder_label = folder_label_for(&folder_name);
         let mut subs: Vec<_> = sub_entries.flatten().collect();
-        subs.sort_by_key(|entry| {
+        subs.sort_by_cached_key(|entry| {
             entry
                 .file_name()
                 .to_str()

@@ -97,6 +97,11 @@ pub enum Claim {
 /// and the window match are hashed from, so a debug run with an
 /// overridden data folder still claims the right library.
 pub fn claim_for_folder(folder: &Path) -> Claim {
+    // Claim the real folder, not its spelling: a launch through
+    // a junction, symlink or 8.3 alias of the data folder must
+    // find the copy already open on it, not open the same
+    // library a second time under a different mutex.
+    let folder = &crate::model::paths::canonical_folder(folder);
     let name = wide(&pure::mutex_name(folder));
     // SAFETY: the name is zero-closed and outlives the call.
     // CreateMutexW returns a handle even when the mutex already
@@ -154,6 +159,7 @@ fn exe_folder() -> PathBuf {
 /// bounded, always: each send times out, and the whole attempt ends
 /// within a few seconds whatever the first copy is doing.
 pub fn send_to_first_in(folder: &Path, args: &[String], cwd: &Path) -> bool {
+    let folder = &crate::model::paths::canonical_folder(folder);
     let payload = encode_payload(args, cwd);
     for attempt in 0..20 {
         if let Some(window) = window_for_folder(folder) {

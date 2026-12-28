@@ -323,6 +323,12 @@ fn has_scheme(v: &str) -> bool {
 /// `\/host`, `\\host`) is dropped. Returns the normalised href
 /// to store when the link is kept.
 pub fn safe_href(value: &str) -> Option<String> {
+    // A stored href is cloned into every span of the link text,
+    // so an unbounded one (a crafted 100 KB destination) makes
+    // the preview parse quadratic. No real link is this long.
+    if value.len() > 8192 {
+        return None;
+    }
     let v = decode_url(value);
     if v.is_empty() {
         return None;
@@ -349,6 +355,30 @@ pub fn is_safe_href(value: &str) -> bool {
 /// absolute path (`C:\…`, `C:/…`) counts as local here; the loader
 /// still refuses any whose real target sits outside `Notes/`.
 pub fn is_safe_img_src(value: &str) -> bool {
+    // A plain raster data: image is judged by its head alone;
+    // decoding the whole (possibly multi-megabyte) payload to
+    // check the scheme copies it several times per check.
+    let head = value.trim_start();
+    if head.len() > 8192 {
+        let lower_head: String = head.chars().take(32).collect::<String>().to_lowercase();
+        if let Some(rest) = lower_head.strip_prefix("data:") {
+            return [
+                "image/png",
+                "image/jpeg",
+                "image/jpg",
+                "image/gif",
+                "image/webp",
+            ]
+            .iter()
+            .any(|kind| {
+                rest.strip_prefix(kind)
+                    .is_some_and(|tail| tail.starts_with(';') || tail.starts_with(','))
+            });
+        }
+        // Anything else this long is not a local path either:
+        // a real file or asset-protocol address is far shorter.
+        return false;
+    }
     let v = decode_url(value);
     if v.is_empty() {
         return false;
@@ -676,9 +706,47 @@ impl HtmlTag {
     }
 }
 
+/// The last `>`, `'` and `"` in a fragment. A tag that cannot
+/// close (no `>` left) or whose quoted value cannot close (no
+/// matching quote left) fails at once instead of scanning to
+/// the end of the fragment — and failing again at the next
+/// `<`, which made a note of unterminated tags quadratic.
+#[derive(Clone, Copy)]
+struct TagLimits {
+    last_gt: Option<usize>,
+    last_single: Option<usize>,
+    last_double: Option<usize>,
+}
+
+impl TagLimits {
+    fn of(html: &str) -> TagLimits {
+        TagLimits {
+            last_gt: html.rfind('>'),
+            last_single: html.rfind('\''),
+            last_double: html.rfind('"'),
+        }
+    }
+}
+
+/// Attributes the policy ever reads. The rest are parsed over
+/// and dropped, so a crafted tag with a million attributes
+/// stores nothing.
+const KEPT_ATTRS: &[&str] = &[
+    "align", "alt", "checked", "class", "disabled", "href", "id", "src", "start", "title", "type",
+];
+
 /// Parse one tag at the start of `s` (which starts with `<`).
 /// `None` when it is not a tag — the `<` is literal text.
 fn parse_html_tag(s: &str) -> Option<HtmlTag> {
+    parse_html_tag_at(s, 0, &TagLimits::of(s))
+}
+
+/// [`parse_html_tag`] for `s` starting at byte `base` of the
+/// fragment `limits` was measured on.
+fn parse_html_tag_at(s: &str, base: usize, limits: &TagLimits) -> Option<HtmlTag> {
+    if limits.last_gt.is_none_or(|at| at < base) {
+        return None;
+    }
     let bytes = s.as_bytes();
     let mut i = 1;
     let closing = bytes.get(i) == Some(&b'/');
@@ -754,6 +822,14 @@ fn parse_html_tag(s: &str) -> Option<HtmlTag> {
                         Some(b'"') | Some(b'\'') => {
                             let quote = bytes[i];
                             let value_start = i + 1;
+                            let last_quote = if quote == b'"' {
+                                limits.last_double
+                            } else {
+                                limits.last_single
+                            };
+                            if last_quote.is_none_or(|at| at < base + value_start) {
+                                return None;
+                            }
                             let end = s[value_start..]
                                 .find(quote as char)
                                 .map_or(s.len(), |j| value_start + j);
@@ -773,7 +849,12 @@ fn parse_html_tag(s: &str) -> Option<HtmlTag> {
                 } else {
                     String::new()
                 };
-                attrs.push((attr_name, decode_entities(&value, false)));
+                // First occurrence wins, as `attr` reads it.
+                if KEPT_ATTRS.contains(&attr_name.as_str())
+                    && !attrs.iter().any(|(n, _)| *n == attr_name)
+                {
+                    attrs.push((attr_name, decode_entities(&value, false)));
+                }
             }
         }
     }
@@ -820,6 +901,17 @@ fn span_from_styles(text: String, styles: &[(Option<String>, InlineStyle)]) -> S
         }
     }
     span
+}
+
+/// `text` cut to at most `max` characters, on a boundary.
+/// Titles, alt text and ids are stored per span/block and
+/// cloned while styling; unbounded ones from a crafted note
+/// (a megabyte link title) are cut to a generous bound.
+fn cap_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => text[..at].to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// The class attribute policy: only on code/span, only `hljs`,
@@ -1086,8 +1178,8 @@ impl Builder {
                     let mut span = span_from_styles(String::new(), &self.styles);
                     span.image = Some(Image {
                         src: normalize_url(src),
-                        alt: tag.attr("alt").unwrap_or("").to_string(),
-                        title: tag.attr("title").unwrap_or("").to_string(),
+                        alt: cap_chars(tag.attr("alt").unwrap_or(""), 4096),
+                        title: cap_chars(tag.attr("title").unwrap_or(""), 1024),
                     });
                     self.add_span(span, source_line);
                 }
@@ -1150,7 +1242,7 @@ impl Builder {
                 let href = tag.attr("href").and_then(safe_href);
                 self.push_style(
                     Some(name.into()),
-                    InlineStyle::Link(href, tag.attr("title").unwrap_or("").to_string()),
+                    InlineStyle::Link(href, cap_chars(tag.attr("title").unwrap_or(""), 1024)),
                 );
             }
             // Table sections unwrap: rows sit directly under the
@@ -1206,7 +1298,7 @@ impl Builder {
                 if kind == BlockKind::Heading {
                     block.level = name[1..].parse().unwrap_or(1);
                     if let Some(id) = tag.attr("id") {
-                        block.heading_id = id.to_string();
+                        block.heading_id = cap_chars(id, 256);
                     }
                 }
                 if name == "ol" {
@@ -1266,6 +1358,7 @@ impl Builder {
 fn sanitize_fragment(html: &str, base_line: usize, allow_task_inputs: bool, builder: &mut Builder) {
     let saved_allow = builder.allow_task_inputs;
     builder.allow_task_inputs = allow_task_inputs;
+    let limits = TagLimits::of(html);
     let mut i = 0;
     let mut line = base_line;
     while i < html.len() {
@@ -1283,7 +1376,7 @@ fn sanitize_fragment(html: &str, base_line: usize, allow_task_inputs: bool, buil
             continue;
         }
         if rest.starts_with('<')
-            && let Some(tag) = parse_html_tag(rest)
+            && let Some(tag) = parse_html_tag_at(rest, i, &limits)
         {
             builder.html_tag(&tag, line);
             line += html[i..i + tag.len].matches('\n').count();
@@ -1535,7 +1628,8 @@ fn parse_segment(
                 Tag::CodeBlock(kind) => {
                     let mut block = Block::new(BlockKind::CodeBlock, source_line);
                     if let CodeBlockKind::Fenced(info) = kind {
-                        block.code_lang = info.split_whitespace().next().unwrap_or("").to_string();
+                        block.code_lang =
+                            cap_chars(info.split_whitespace().next().unwrap_or(""), 64);
                     }
                     builder.push_block(block, None);
                 }
@@ -1581,7 +1675,7 @@ fn parse_segment(
                     dest_url, title, ..
                 } => {
                     let href = safe_href(&dest_url);
-                    builder.push_style(None, InlineStyle::Link(href, title.to_string()));
+                    builder.push_style(None, InlineStyle::Link(href, cap_chars(&title, 1024)));
                 }
                 Tag::Image {
                     dest_url, title, ..
@@ -1595,7 +1689,7 @@ fn parse_segment(
                         Image {
                             src,
                             alt: String::new(),
-                            title: title.to_string(),
+                            title: cap_chars(&title, 1024),
                         },
                         builder.styles.clone(),
                     ));
@@ -1674,6 +1768,7 @@ fn parse_segment(
                     if let Some((mut image, styles)) = image_collect.take()
                         && is_safe_img_src(&image.src)
                     {
+                        image.alt = cap_chars(&image.alt, 4096);
                         image.src = normalize_url(&image.src);
                         let mut span = span_from_styles(String::new(), &styles);
                         span.image = Some(image);
@@ -2579,6 +2674,43 @@ mod extra_tests {
         let text: String = doc.blocks.iter().map(|b| b.text()).collect();
         assert!(text.contains("hello"), "text kept past the cap");
         assert!(!doc.blocks.is_empty());
+    }
+
+    #[test]
+    fn unterminated_tags_stay_text_and_do_not_rescan() {
+        // No '>' and no closing quote anywhere: each '<' is
+        // literal text, kept whole, and the parse stays linear
+        // (this shape was quadratic before the tag limits).
+        let html = "<a href='".repeat(2_000);
+        let blocks = sanitize_html(&html);
+        let text: String = blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(text, html);
+        let html = "<a href=\"x\" ".repeat(2_000);
+        let blocks = sanitize_html(&html);
+        let text: String = blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(text, html);
+    }
+
+    #[test]
+    fn first_attribute_wins_and_junk_attributes_drop() {
+        let blocks = sanitize_html(
+            "<a href=\"https://example.com\" href=\"javascript:alert(1)\" onclick=\"x\">y</a>",
+        );
+        assert_eq!(links(&blocks), ["https://example.com"]);
+    }
+
+    #[test]
+    fn an_overlong_href_is_not_a_link() {
+        let href = format!("https://example.com/{}", "x".repeat(9_000));
+        assert_eq!(safe_href(&href), None);
+        let doc = parse(&format!("[text]({href})"));
+        assert!(links(&doc.blocks).is_empty());
+        // A long raster data: image still judges safe by its
+        // head; a long non-image destination does not.
+        let img = format!("data:image/png;base64,{}", "A".repeat(20_000));
+        assert!(is_safe_img_src(&img));
+        let bad = format!("data:text/html;base64,{}", "A".repeat(20_000));
+        assert!(!is_safe_img_src(&bad));
     }
 
     #[test]

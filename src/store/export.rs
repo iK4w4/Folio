@@ -3,6 +3,7 @@
 //! Documents; and restoring missing notes from the backup without
 //! overwriting anything live, with 1.1.0's exact messages.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -448,13 +449,17 @@ impl Store {
         } else {
             String::new()
         };
+        // Each integrity check hashes the whole file; judge
+        // each generation once and reuse the verdict.
+        let main_integrity = backup::integrity(&main_content);
+        let prev_integrity = backup::integrity(&prev_content);
         let mut used_previous_for_corruption = false;
         let mut entries: Vec<backup::BackupEntry> = Vec::new();
-        if main_path.exists() && backup::integrity(&main_content) == Integrity::Invalid {
+        if main_path.exists() && main_integrity == Integrity::Invalid {
             self.log_line(
                 "All Notes.txt failed its integrity check; falling back to All Notes.previous.txt",
             );
-            if backup::integrity(&prev_content) != Integrity::Invalid {
+            if prev_integrity != Integrity::Invalid {
                 let prev_entries = backup::parse(&prev_content);
                 if !prev_entries.is_empty() {
                     entries = prev_entries;
@@ -470,8 +475,8 @@ impl Store {
             // backup (header count promising entries that are not
             // there) must not restore as a partial success.
             if entries.is_empty()
-                && (!main_path.exists() || backup::integrity(&main_content) != Integrity::Valid)
-                && backup::integrity(&prev_content) != Integrity::Invalid
+                && (!main_path.exists() || main_integrity != Integrity::Valid)
+                && prev_integrity != Integrity::Invalid
             {
                 entries = backup::parse(&prev_content);
             }
@@ -486,6 +491,10 @@ impl Store {
         let mut failures = 0usize;
         let mut skipped_trashed = 0usize;
         let mut skipped_oversize = 0usize;
+        // Resolving a folder that does not exist yet scans the
+        // notes folder; a backup naming thousands of folders
+        // must not pay that scan per entry.
+        let mut folder_dirs: HashMap<String, PathBuf> = HashMap::new();
         for entry in entries {
             if !is_safe_bare_md_name(&entry.file_name) {
                 failures += 1;
@@ -505,25 +514,38 @@ impl Store {
             }
             // An invalid folder lands the note in the root rather
             // than skipping it.
-            let target_dir = self
-                .resolve_folder_dir(&entry.folder)
-                .unwrap_or_else(|_| self.notes_dir());
+            let target_dir = folder_dirs
+                .entry(entry.folder.clone())
+                .or_insert_with(|| {
+                    self.resolve_folder_dir(&entry.folder)
+                        .unwrap_or_else(|_| self.notes_dir())
+                })
+                .clone();
             if !target_dir.exists() {
                 let _ = fs::create_dir_all(&target_dir);
             }
             let file_path = target_dir.join(&entry.file_name);
-            if atomic::write_with_budget(
+            // No-replace: a note that appeared at this name
+            // since the existing-names scan (another program, a
+            // sync) is a live note now and wins; the restore
+            // counts it as already present, never overwrites it
+            // and never calls it a failure.
+            match atomic::write_new_with_budget(
                 &file_path,
                 entry.content.as_bytes(),
                 atomic::RENAME_BUDGET_LOCKED_MS,
-            )
-            .is_ok()
-            {
-                restored_count += 1;
-                self.note_written(&file_path, &entry.content);
-                existing_names.insert(key);
-            } else {
-                failures += 1;
+            ) {
+                Ok(()) => {
+                    restored_count += 1;
+                    self.note_written(&file_path, &entry.content);
+                    existing_names.insert(key);
+                }
+                Err(cause) if cause.kind == Kind::NameExists => {
+                    existing_names.insert(key);
+                }
+                Err(_) => {
+                    failures += 1;
+                }
             }
         }
         // Every entry that did not land is tallied as a known
@@ -532,8 +554,13 @@ impl Store {
         // restoring the same backup twice cannot tally twice.
         let not_landed = skipped_trashed + skipped_oversize + failures;
         if restored_count > 0 || not_landed > 0 {
-            let signature = crate::model::fnv::fnv1a_hex(
-                format!("{main_content}\u{0}{prev_content}").as_bytes(),
+            // Same hash as fnv1a_hex over main + NUL + previous,
+            // without copying both backups into one string.
+            let hash = crate::model::fnv::fnv1a(main_content.as_bytes());
+            let hash = crate::model::fnv::fnv1a_mix(hash, &[0]);
+            let signature = format!(
+                "{:016x}",
+                crate::model::fnv::fnv1a_mix(hash, prev_content.as_bytes())
             );
             self.tally_restore(&signature, not_landed);
         }
@@ -551,16 +578,13 @@ impl Store {
         } else if used_previous_for_corruption {
             "The newest backup failed its integrity check, and the previous backup had no missing notes to restore."
                 .to_string()
-        } else if main_path.exists()
-            && backup::integrity(&main_content) == Integrity::Invalid
-            && entries_empty
-        {
+        } else if main_path.exists() && main_integrity == Integrity::Invalid && entries_empty {
             "The backup file 'All Notes.txt' failed its integrity check, and no usable previous backup was found."
                 .to_string()
         } else if prev_path.exists()
-            && backup::integrity(&prev_content) == Integrity::Invalid
+            && prev_integrity == Integrity::Invalid
             && entries_empty
-            && !(main_path.exists() && backup::integrity(&main_content) == Integrity::Valid)
+            && !(main_path.exists() && main_integrity == Integrity::Valid)
         {
             // Also the empty-main case: nothing restored because
             // the only generation with entries failed its check,
@@ -1240,5 +1264,35 @@ mod extra_tests {
             .unwrap();
         assert_eq!(one.extension().unwrap(), "txt");
         assert_eq!(fs::read_to_string(&one).unwrap(), "folder dup");
+    }
+}
+
+#[cfg(test)]
+mod hostile_restore_tests {
+    use super::*;
+    use crate::model::scratch::Scratch;
+
+    #[test]
+    fn traversal_entries_never_land_outside_notes() {
+        let scratch = Scratch::new("restore-traversal");
+        let store = Store::for_test(scratch.path());
+        let divider = "=".repeat(80);
+        let entry = |file: &str, folder: &str, body: &str| {
+            format!(
+                "{divider}\nFILE: {file} | FOLDER: {folder} | CREATED: x | MODIFIED: y\nLINES: 3\n{divider}\n\n{body}\n\n"
+            )
+        };
+        let text = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 3\n# Exported At: x\n# Format: Plain Markdown with dividers\n\n{}{}{}",
+            entry("../evil.md", "Root", "escape"),
+            entry("good.md", "../../outside", "lands in root"),
+            entry("CON.md", "Root", "reserved"),
+        );
+        fs::write(store.backup_path(), &text).unwrap();
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("restored 1 missing"), "{message}");
+        assert!(store.notes_dir().join("good.md").is_file());
+        assert!(!scratch.path().join("evil.md").exists());
+        assert!(!scratch.path().join("outside").exists());
     }
 }

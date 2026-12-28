@@ -1253,6 +1253,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_text_token_clears_4_5_on_every_surface_it_sits_on() {
+        // The full audit: all 17 palettes, both modes, glassiness
+        // 0/70/100, every text token against every surface text is
+        // actually painted on — plain, modal, translucent glass over
+        // the aurora, field fills, accent/danger tints, code blocks,
+        // hover and active-icon fills. Worst measured ratio when
+        // this landed: 4.501:1. The focus ring clears 3:1 on the
+        // same surfaces.
+        for palette in &PALETTES {
+            for mode in [Mode::Dark, Mode::Light] {
+                for glassiness in [0, 70, 100] {
+                    let t = Theme::derive(palette, mode, glassiness);
+                    let modal = modal_effective_surface(palette, mode);
+                    let strong = glass_strong_fill(palette, mode);
+                    let aurora_bg = t.aurora_a.composite_over(t.bg);
+                    let aurora2_bg = t.aurora_b.composite_over(t.bg);
+                    let surfaces = [
+                        t.bg,
+                        t.raised,
+                        t.glass_solid,
+                        modal,
+                        modal_effective_surface_over_raised(palette, mode),
+                        strong,
+                        t.glass.composite_over(t.bg),
+                        t.glass.composite_over(aurora_bg),
+                        t.glass.composite_over(aurora2_bg),
+                        t.glass_strong.composite_over(t.bg),
+                        t.glass_strong.composite_over(aurora_bg),
+                        t.glass_strong.composite_over(t.raised),
+                        // Field fill (placeholder faint, typed text)
+                        // over the surfaces a field sits on, and the
+                        // search field at its strongest.
+                        t.bg.fade(0.4).composite_over(modal),
+                        t.bg.fade(0.4).composite_over(t.glass_solid),
+                        t.bg.fade(0.4).composite_over(strong),
+                        t.bg.fade(0.62).composite_over(t.glass_solid),
+                        t.glass_solid.mix(t.accent, 0.26),
+                        modal.mix(t.accent, 0.20),
+                        t.glass_solid.mix(t.danger, 0.20),
+                        t.code_bg,
+                        t.raised.mix(t.text, 0.06),
+                        t.accent.fade(0.18).composite_over(t.glass_solid),
+                    ];
+                    for surface in surfaces {
+                        for fg in [
+                            t.text,
+                            t.muted,
+                            t.faint,
+                            t.accent_text,
+                            t.danger,
+                            t.ok,
+                            t.warn,
+                        ] {
+                            ge(fg, surface, 4.5, "text token on painted surface");
+                        }
+                        ge(t.ring, surface, 3.0, "focus ring on painted surface");
+                    }
+                }
+            }
+        }
+    }
+
     macro_rules! theme_tests {
         ($palette:expr, $mode:expr, $($name:ident),+ $(,)?) => {
             theme_tests!(@step $palette, $mode, 0usize, $($name),+);

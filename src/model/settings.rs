@@ -577,3 +577,28 @@ mod preset_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hostile_settings_tests {
+    use super::*;
+
+    #[test]
+    fn wrong_types_and_huge_numbers_refuse_the_file() {
+        for bad in [
+            "{\"zoom\": \"100\"}",
+            "{\"zoom\": 1e999}",
+            "{\"zoom\": 99999999999999999999}",
+            "{\"theme\": 3}",
+            "{\"uiBold\": \"yes\"}",
+            "{\"version\": -1}",
+            "{\"version\": 1.5}",
+            "[]",
+            "null",
+            "{\"a\":1,\"a\":2}",
+        ] {
+            assert_eq!(Settings::from_json(bad), None, "{bad}");
+        }
+        let deep = format!("{{\"future\":{}}}", "[".repeat(500) + &"]".repeat(500));
+        assert_eq!(Settings::from_json(&deep), None);
+    }
+}

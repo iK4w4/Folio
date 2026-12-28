@@ -5,6 +5,35 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.6] - 2026-12-28
+
+## What's different since 2.3.5
+
+## What's different since 2.3.5
+
+### Added
+- **Closing with unsaved text** — when a note could be neither saved nor parked as a draft (a full disk fails both), closing now asks first and names the loss instead of exiting over a failure nobody would see
+
+### Changed
+- **Large libraries and huge notes stay fast** — opening an 11,000-note library dropped from about 545 ms to about 335 ms in local measurement, Find in a 10 MB note from about 200 ms to about 1 ms, and word counts for a 10 MB note from about 33 ms to about 17 ms, by sizing note reads up front, keying names without four allocations each, and folding plain-English text without per-character offset tables
+- **Toasts stay readable** — a long message stays long enough to read and wraps in a small window instead of clipping mid-word after 2.6 seconds
+- **Outside changes** — the folder watcher names the paths that changed, so Folio's own saves, drafts and backup writes no longer trigger a full library rescan (about 710 ms at 10,000 notes locally); anything it cannot vouch for still rescans
+- **Import report** — a partial import names the first skipped files and why, and a destination folder that cannot be used skips the file with the reason said instead of landing it in the root under the wrong folder name
+- **Delete Folder dialog** — the dialog counts the folder's notes, so what is being confirmed is plain
+
+### Fixed
+- **Keyboard reaches every action** — banner buttons (Restore, Retry, Dismiss), a card's Repair button and the empty state's button are Tab stops, Shift+F10 or the Menu key opens a folder's menu, Ctrl+Enter replaces all, and Esc leaves a cleared search for the list
+- **Reading the preview** — arrows, Page Up/Down, Space and Home/End scroll the preview, and typing or formatting there no longer edits text nobody can see
+- **Dialog buttons keep the keyboard** — with focus on Cancel in a rename dialog, Space presses it and arrows move between controls instead of editing the name invisibly
+- **Small targets** — Repair, tag and tag-chip targets are at least 24 points tall, the smallest standard size
+- **Outside edit during a save** — a note changed on disk between Folio reading it and publishing the save is now a conflict that keeps the outside text, instead of being silently overwritten
+- **Planted files** — creating, importing and restoring from backup publish onto a free name only, so a file that appears at the chosen name in the gap is kept and the note lands under another name (or counts as already present on restore)
+- **One Folio per folder** — launching through a junction, symlink or short-name alias of the data folder finds the copy already open instead of opening the same library twice
+- **Confirmations act on what they named** — Empty Trash deletes only the notes counted in its dialog, Delete Forever only the note it named, Delete Folder refuses when the folder's notes drifted, and a draft restore carries its own identity
+- **Crafted notes stay fast** — unterminated HTML tags, overlong link destinations and pasted-document search queries no longer make the preview or search re-scan the same text over and over
+- **Long lists and big imports** — Enter in a long ordered list, importing into a large library and restoring a backup with many folders no longer slow down with the square of the size
+- **Hostile files stay bounded** — malformed settings, backup and update data are refused or capped instead of being trusted, and import stops cleanly at its file limit with one report line
+
 ## [2.3.5] - 2026-12-28
 
 ## What's different since 2.3.4

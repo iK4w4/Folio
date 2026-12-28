@@ -1212,13 +1212,15 @@ fn draw_list(
                 draw.label(seg_rect, segment, meta_font, rgb);
                 if let Some(tag) = tag {
                     // Tag hits register after the card hit below, so
-                    // they win their own small rect.
+                    // they win their own rect: 24 points tall, the
+                    // smallest standard target, centred on the meta
+                    // line (the painted text is shorter).
                     pending_tag_hits.push((
                         Rect::new(
                             rect.left() + (seg_rect.left() - shown.left()),
-                            card_centres(rect, draw.zoom).1 - draw.z(10.0),
+                            card_centres(rect, draw.zoom).1 - draw.z(12.0),
                             seg_rect.width,
-                            draw.z(20.0),
+                            draw.z(24.0),
                         ),
                         Hit::Tag(tag.clone()),
                     ));
@@ -1237,11 +1239,13 @@ fn draw_list(
                 draw.z(20.0),
             );
             let _ = draw.button(btn, "Repair", ButtonKind::DangerGhost, true);
+            // The hit rect is 24 points tall (the smallest
+            // standard target) around the 20-point painted button.
             Some(Rect::new(
                 rect.right() - pad - repair_w,
-                card_centres(rect, draw.zoom).1 - draw.z(10.0),
+                card_centres(rect, draw.zoom).1 - draw.z(12.0),
                 repair_w,
-                draw.z(20.0),
+                draw.z(24.0),
             ))
         } else {
             None
