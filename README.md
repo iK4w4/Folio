@@ -34,7 +34,7 @@ Screenshots may lag the current release.
 </p>
 
 <p align="center">
-  <img src="screenshots/light-preview.jpg?v=20261230" alt="Folio in light mode, reading a formatted note">
+  <img src="screenshots/light-preview.jpg?v=20261230b" alt="Folio in light mode, reading a formatted note">
 </p>
 
 <p align="center">
