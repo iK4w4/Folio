@@ -30,15 +30,15 @@
 Screenshots may lag the current release.
 
 <p align="center">
-  <img src="screenshots/dark-split.jpg?v=20261230" alt="Folio in dark mode, editing and previewing a note side by side">
+  <img src="screenshots/dark-split.jpg?v=20261230c" alt="Folio in dark mode, editing and previewing a note side by side">
 </p>
 
 <p align="center">
-  <img src="screenshots/light-preview.jpg?v=20261230b" alt="Folio in light mode, reading a formatted note">
+  <img src="screenshots/light-preview.jpg?v=20261230c" alt="Folio in light mode, reading a formatted note">
 </p>
 
 <p align="center">
-  <img src="screenshots/preferences-appearance.jpg?v=20261230" alt="Preferences, choosing one of the seventeen color palettes">
+  <img src="screenshots/preferences-appearance.jpg?v=20261230c" alt="Preferences, choosing one of the seventeen color palettes">
 </p>
 
 ## Download
