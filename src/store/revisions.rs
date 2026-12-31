@@ -1,16 +1,13 @@
 //! Previous versions: every save keeps the text as it was before,
-//! in `History/<fileName>/<yyyyMMdd-HHmmss>.md`. Bursts inside
-//! twenty seconds merge into one version, the newest fifty stay,
-//! and the exact original bytes of an older-format note are kept
-//! once as a `.bin` beside them.
+//! in `History/<fileName>/<yyyyMMdd-HHmmss>.md`. The newest fifty
+//! stay, and the exact original bytes of an older-format note are
+//! kept once as a `.bin` beside them.
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
-use crate::model::fnv::fnv1a_hex;
 use crate::model::names::{MAX_CONTENT_BYTES, is_safe_bare_md_name};
 use crate::model::notes::{has_md_extension, is_symlink_path, moment_of, read_note_file};
 use crate::model::time::Moment;
@@ -83,13 +80,41 @@ impl Store {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if is_history_stamp(&name, ".bin") {
+                // Only an exact byte copy proves this original is
+                // kept: a same-named note in another folder may
+                // have different original bytes. Size first: a
+                // kept file of any other size cannot match, and
+                // reading a huge planted one whole just to learn
+                // that is an unbounded allocation. The read
+                // itself is capped at one byte past the expected
+                // length, so a file growing under the check is
+                // bounded too.
+                if is_history_stamp(&name, ".bin")
+                    && !crate::model::notes::is_symlink_path(&entry.path())
+                    && entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() == bytes.len() as u64)
+                    && fs::File::open(entry.path()).is_ok_and(|file| {
+                        use std::io::Read;
+                        let mut kept = Vec::new();
+                        file.take(bytes.len() as u64 + 1)
+                            .read_to_end(&mut kept)
+                            .is_ok()
+                            && kept.as_slice() == bytes
+                    })
+                {
                     return None;
                 }
             }
         }
-        let id = format!("{}.bin", Moment::now().local().history_name());
-        match atomic::write(&dir.join(&id), bytes) {
+        let base = Moment::now().local().history_name();
+        let mut dest = dir.join(format!("{base}.bin"));
+        let mut n = 2u32;
+        while dest.symlink_metadata().is_ok() {
+            dest = dir.join(format!("{base}-{n}.bin"));
+            n += 1;
+        }
+        match atomic::write(&dest, bytes) {
             Ok(()) => None,
             Err(cause) => {
                 let warning = format!(
@@ -102,36 +127,34 @@ impl Store {
         }
     }
 
-    /// Keep `previous_content` as a version, unless it is already
-    /// the newest snapshot or the merge window says no. `force`
-    /// bypasses the window (no history yet, or an outside change
-    /// is being overwritten, whose text must not be lost to the
-    /// window). A failed snapshot never fails the save it
-    /// precedes, but it is reported: the returned warning is
-    /// surfaced in the save outcome.
+    /// Keep `previous_content` as a version. A failed snapshot
+    /// never fails the save it precedes, but it is reported: the
+    /// returned warning is surfaced in the save outcome.
+    ///
+    /// History directories are keyed by bare name, shared by
+    /// same-named notes in different folders, and snapshots carry
+    /// no note identity. The newest snapshot may therefore always
+    /// belong to another note: neither byte equality with it nor
+    /// a recent timestamp can safely discard this text, so there
+    /// is no deduplication and no merge window. (`force` is kept
+    /// in the signature for its callers; every snapshot is now
+    /// kept the way a forced one was.)
     pub(crate) fn snapshot_revision(
         &self,
         file_name: &str,
         previous_content: &str,
-        force: bool,
+        _force: bool,
     ) -> Option<String> {
         if previous_content.len() > MAX_CONTENT_BYTES {
             return Some("The previous version was too large to keep in History.".to_string());
         }
         let dir = self.history_dir().join(file_name);
         let mut snapshots: Vec<PathBuf> = Vec::new();
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if path.is_file() && !is_symlink_path(&path) && is_history_stamp(&name, ".md") {
-                    if let Ok(meta) = entry.metadata()
-                        && let Ok(modified) = meta.modified()
-                        && newest.as_ref().is_none_or(|(at, _)| modified > *at)
-                    {
-                        newest = Some((modified, path.clone()));
-                    }
                     snapshots.push(path);
                 }
             }
@@ -140,26 +163,6 @@ impl Store {
         // history exists to return from; a brand-new note's empty
         // start is not a version.
         if previous_content.is_empty() && snapshots.is_empty() {
-            return None;
-        }
-        // Already the newest snapshot, byte for byte: nothing to
-        // keep, whatever the clock says.
-        if let Some((_, newest_path)) = &newest {
-            let read = read_note_file(newest_path);
-            if read.load_error.is_none()
-                && fnv1a_hex(read.content.as_bytes()) == fnv1a_hex(previous_content.as_bytes())
-                && read.content == previous_content
-            {
-                return None;
-            }
-        }
-        if !force
-            && let Some((newest_at, _)) = &newest
-            && newest_at
-                .elapsed()
-                .map(|age| age < Duration::from_secs(20))
-                .unwrap_or(false)
-        {
             return None;
         }
         // Two forced snapshots inside one second both land: the
@@ -208,7 +211,7 @@ impl Store {
         let new_history = self.history_dir().join(new_name);
         if old_history.is_dir()
             && !new_history.exists()
-            && let Err(cause) = atomic::rename_with_retry_locked(&old_history, &new_history)
+            && let Err(cause) = atomic::rename_new_with_retry_locked(&old_history, &new_history)
         {
             self.log_line(&format!(
                 "could not move history for {old_name} to {new_name}: {cause}"
@@ -301,6 +304,9 @@ mod tests {
     use crate::model::scratch::Scratch;
 
     #[test]
+    // Name kept from the ported suite (tests/guards.rs pins
+    // it); the assertions now pin the opposite behaviour: no
+    // throttle may drop a state that could be another note's.
     fn revision_snapshot_throttles_within_a_minute() {
         let scratch = Scratch::new("revision-throttle");
         let store = Store::for_test(scratch.path());
@@ -308,16 +314,24 @@ mod tests {
         store.snapshot_revision(name, "version one", false);
         let first = store.revisions("", name);
         assert_eq!(first.len(), 1, "the first snapshot must be written");
-        // A second snapshot inside the merge window is skipped.
-        store.snapshot_revision(name, "version two", false);
+
+        // Identical bytes can be the previous state of a
+        // same-named note in another folder, so content
+        // deduplication against the newest snapshot is not safe.
+        store.snapshot_revision(name, "version one", false);
         let second = store.revisions("", name);
-        assert_eq!(
-            second.len(),
-            1,
-            "snapshots within the 20 s merge window must be throttled"
-        );
+        assert_eq!(second.len(), 2, "an identical state must not be dropped");
+
+        // Likewise, a recent newest snapshot can belong to the
+        // other note: no merge window may drop this state.
+        store.snapshot_revision(name, "version two", false);
+        let third = store.revisions("", name);
+        assert_eq!(third.len(), 3, "a recent state must not be dropped");
         let content = store.read_revision("", name, &first[0].id).unwrap();
         assert_eq!(content, "version one");
+        assert!(third.iter().any(|revision| {
+            store.read_revision("", name, &revision.id).unwrap() == "version two"
+        }));
     }
 
     #[test]
@@ -417,5 +431,55 @@ mod extra_tests {
             dir.join("my-own-notes.md").is_file(),
             "hand-placed file survives pruning"
         );
+    }
+
+    #[test]
+    fn different_raw_originals_sharing_a_name_are_both_kept() {
+        let scratch = Scratch::new("revision-distinct-originals");
+        let store = Store::for_test(scratch.path());
+        let name = "shared-original.md";
+        assert!(store.snapshot_raw_bytes(name, &[1, 2, 3]).is_none());
+        assert!(store.snapshot_raw_bytes(name, &[1, 2, 3]).is_none());
+        assert!(store.snapshot_raw_bytes(name, &[1, 2, 3, 4]).is_none());
+        let mut kept: Vec<Vec<u8>> = store
+            .revisions("", name)
+            .iter()
+            .filter(|r| r.is_binary)
+            .map(|r| fs::read(store.history_dir().join(name).join(&r.id)).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, vec![vec![1, 2, 3], vec![1, 2, 3, 4]]);
+    }
+
+    #[test]
+    fn a_huge_kept_original_is_size_gated_not_read_whole() {
+        let scratch = Scratch::new("revision-huge-bin");
+        let store = Store::for_test(scratch.path());
+        let name = "legacy.md";
+        let dir = store.history_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        // A timestamp-shaped .bin far larger than the original
+        // being kept: it cannot be an exact copy, and judging
+        // that must not read it whole.
+        let huge = fs::File::create(dir.join("20260101-000000.bin")).unwrap();
+        huge.set_len(16 * 1024 * 1024).unwrap();
+        drop(huge);
+        assert!(store.snapshot_raw_bytes(name, &[1, 2, 3]).is_none());
+        let kept: Vec<Vec<u8>> = store
+            .revisions("", name)
+            .iter()
+            .filter(|r| r.is_binary && r.size_bytes == 3)
+            .map(|r| fs::read(dir.join(&r.id)).unwrap())
+            .collect();
+        assert_eq!(kept, vec![vec![1, 2, 3]], "the real original is kept");
+        // And the exact copy is still recognised without a
+        // second file landing.
+        assert!(store.snapshot_raw_bytes(name, &[1, 2, 3]).is_none());
+        let small = store
+            .revisions("", name)
+            .iter()
+            .filter(|r| r.is_binary && r.size_bytes == 3)
+            .count();
+        assert_eq!(small, 1);
     }
 }

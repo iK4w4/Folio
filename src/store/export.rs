@@ -3,7 +3,7 @@
 //! Documents; and restoring missing notes from the backup without
 //! overwriting anything live, with 1.1.0's exact messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,8 +11,7 @@ use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
 use crate::model::backup::{self, Integrity};
 use crate::model::names::{MAX_CONTENT_BYTES, is_safe_bare_md_name, name_identity};
-use crate::model::notes::{list_note_names, list_trash_names, read_note_file};
-use crate::model::registries::read_text_lossy;
+use crate::model::notes::{has_md_extension, read_note_file};
 use crate::store::Store;
 
 /// An export file format for one note or all notes.
@@ -96,6 +95,40 @@ pub struct BackupCopyReport {
     pub message: String,
 }
 
+/// Live note keys as (folder directory, name identity): the root
+/// and one level of folders, exactly where notes live. A same-named
+/// note in another folder is a different note and must not make a
+/// restore skip this one as already present.
+fn live_name_keys(notes_dir: &Path) -> HashSet<(PathBuf, String)> {
+    let mut keys = HashSet::new();
+    let scan = |dir: &Path, keys: &mut HashSet<(PathBuf, String)>| {
+        if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(dir)) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_file() && !kind.is_symlink())
+                    && has_md_extension(&entry.path())
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    keys.insert((dir.to_path_buf(), name_identity(name)));
+                }
+            }
+        }
+    };
+    scan(notes_dir, &mut keys);
+    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(notes_dir)) {
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            {
+                scan(&entry.path(), &mut keys);
+            }
+        }
+    }
+    keys
+}
+
 impl Store {
     /// The export file name for a note in a format: sanitised
     /// stem plus the format extension.
@@ -155,15 +188,122 @@ impl Store {
     }
 
     fn write_export(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let dest = Self::free_export_path(dir, file_name, bytes);
-        if dest.is_file()
-            && fs::metadata(&dest).is_ok_and(|meta| meta.len() == bytes.len() as u64)
-            && fs::read(&dest).is_ok_and(|existing| existing == bytes)
-        {
-            return Ok(dest);
+        // Name selection is only a hint: another export or program
+        // can claim the chosen path before the write. Publishing
+        // no-replace closes that gap; a lost race picks the next
+        // free name instead of overwriting what arrived.
+        for _ in 0..1000 {
+            let dest = Self::free_export_path(dir, file_name, bytes);
+            if dest.is_file()
+                && !crate::model::notes::is_symlink_path(&dest)
+                && fs::metadata(&dest).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+                && fs::read(&dest).is_ok_and(|existing| existing == bytes)
+            {
+                return Ok(dest);
+            }
+            match atomic::write_new_with_budget(&dest, bytes, atomic::RENAME_BUDGET_FULL_MS) {
+                Ok(()) => return Ok(dest),
+                Err(cause) if cause.kind == Kind::NameExists => continue,
+                Err(cause) => return Err(cause),
+            }
         }
-        atomic::write(&dest, bytes)?;
-        Ok(dest)
+        Err(Error::new(Kind::Io, "could not find a free export name").with_path(dir))
+    }
+
+    /// Stream a copy to a newly created destination without
+    /// replacing an existing file: `create_new` is the atomic
+    /// existence check, and `NameExists` asks the caller to pick
+    /// the next name. A partial copy is left in place on error:
+    /// removing by pathname could delete a replacement another
+    /// process created after this call's handle closed.
+    /// Stream-compare a file with expected bytes.
+    fn file_has_bytes(path: &Path, expected: &[u8]) -> bool {
+        use std::io::Read;
+        let Ok(mut file) = fs::File::open(crate::model::paths::verbatim(path)) else {
+            return false;
+        };
+        let mut offset = 0usize;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let end = offset + read;
+                    if end > expected.len() || expected[offset..end] != buffer[..read] {
+                        return false;
+                    }
+                    offset = end;
+                }
+                Err(_) => return false,
+            }
+        }
+        offset == expected.len()
+    }
+
+    /// Bounded backup snapshot: a malformed huge file is a
+    /// recoverable error, never an unbounded allocation, and
+    /// an unreadable one is an error, never an empty backup.
+    fn read_backup_snapshot(path: &Path) -> Result<Vec<u8>> {
+        Self::read_backup_bounded(path, "make a safety copy")
+    }
+
+    fn read_backup_bounded(path: &Path, action: &str) -> Result<Vec<u8>> {
+        use std::io::Read;
+        const MAX: u64 = 256 * 1024 * 1024;
+        let too_large = || {
+            Error::new(
+                Kind::TooLarge,
+                format!("This backup is too large to {action} (256 MiB limit)."),
+            )
+            .with_path(path)
+        };
+        let unreadable = |cause: std::io::Error| {
+            Error::caused(Kind::Io, "cannot read the backup file", cause).with_path(path)
+        };
+        let file = fs::File::open(crate::model::paths::verbatim(path)).map_err(unreadable)?;
+        if file.metadata().map_err(unreadable)?.len() > MAX {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
+        if bytes.len() as u64 > MAX {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
+    fn copy_export_new(source: &Path, dest: &Path) -> Result<()> {
+        let mut input = fs::File::open(crate::model::paths::verbatim(source))?;
+        let mut output = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(crate::model::paths::verbatim(dest))
+        {
+            Ok(file) => file,
+            Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::new(
+                    Kind::NameExists,
+                    "A file already exists at the export path.",
+                )
+                .with_path(dest));
+            }
+            Err(cause) => {
+                return Err(
+                    Error::caused(Kind::Io, "cannot create the export file", cause).with_path(dest),
+                );
+            }
+        };
+        let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+        drop(output);
+        drop(input);
+        if let Err(cause) = result {
+            return Err(
+                Error::caused(Kind::Io, "cannot copy the export file", cause).with_path(dest),
+            );
+        }
+        Ok(())
     }
 
     /// Export one note in a format into a directory. An
@@ -202,13 +342,17 @@ impl Store {
             // reading the whole oversize file.
             let mut dest = dir.join(&export_name);
             let mut n = 1u32;
-            while dest.symlink_metadata().is_ok() {
-                let stem = crate::model::names::md_stem(&export_name);
-                dest = dir.join(format!("{stem}_{n}.{}", format.extension()));
-                n += 1;
+            loop {
+                match Self::copy_export_new(&path, &dest) {
+                    Ok(()) => return Ok(dest),
+                    Err(cause) if cause.kind == Kind::NameExists && n < 1000 => {
+                        let stem = crate::model::names::md_stem(&export_name);
+                        dest = dir.join(format!("{stem}_{n}.{}", format.extension()));
+                        n += 1;
+                    }
+                    Err(cause) => return Err(cause),
+                }
             }
-            atomic::copy_atomic(&path, &dest, atomic::RENAME_BUDGET_FULL_MS)?;
-            return Ok(dest);
         }
         if let Some(error) = &read.load_error {
             return Err(Error::new(
@@ -366,22 +510,26 @@ impl Store {
         let _backup = self.lock_backup();
         let src = self.backup_path();
         let previous = self.previous_backup_path();
-        let tally_at_scan = self.tally_snapshot();
-        let notes = self.scan_notes()?;
+        let (tally_at_scan, notes) = {
+            let _registry = self.lock_registry();
+            (self.tally_snapshot(), self.scan_notes()?)
+        };
         let (chosen, source) = match self.rewrite_backup_locked(&notes, tally_at_scan, documents) {
             Ok(_) => (src.clone(), BackupCopySource::Regenerated),
             Err(cause) => {
                 let main_ok = src.is_file()
-                    && read_text_lossy(&src)
-                        .is_some_and(|text| backup::integrity(&text) != Integrity::Invalid);
+                    && Self::read_backup_snapshot(&src).is_ok_and(|bytes| {
+                        backup::integrity(&String::from_utf8_lossy(&bytes)) != Integrity::Invalid
+                    });
                 if main_ok {
                     self.log_line(
                         "export_backup: regeneration was refused; copying the current verified backup",
                     );
                     (src.clone(), BackupCopySource::Current)
                 } else if previous.is_file()
-                    && read_text_lossy(&previous)
-                        .is_some_and(|text| backup::integrity(&text) != Integrity::Invalid)
+                    && Self::read_backup_snapshot(&previous).is_ok_and(|bytes| {
+                        backup::integrity(&String::from_utf8_lossy(&bytes)) != Integrity::Invalid
+                    })
                 {
                     self.log_line(
                         "export_backup: the newest backup is unusable; copying the previous generation",
@@ -394,10 +542,45 @@ impl Store {
         };
         let dir = self.backup_copy_dir(documents);
         // Free name against different content; identical reused.
-        let chosen_bytes = fs::read(&chosen)?;
-        let dest = Self::free_export_path(&dir, "All Notes.txt", &chosen_bytes);
-        if !(dest.is_file() && fs::read(&dest).is_ok_and(|existing| existing == chosen_bytes)) {
-            atomic::copy_atomic(&chosen, &dest, atomic::RENAME_BUDGET_FULL_MS)?;
+        let chosen_bytes = Self::read_backup_snapshot(&chosen)?;
+        if backup::integrity(&String::from_utf8_lossy(&chosen_bytes)) == Integrity::Invalid {
+            return Err(Error::new(
+                Kind::Io,
+                "The backup changed before it could be copied. No backup copy was saved.",
+            )
+            .with_path(&chosen));
+        }
+        let mut dest = None;
+        for _ in 0..1000 {
+            let candidate = Self::free_export_path(&dir, "All Notes.txt", &chosen_bytes);
+            if candidate.is_file()
+                && !crate::model::notes::is_symlink_path(&candidate)
+                && Self::file_has_bytes(&candidate, &chosen_bytes)
+            {
+                dest = Some(candidate);
+                break;
+            }
+            match Self::copy_export_new(&chosen, &candidate) {
+                Ok(()) => {
+                    dest = Some(candidate);
+                    break;
+                }
+                Err(cause) if cause.kind == Kind::NameExists => continue,
+                Err(cause) => return Err(cause),
+            }
+        }
+        let Some(dest) = dest else {
+            return Err(Error::new(Kind::Io, "could not find a free export name").with_path(&dir));
+        };
+        // The copy streamed a separate read of a mutable path:
+        // success only when the destination holds the verified
+        // snapshot bytes exactly.
+        if !Self::file_has_bytes(&dest, &chosen_bytes) {
+            return Err(Error::new(
+                Kind::Io,
+                "The backup changed while it was being copied, so the copy could not be verified. Try again.",
+            )
+            .with_path(&dest));
         }
         let message = match source {
             BackupCopySource::Regenerated => {
@@ -432,23 +615,28 @@ impl Store {
     /// message is 1.1.0's, word for word.
     pub fn restore_backup(&self) -> Result<String> {
         self.check_top_dirs()?;
-        let _registry = self.lock_registry();
+        // Lock order everywhere: backup, then registry.
         let _backup = self.lock_backup();
+        let _registry = self.lock_registry();
         let main_path = self.backup_path();
         let prev_path = self.previous_backup_path();
         if !main_path.exists() && !prev_path.exists() {
             return Ok("No backup file 'All Notes.txt' found next to the executable.".to_string());
         }
-        let main_content = if main_path.exists() {
-            read_text_lossy(&main_path).unwrap_or_default()
-        } else {
-            String::new()
+        // Bounded like every other backup read, and a present
+        // but unreadable (or over-cap) generation is an error:
+        // reading it as empty would report "no backup" or fall
+        // back past a backup that is really there.
+        let read_generation = |path: &Path| -> Result<String> {
+            if path.exists() {
+                let bytes = Self::read_backup_bounded(path, "restore from")?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                Ok(String::new())
+            }
         };
-        let prev_content = if prev_path.exists() {
-            read_text_lossy(&prev_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let main_content = read_generation(&main_path)?;
+        let prev_content = read_generation(&prev_path)?;
         // Each integrity check hashes the whole file; judge
         // each generation once and reuse the verdict.
         let main_integrity = backup::integrity(&main_content);
@@ -485,42 +673,110 @@ impl Store {
             return Ok("The backup file 'All Notes.txt' is empty.".to_string());
         }
         let entries_empty = entries.is_empty();
-        let mut existing_names = list_note_names(&self.notes_dir());
-        let trashed_names = list_trash_names(&self.trash_dir());
-        let mut restored_count = 0usize;
-        let mut failures = 0usize;
-        let mut skipped_trashed = 0usize;
-        let mut skipped_oversize = 0usize;
+        let notes_dir = self.notes_dir();
+        let mut existing_names = live_name_keys(&notes_dir);
         // Resolving a folder that does not exist yet scans the
         // notes folder; a backup naming thousands of folders
         // must not pay that scan per entry.
         let mut folder_dirs: HashMap<String, PathBuf> = HashMap::new();
+        let folder_dir = |folder: &str, folder_dirs: &mut HashMap<String, PathBuf>| {
+            folder_dirs
+                .entry(folder.to_string())
+                .or_insert_with(|| {
+                    self.resolve_folder_dir(folder)
+                        .unwrap_or_else(|_| notes_dir.clone())
+                })
+                .clone()
+        };
+        // Trashed notes sit flat in Trash/; the folder each came
+        // from is in the trash registry, not the path. Key the
+        // suppression by that folder (and the original name, for
+        // collision-renamed trash files), so a trashed Work note
+        // neither resurrects into Work nor suppresses a missing
+        // root note of the same name. A trash file with no record
+        // has an unknown folder: it suppresses every folder, as
+        // before, rather than risk resurrecting a deleted note.
+        // An unreadable Trash stops the restore outright: guessing
+        // empty could resurrect everything in it.
+        let mut trashed_names: HashSet<(PathBuf, String)> = HashSet::new();
+        let mut trashed_unknown: HashSet<String> = HashSet::new();
+        let trash_dir = self.trash_dir();
+        if trash_dir.symlink_metadata().is_ok() {
+            let trash_entries = self.read_trash_entries();
+            let listing = fs::read_dir(crate::model::paths::verbatim(&trash_dir)).map_err(
+                |cause| {
+                    Error::caused(
+                        Kind::Io,
+                        "Trash could not be read, so restore was cancelled rather than risk resurrecting deleted notes.",
+                        cause,
+                    )
+                    .with_path(&trash_dir)
+                },
+            )?;
+            for item in listing {
+                let entry = item.map_err(|cause| {
+                    Error::caused(
+                        Kind::Io,
+                        "Trash could not be read, so restore was cancelled rather than risk resurrecting deleted notes.",
+                        cause,
+                    )
+                    .with_path(&trash_dir)
+                })?;
+                if !entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_file() && !kind.is_symlink())
+                    || !has_md_extension(&entry.path())
+                {
+                    continue;
+                }
+                let Some(disk_name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let mut recorded = false;
+                for record in &trash_entries {
+                    if name_identity(&record.file_name) == name_identity(&disk_name) {
+                        recorded = true;
+                        let original = if record.original_name.is_empty() {
+                            &record.file_name
+                        } else {
+                            &record.original_name
+                        };
+                        let dir = folder_dir(&record.folder, &mut folder_dirs);
+                        trashed_names.insert((dir, name_identity(original)));
+                    }
+                }
+                if !recorded {
+                    trashed_unknown.insert(name_identity(&disk_name));
+                }
+            }
+        }
+        let mut restored_count = 0usize;
+        let mut failures = 0usize;
+        let mut tallied_trashed: std::collections::HashSet<(PathBuf, String)> =
+            std::collections::HashSet::new();
+        let mut skipped_oversize = 0usize;
         for entry in entries {
             if !is_safe_bare_md_name(&entry.file_name) {
                 failures += 1;
                 continue;
             }
-            let key = name_identity(&entry.file_name);
+            // An invalid folder lands the note in the root rather
+            // than skipping it.
+            let target_dir = folder_dir(&entry.folder, &mut folder_dirs);
+            let key = (target_dir.clone(), name_identity(&entry.file_name));
             if existing_names.contains(&key) {
                 continue;
             }
-            if trashed_names.contains(&key) {
-                skipped_trashed += 1;
+            if trashed_names.contains(&key)
+                || trashed_unknown.contains(&name_identity(&entry.file_name))
+            {
+                tallied_trashed.insert(key);
                 continue;
             }
             if entry.content.len() > MAX_CONTENT_BYTES {
                 skipped_oversize += 1;
                 continue;
             }
-            // An invalid folder lands the note in the root rather
-            // than skipping it.
-            let target_dir = folder_dirs
-                .entry(entry.folder.clone())
-                .or_insert_with(|| {
-                    self.resolve_folder_dir(&entry.folder)
-                        .unwrap_or_else(|_| self.notes_dir())
-                })
-                .clone();
             if !target_dir.exists() {
                 let _ = fs::create_dir_all(&target_dir);
             }
@@ -552,7 +808,11 @@ impl Store {
         // departure, so the next backup rewrite passes its guard.
         // The tally is keyed by the backup it came from, so
         // restoring the same backup twice cannot tally twice.
-        let not_landed = skipped_trashed + skipped_oversize + failures;
+        // Only Trash suppression is a confirmed intentional
+        // departure. Oversize skips and transient failures still
+        // need their backup copies; tallying them would let a
+        // later rewrite discard those notes. Duplicates tally once.
+        let not_landed = tallied_trashed.len();
         if restored_count > 0 || not_landed > 0 {
             // Same hash as fnv1a_hex over main + NUL + previous,
             // without copying both backups into one string.
@@ -564,18 +824,29 @@ impl Store {
             );
             self.tally_restore(&signature, not_landed);
         }
-        let message = if used_previous_for_corruption && restored_count > 0 {
-            let suffix = if failures > 0 {
-                format!(
+        // Oversize skips and failures are missing notes that did
+        // not land: no branch may call that "already present" or
+        // "no missing notes".
+        let issue_suffix = || {
+            let mut suffix = String::new();
+            if failures > 0 {
+                suffix.push_str(&format!(
                     " ({failures} note(s) could not be restored — the destination may be locked or read-only)."
-                )
-            } else {
-                String::new()
-            };
+                ));
+            }
+            if skipped_oversize > 0 {
+                suffix.push_str(&format!(
+                    " ({skipped_oversize} note(s) were over the size limit and were not restored.)"
+                ));
+            }
+            suffix
+        };
+        let message = if used_previous_for_corruption && restored_count > 0 {
             format!(
-                "The newest backup failed its integrity check, so the previous backup was used. Successfully restored {restored_count} missing note(s) without overwriting existing files.{suffix}"
+                "The newest backup failed its integrity check, so the previous backup was used. Successfully restored {restored_count} missing note(s) without overwriting existing files.{}",
+                issue_suffix()
             )
-        } else if used_previous_for_corruption {
+        } else if used_previous_for_corruption && failures == 0 && skipped_oversize == 0 {
             "The newest backup failed its integrity check, and the previous backup had no missing notes to restore."
                 .to_string()
         } else if main_path.exists() && main_integrity == Integrity::Invalid && entries_empty {
@@ -593,20 +864,32 @@ impl Store {
             "The previous backup file 'All Notes.previous.txt' failed its integrity check, so nothing was restored."
                 .to_string()
         } else if restored_count > 0 {
-            let suffix = if failures > 0 {
-                format!(
-                    " ({failures} note(s) could not be restored — the destination may be locked or read-only)."
-                )
-            } else {
-                String::new()
-            };
             format!(
-                "Successfully restored {restored_count} missing note(s) from All Notes.txt without overwriting existing files.{suffix}"
+                "Successfully restored {restored_count} missing note(s) from All Notes.txt without overwriting existing files.{}",
+                issue_suffix()
             )
-        } else if failures > 0 {
-            format!(
-                "{failures} note(s) in the backup could not be restored (the destination may be locked or read-only). No files were overwritten."
-            )
+        } else if failures > 0 || skipped_oversize > 0 {
+            let mut message = String::new();
+            if used_previous_for_corruption {
+                message.push_str(
+                    "The newest backup failed its integrity check, so the previous backup was used. ",
+                );
+            }
+            if failures > 0 {
+                message.push_str(&format!(
+                    "{failures} note(s) in the backup could not be restored (the destination may be locked or read-only)."
+                ));
+            }
+            if skipped_oversize > 0 {
+                if failures > 0 {
+                    message.push(' ');
+                }
+                message.push_str(&format!(
+                    "{skipped_oversize} note(s) in the backup were over the size limit and were not restored."
+                ));
+            }
+            message.push_str(" No files were overwritten.");
+            message
         } else {
             "All notes in backup are already present. No missing notes to restore.".to_string()
         };
@@ -968,14 +1251,135 @@ mod tests {
         let tally_before = store.guard_deletions();
         let message = store.restore_backup().unwrap();
         assert!(
-            message.contains("already present") || message.contains("no missing"),
-            "neither entry may land: {message}"
+            message.contains("over the size limit"),
+            "the oversize omission must be reported: {message}"
         );
+        assert!(!message.contains("already present"), "{message}");
         assert_eq!(
             store.guard_deletions(),
-            tally_before + 2,
-            "the trash skip and the oversize skip are both tallied"
+            tally_before + 1,
+            "only the trashed departure is tallied"
         );
+    }
+
+    #[test]
+    fn restore_scopes_live_and_trashed_names_to_their_folder() {
+        let scratch = Scratch::new("restore-folder-keys");
+        let store = Store::for_test(scratch.path());
+        fs::write(store.notes_dir().join("same.md"), "live root").unwrap();
+        // A trashed Work note: flat file in Trash, folder only in
+        // the registry. It must suppress the Work entry, not root.
+        fs::create_dir_all(store.trash_dir()).unwrap();
+        fs::write(store.trash_dir().join("trashed.md"), "trashed work").unwrap();
+        crate::model::registries::write_trash(
+            &store.trash_registry_path(),
+            &[crate::model::registries::TrashEntry {
+                file_name: "trashed.md".to_string(),
+                folder: "Work".to_string(),
+                trashed_at: "2026-01-01T00:00:00+00:00".to_string(),
+                original_name: String::new(),
+            }],
+        )
+        .unwrap();
+
+        let mut work = make_note("same.md", "work body");
+        work.folder = "Work".to_string();
+        let mut other = make_note("same.md", "other body");
+        other.folder = "Other".to_string();
+        let mut work_trashed = make_note("trashed.md", "must stay trashed");
+        work_trashed.folder = "Work".to_string();
+        let text = backup::render(
+            &[
+                make_note("same.md", "root backup"),
+                work,
+                other,
+                make_note("trashed.md", "root trashed-name body"),
+                work_trashed,
+            ],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(store.backup_path(), text).unwrap();
+
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("restored 3 missing"), "{message}");
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("same.md")).unwrap(),
+            "live root"
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("Work").join("same.md")).unwrap(),
+            "work body"
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("Other").join("same.md")).unwrap(),
+            "other body"
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir().join("trashed.md")).unwrap(),
+            "root trashed-name body"
+        );
+        assert!(
+            !store.notes_dir().join("Work").join("trashed.md").exists(),
+            "the trashed Work note must not be resurrected"
+        );
+    }
+
+    #[test]
+    fn restore_unrecorded_trash_suppresses_every_folder() {
+        let scratch = Scratch::new("restore-trash-unknown");
+        let store = Store::for_test(scratch.path());
+        fs::create_dir_all(store.trash_dir()).unwrap();
+        fs::write(store.trash_dir().join("gone.md"), "deleted somewhere").unwrap();
+        let mut work = make_note("gone.md", "work body");
+        work.folder = "Work".to_string();
+        let text = backup::render(
+            &[make_note("gone.md", "root body"), work],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(store.backup_path(), text).unwrap();
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("already present"), "{message}");
+        assert!(!store.notes_dir().join("gone.md").exists());
+        assert!(!store.notes_dir().join("Work").join("gone.md").exists());
+    }
+
+    #[test]
+    fn previous_restore_failures_are_not_reported_as_no_missing_notes() {
+        let scratch = Scratch::new("restore-previous-failure");
+        let store = Store::for_test(scratch.path());
+        let main_text = backup::render(
+            &[make_note("failedmain.md", "main generation body")],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(
+            store.backup_path(),
+            main_text.replacen("main generation body", "mXin generation body", 1),
+        )
+        .unwrap();
+        let prev_text = backup::render(
+            &[make_note("../not-restored.md", "previous body")],
+            "2026-01-01T00:00:00+00:00",
+        );
+        fs::write(store.previous_backup_path(), prev_text).unwrap();
+        let message = store.restore_backup().unwrap();
+        assert!(message.contains("could not be restored"), "{message}");
+        assert!(message.contains("previous backup was used"), "{message}");
+        assert!(!message.contains("no missing notes"), "{message}");
+    }
+
+    #[test]
+    fn no_replace_export_copy_preserves_an_existing_file() {
+        let scratch = Scratch::new("export-copy-no-replace");
+        let source = scratch.path().join("source.txt");
+        let dest = scratch.path().join("destination.txt");
+        fs::write(&source, "exported bytes").unwrap();
+        fs::write(&dest, "external bytes").unwrap();
+        let error = Store::copy_export_new(&source, &dest).unwrap_err();
+        assert_eq!(error.kind, Kind::NameExists);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "external bytes");
+        let other = scratch.path().join("other.txt");
+        Store::copy_export_new(&source, &other).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "exported bytes");
     }
 
     #[test]
@@ -1294,5 +1698,37 @@ mod hostile_restore_tests {
         assert!(store.notes_dir().join("good.md").is_file());
         assert!(!scratch.path().join("evil.md").exists());
         assert!(!scratch.path().join("outside").exists());
+    }
+
+    #[test]
+    fn backup_copy_byte_verification_rejects_changes() {
+        let scratch = Scratch::new("backup-copy-byte-check");
+        let dest = scratch.path().join("copy.txt");
+        fs::write(&dest, b"verified bytes").unwrap();
+        assert!(Store::file_has_bytes(&dest, b"verified bytes"));
+        fs::write(&dest, b"tampered bytes").unwrap();
+        assert!(!Store::file_has_bytes(&dest, b"verified bytes"));
+        fs::write(&dest, b"verified").unwrap();
+        assert!(!Store::file_has_bytes(&dest, b"verified bytes"));
+    }
+
+    #[test]
+    fn restore_backup_unreadable_or_over_cap_is_an_error_not_empty() {
+        // Present but unreadable: a folder at the backup name.
+        let scratch = Scratch::new("restore-unreadable");
+        let store = Store::for_test(scratch.path());
+        fs::create_dir_all(store.backup_path()).unwrap();
+        let err = store.restore_backup().unwrap_err();
+        assert_eq!(err.kind, Kind::Io, "{}", err.message);
+        // Over the 256 MiB cap: refused before any allocation
+        // of that size, never read as an empty backup.
+        let scratch = Scratch::new("restore-over-cap");
+        let store = Store::for_test(scratch.path());
+        let file = fs::File::create(store.backup_path()).unwrap();
+        file.set_len(256 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        let err = store.restore_backup().unwrap_err();
+        assert_eq!(err.kind, Kind::TooLarge, "{}", err.message);
+        assert!(store.scan_notes().unwrap().is_empty());
     }
 }

@@ -4092,13 +4092,13 @@ impl App {
             Hit::ScopeArchive => self.change_scope(Scope::Archive),
             Hit::ScopeTrash => self.change_scope(Scope::Trash),
             Hit::EmptyTrash => {
-                let file_names: Vec<String> = self
+                let pinned: Vec<(String, String)> = self
                     .state
                     .trash
                     .iter()
-                    .map(|n| n.file_name.clone())
+                    .map(|n| (n.file_name.clone(), n.content_hash.clone()))
                     .collect();
-                let count = file_names.len();
+                let count = pinned.len();
                 self.open_dialog(Dialog::Confirm(Confirm {
                     title: "Empty Trash?".into(),
                     message: format!(
@@ -4106,7 +4106,7 @@ impl App {
                         if count == 1 { "note" } else { "notes" }
                     ),
                     danger: true,
-                    action: ConfirmAction::EmptyTrash { file_names },
+                    action: ConfirmAction::EmptyTrash { pinned },
                     input: None,
                 }));
             }
@@ -5281,13 +5281,13 @@ impl App {
                 if self.state.trash.is_empty() {
                     self.toast("Trash is empty");
                 } else {
-                    let file_names: Vec<String> = self
+                    let pinned: Vec<(String, String)> = self
                         .state
                         .trash
                         .iter()
-                        .map(|n| n.file_name.clone())
+                        .map(|n| (n.file_name.clone(), n.content_hash.clone()))
                         .collect();
-                    let count = file_names.len();
+                    let count = pinned.len();
                     self.open_dialog(Dialog::Confirm(Confirm {
                         title: "Empty Trash?".into(),
                         message: format!(
@@ -5295,7 +5295,7 @@ impl App {
                             if count == 1 { "note" } else { "notes" }
                         ),
                         danger: true,
-                        action: ConfirmAction::EmptyTrash { file_names },
+                        action: ConfirmAction::EmptyTrash { pinned },
                         input: None,
                     }));
                 }
@@ -5590,8 +5590,8 @@ impl App {
                     self.toast("Deleted forever");
                 }
             }
-            ConfirmAction::EmptyTrash { file_names } => {
-                let emptied = self.actions().empty_trash(&file_names);
+            ConfirmAction::EmptyTrash { pinned } => {
+                let emptied = self.actions().empty_trash(&pinned);
                 if self.state.dialog.is_none() {
                     if emptied {
                         self.toast("Trash emptied");

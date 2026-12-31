@@ -26,6 +26,7 @@ pub use settings_io::SettingsImportReport;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -95,6 +96,24 @@ pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
 
 fn lock(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(|taken| taken.into_inner())
+}
+
+/// Read at most `limit` bytes, without rejecting a larger file:
+/// a whole-file bounded read returns `None` past its cap, which
+/// once made every Documents mirror over 4 KiB look like a
+/// foreign file and left the rescue copy stale forever.
+/// Bounded whole-backup read for authentication/comparison: a
+/// malformed huge backup is treated as unreadable (never rotated
+/// over the previous generation), not loaded into memory whole.
+fn read_backup_text(path: &Path) -> Option<String> {
+    registries::read_text_lossy_bounded(path, 256 * 1024 * 1024)
+}
+
+fn read_text_prefix(path: &Path, limit: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl Store {
@@ -757,7 +776,11 @@ impl Store {
             return Ok((settings, false));
         }
         let previous = self.root.join("settings.previous.json");
-        if previous.exists()
+        // A present but unreadable rescue copy is damage, not a
+        // first run. symlink_metadata, so an unreadable file is
+        // not mistaken for an absent one by Path::exists.
+        let previous_present = previous.symlink_metadata().is_ok();
+        if previous_present
             && let Some(data) = registries::read_text_lossy_bounded(&previous, 4 * 1024 * 1024)
             && let Some(settings) = Settings::from_json(&data)
         {
@@ -768,12 +791,16 @@ impl Store {
             });
             return Ok((settings, true));
         }
-        if !main_corrupt {
+        if !main_corrupt && !previous_present {
             return Ok((Settings::default(), false));
         }
         Err(Error::new(
             Kind::Corrupt,
-            "Settings file is corrupt and no readable previous settings were found.",
+            if main_corrupt {
+                "Settings file is corrupt and no readable previous settings were found."
+            } else {
+                "Previous settings are present but unreadable or corrupt; settings were not reset."
+            },
         ))
     }
 
@@ -878,8 +905,7 @@ impl Store {
                 let count = [backup_path.clone(), self.previous_backup_path()]
                     .iter()
                     .find_map(|path| {
-                        registries::read_text_lossy(path)
-                            .and_then(|text| backup::authenticated_count(&text))
+                        read_backup_text(path).and_then(|text| backup::authenticated_count(&text))
                     });
                 self.guard
                     .lock()
@@ -938,13 +964,38 @@ impl Store {
         // entries (same verified trailer hash and header count)
         // with a previous generation already kept need no
         // publish at all; a missing previous still gets one.
-        let existing = registries::read_text_lossy(&backup_path);
-        let main_sound = existing.as_deref().is_some_and(backup::trailer_verifies);
-        let unchanged = !healed
+        let existing_signature = fs::metadata(&backup_path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()));
+        let existing = read_backup_text(&backup_path);
+        // The verified trailer authenticates the file on disk only
+        // if the read belonged to one unchanged file.
+        let existing_stable = existing_signature.is_some()
+            && fs::metadata(&backup_path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+                == existing_signature;
+        let mut main_sound =
+            existing_stable && existing.as_deref().is_some_and(backup::trailer_verifies);
+        let mut unchanged = !healed
             && main_sound
             && existing.as_deref().and_then(backup::trailer_hash) == backup::trailer_hash(&output)
             && existing.as_deref().and_then(backup::total_notes) == Some(count)
             && self.previous_backup_path().is_file();
+        if unchanged {
+            // A delete/truncate after the read must not turn the
+            // skipped publish into a successful flush.
+            let main_unchanged = fs::metadata(&backup_path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+                == existing_signature;
+            if !main_unchanged || !self.previous_backup_path().is_file() {
+                unchanged = false;
+                if !main_unchanged {
+                    main_sound = false;
+                }
+            }
+        }
         if !unchanged {
             // Rotate and publish in one step: the new backup is
             // staged and flushed, the old one is copied aside
@@ -1036,13 +1087,13 @@ impl Store {
                 // Never clobber a file that is not a Folio
                 // backup: the mirror only replaces its own kind.
                 let own_kind = !dest.exists()
-                    || registries::read_text_lossy_bounded(&dest, 4096)
+                    || read_text_prefix(&dest, 4096)
                         .is_some_and(|head| head.starts_with("# FOLIO BACKUP"));
                 // An unchanged library owes no mirror rewrite
                 // either, when the mirror already holds these
                 // exact entries.
                 let mirror_current = unchanged
-                    && registries::read_text_lossy(&dest).is_some_and(|text| {
+                    && read_backup_text(&dest).is_some_and(|text| {
                         backup::trailer_verifies(&text)
                             && backup::trailer_hash(&text) == backup::trailer_hash(&output)
                     });
@@ -1093,8 +1144,13 @@ impl Store {
             guard.generation()
         };
         let _backup = self.lock_backup();
-        let tally_at_scan = self.tally_snapshot();
-        let notes = self.scan_notes()?;
+        // Tally and scan must describe the same library state:
+        // note mutations hold the registry lock, so capture both
+        // under it (lock order everywhere: backup, then registry).
+        let (tally_at_scan, notes) = {
+            let _registry = self.lock_registry();
+            (self.tally_snapshot(), self.scan_notes()?)
+        };
         self.rewrite_backup_locked(&notes, tally_at_scan, documents)?;
         self.guard
             .lock()
@@ -1276,7 +1332,21 @@ impl Store {
     /// to a recovered legacy name so the draft banner offers it
     /// as a root draft; it is never deleted. A body that is the
     /// legacy draft of a hex-named note stays where it is.
+    ///
+    /// Serialised with draft saves under the registry lock: a
+    /// save holds that lock across its body write and registry
+    /// write, so the sweep can never see a live body whose
+    /// record has not landed yet and rename it out from under
+    /// the record that follows.
     pub(crate) fn adopt_orphan_draft_bodies(&self) {
+        let _guard = self.lock_registry();
+        self.adopt_orphan_draft_bodies_locked();
+    }
+
+    /// [`Store::adopt_orphan_draft_bodies`] for callers already
+    /// holding the registry lock (`drafts()` lists under it; the
+    /// mutex is not re-entrant, so locking again would hang).
+    pub(crate) fn adopt_orphan_draft_bodies_locked(&self) {
         if is_symlink_path(&self.drafts_dir()) {
             return;
         }
@@ -1323,7 +1393,7 @@ impl Store {
                     n += 1;
                 }
                 let dest = self.legacy_draft_body_path(&recovered);
-                match atomic::rename_with_retry_locked(&path, &dest) {
+                match atomic::rename_new_with_retry_locked(&path, &dest) {
                     Ok(()) => self.log_line(&format!(
                         "recovered an unregistered draft body as {recovered}"
                     )),
@@ -1512,8 +1582,15 @@ mod tests {
         let err = store.load_settings().unwrap_err();
         assert_eq!(err.kind, Kind::Corrupt);
 
-        // Missing main: defaults.
+        // A missing main does not hide the damaged rescue copy:
+        // defaults here would let a later save cement the reset.
         let _ = fs::remove_file(&main);
+        let err = store.load_settings().unwrap_err();
+        assert_eq!(err.kind, Kind::Corrupt);
+
+        // With neither generation present, this really is a
+        // first run: defaults.
+        let _ = fs::remove_file(&prev);
         let (defaults, _) = store.load_settings().unwrap();
         assert_eq!(defaults.theme, Settings::default().theme);
 
@@ -1570,6 +1647,14 @@ mod tests {
         fs::write(&main, "   \n").unwrap();
         let (recovered, _) = store.load_settings().unwrap();
         assert_eq!(recovered.theme, "light");
+
+        // Empty main plus a corrupt previous copy is damage to
+        // report, not a first run, and neither file is rewritten.
+        fs::write(&prev, "not valid settings").unwrap();
+        let err = store.load_settings().unwrap_err();
+        assert_eq!(err.kind, Kind::Corrupt);
+        assert_eq!(fs::read_to_string(&main).unwrap(), "   \n");
+        assert_eq!(fs::read_to_string(&prev).unwrap(), "not valid settings");
     }
 
     #[test]
@@ -1632,6 +1717,32 @@ mod tests {
             fs::read_to_string(store.previous_backup_path()).unwrap(),
             prev_before,
             "the older generation survives an unchanged reopen"
+        );
+    }
+
+    #[test]
+    fn a_large_documents_mirror_is_recognised_by_its_prefix() {
+        let scratch = Scratch::new("backup-large-mirror");
+        let store = Store::for_test(scratch.path());
+        let documents = scratch.path().join("Documents");
+        let folio = documents.join("Folio");
+        fs::create_dir_all(&folio).unwrap();
+        let mirror = folio.join("All Notes.txt");
+        // Past the old 4096-byte whole-file cap: the mirror must
+        // still be recognised as Folio's own and kept in step.
+        fs::write(
+            &mirror,
+            format!("# FOLIO BACKUP\nstale\n{}", "x".repeat(5000)),
+        )
+        .unwrap();
+        let _note = store.create_note("", "fresh mirror body").unwrap();
+
+        assert!(store.flush_backup(Some(&documents)).unwrap());
+        let mirrored = fs::read_to_string(&mirror).unwrap();
+        assert!(mirrored.starts_with("# FOLIO BACKUP"));
+        assert!(
+            mirrored.contains("fresh mirror body"),
+            "a backup larger than 4096 bytes must not be left stale"
         );
     }
 

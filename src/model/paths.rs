@@ -173,16 +173,33 @@ pub fn migrate_data(from: &Path, to: &Path) -> usize {
     }
     let mut copied = 0;
     let mut failed = 0;
+    // A metadata error other than NotFound is not "nothing to
+    // migrate": treating it as success would write the marker and
+    // strand the originals when winget removes the old folder.
     for name in MIGRATE_DIRS {
         let source = from.join(name);
-        if source.is_dir() && !is_link(&source) {
-            copy_tree(&source, &to.join(name), &mut copied, &mut failed);
+        match std::fs::symlink_metadata(&source) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                copy_tree(&source, &to.join(name), &mut copied, &mut failed);
+            }
+            // Exists but is a link/wrong type: uncopied data
+            // must block the marker, not read as absence.
+            Ok(_) => failed += 1,
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed += 1,
         }
     }
     for name in MIGRATE_FILES {
         let source = from.join(name);
-        if source.is_file() && !is_link(&source) {
-            copy_missing(&source, &to.join(name), &mut copied, &mut failed);
+        match std::fs::symlink_metadata(&source) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                copy_missing(&source, &to.join(name), &mut copied, &mut failed);
+            }
+            // Exists but is a link/wrong type: uncopied data
+            // must block the marker, not read as absence.
+            Ok(_) => failed += 1,
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => failed += 1,
         }
     }
     if failed == 0 {
@@ -202,11 +219,6 @@ pub fn migrate_data(from: &Path, to: &Path) -> usize {
     copied
 }
 
-fn is_link(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
 fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
     let Ok(entries) = std::fs::read_dir(from) else {
         *failed += 1;
@@ -216,7 +228,16 @@ fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
         *failed += 1;
         return;
     }
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                // An entry that cannot be read may be a note:
+                // count it, so the marker waits for a clean pass.
+                *failed += 1;
+                continue;
+            }
+        };
         let name = entry.file_name();
         // A staged-write temp is a write that never landed; copying
         // it would plant a truncated file in the safe folder.
@@ -228,6 +249,8 @@ fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
             continue;
         };
         if kind.is_symlink() {
+            // The link target may hold the only copy.
+            *failed += 1;
             continue;
         }
         let dest = to.join(&name);
@@ -235,7 +258,27 @@ fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
             copy_tree(&entry.path(), &dest, copied, failed);
         } else if kind.is_file() {
             copy_missing(&entry.path(), &dest, copied, failed);
+        } else {
+            *failed += 1;
         }
+    }
+}
+
+/// `Ok(true)`: the name holds a readable regular file, so the
+/// migrated copy is really there. `Ok(false)`: the name is free.
+/// Anything else (a folder, a link, an unreadable file, a metadata
+/// error) must block the marker: assuming it is valid data could
+/// strand the readable source forever.
+fn readable_destination(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            std::fs::File::open(verbatim(path)).map(|_| true)
+        }
+        Ok(_) => Err(std::io::Error::other(
+            "migration destination is not a regular file",
+        )),
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(cause),
     }
 }
 
@@ -243,8 +286,13 @@ fn copy_tree(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
 /// through a temp beside it so the real name only ever holds the
 /// whole file.
 fn copy_missing(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
-    if to.symlink_metadata().is_ok() {
-        return;
+    match readable_destination(to) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(_) => {
+            *failed += 1;
+            return;
+        }
     }
     let Some(parent) = to.parent() else {
         *failed += 1;
@@ -269,7 +317,7 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) 
         // other racing launch); what is there wins, as always.
         // The publish is no-replace, so a destination appearing
         // even after this check is kept, never overwritten.
-        if to.symlink_metadata().is_ok() {
+        if readable_destination(to)? {
             let _ = std::fs::remove_file(&temp);
             return Ok(());
         }
@@ -279,16 +327,19 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) 
             crate::model::atomic::RENAME_BUDGET_FULL_MS,
         ) {
             Ok(()) => Ok(()),
-            Err(cause) if cause.kind == crate::error::Kind::NameExists => Ok(()),
+            Err(cause) if cause.kind == crate::error::Kind::NameExists => {
+                // Losing racer: remove only our duplicate temp.
+                let _ = std::fs::remove_file(&temp);
+                Ok(())
+            }
             Err(cause) => Err(std::io::Error::other(cause.message)),
         }
     })();
     match landed {
-        Ok(()) => {
-            if to.symlink_metadata().is_ok() {
-                *copied += 1;
-            }
-        }
+        Ok(()) => match readable_destination(to) {
+            Ok(true) => *copied += 1,
+            Ok(false) | Err(_) => *failed += 1,
+        },
         Err(_) => {
             let _ = std::fs::remove_file(&temp);
             *failed += 1;
@@ -457,6 +508,52 @@ mod tests {
         assert_eq!(migrate_data(&to, &to), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn source_metadata_errors_leave_migration_to_retry() {
+        let base = std::env::temp_dir().join(format!(
+            "folio-winget-migrate-metadata-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        // NUL fails metadata with InvalidInput, not NotFound, on
+        // both Windows and Unix.
+        let from = base.join("bad\0source");
+        let to = base.join("to");
+        assert_eq!(migrate_data(&from, &to), 0);
+        assert!(!to.join(MIGRATED_MARKER).exists());
+        let from = base.join("from");
+        std::fs::create_dir_all(from.join("Notes")).unwrap();
+        std::fs::write(from.join("Notes").join("a.md"), "note").unwrap();
+        assert_eq!(migrate_data(&from, &to), 1);
+        assert!(to.join(MIGRATED_MARKER).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_non_file_destination_blocks_the_migration_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "folio-winget-migrate-destination-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let from = base.join("from");
+        let to = base.join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("settings.json"), "source").unwrap();
+        std::fs::create_dir_all(to.join("settings.json")).unwrap();
+        assert_eq!(migrate_data(&from, &to), 0);
+        assert!(!to.join(MIGRATED_MARKER).exists());
+        assert!(from.join("settings.json").is_file(), "source left alone");
+        std::fs::remove_dir(to.join("settings.json")).unwrap();
+        assert_eq!(migrate_data(&from, &to), 1);
+        assert_eq!(
+            std::fs::read_to_string(to.join("settings.json")).unwrap(),
+            "source"
+        );
+        assert!(to.join(MIGRATED_MARKER).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_alias_spelling_is_the_same_folder() {

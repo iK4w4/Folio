@@ -161,7 +161,13 @@ fn exe_folder() -> PathBuf {
 pub fn send_to_first_in(folder: &Path, args: &[String], cwd: &Path) -> bool {
     let folder = &crate::model::paths::canonical_folder(folder);
     let payload = encode_payload(args, cwd);
+    // Bounded overall: retries for transient send failures end
+    // by this deadline plus one in-flight send timeout.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     for attempt in 0..20 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         if let Some(window) = window_for_folder(folder) {
             let data = COPYDATASTRUCT {
                 dwData: MAGIC,
@@ -197,18 +203,12 @@ pub fn send_to_first_in(folder: &Path, args: &[String], cwd: &Path) -> bool {
                 }
                 return true;
             }
-            if sent.0 == 0 {
-                // The send itself failed or timed out: the first
-                // copy is hung or gone. Retrying a hung window for
-                // the full wait only delays the message that says so.
-                break;
-            }
-            // Answered, but not taken: the first copy may have made
-            // its window but not be handling messages yet (it is
-            // still starting), so keep trying a little instead of
-            // dropping the arguments on the floor.
+            // Timeout/transient failure or answered-but-not-taken:
+            // the first copy may still be starting or briefly
+            // busy. Retry within the deadline; each pass
+            // re-enumerates, so a destroyed window is not reused.
         }
-        if attempt < 19 {
+        if attempt < 19 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
     }

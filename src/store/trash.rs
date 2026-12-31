@@ -91,8 +91,18 @@ impl Store {
         } else {
             dest
         };
-        atomic::rename_with_retry_locked(path, &dest).map_err(|cause| {
-            Error::caused(Kind::Io, "cannot move the note to Trash", cause).with_path(path)
+        // No-replace: a file planted in Trash under the chosen
+        // name in the gap wins it; the note stays where it was.
+        atomic::rename_new_with_retry_locked(path, &dest).map_err(|cause| {
+            if atomic::is_already_exists(&cause) {
+                Error::new(
+                    Kind::NameExists,
+                    "A file with that name already exists in Trash.",
+                )
+                .with_path(&dest)
+            } else {
+                Error::caused(Kind::Io, "cannot move the note to Trash", cause).with_path(path)
+            }
         })?;
         // Baseline the trashed copy for the watcher: its arrival
         // in Trash is Folio's own doing, not an outside change.
@@ -116,7 +126,7 @@ impl Store {
             },
         });
         if let Err(cause) = registries::write_trash(&self.trash_registry_path(), &entries) {
-            match atomic::rename_with_retry_locked(&dest, path) {
+            match atomic::rename_new_with_retry_locked(&dest, path) {
                 Ok(()) => {
                     self.note_removed(&dest);
                     self.note_written(path, &read_note_file(path).content);
@@ -253,8 +263,15 @@ impl Store {
             ));
         }
         let dest = dest_dir.join(&restore_name);
-        atomic::rename_with_retry_locked(&src, &dest).map_err(|cause| {
-            Error::caused(Kind::Io, "cannot restore the note", cause).with_path(&src)
+        // No-replace: a note planted at the destination in the
+        // gap wins the name; the trashed note stays in Trash.
+        atomic::rename_new_with_retry_locked(&src, &dest).map_err(|cause| {
+            if atomic::is_already_exists(&cause) {
+                Error::new(Kind::NameExists, "A note with that name already exists.")
+                    .with_path(&dest)
+            } else {
+                Error::caused(Kind::Io, "cannot restore the note", cause).with_path(&src)
+            }
         })?;
         self.note_written(&dest, &read_note_file(&dest).content);
         self.note_removed(&src);
@@ -330,16 +347,17 @@ impl Store {
         self.empty_trash_pinned(None)
     }
 
-    /// Destroy the trashed notes a confirmation named, and only
-    /// those: a note that arrived in Trash after the dialog
-    /// opened was never confirmed and survives. `None` empties
-    /// the whole Trash (the unconfirmed callers).
-    pub fn empty_trash_pinned(&self, only: Option<&[String]>) -> Result<usize> {
+    /// Destroy the trashed notes a confirmation named, pinned by
+    /// (file name, content hash): arrivals and replacements after
+    /// the dialog opened were never confirmed and survive. An
+    /// empty hash is no pin. `None` empties the whole Trash.
+    pub fn empty_trash_pinned(&self, only: Option<&[(String, String)]>) -> Result<usize> {
         self.check_top_dirs()?;
         let _guard = self.lock_registry();
         let dir = self.trash_dir();
         let mut emptied: Vec<String> = Vec::new();
         let mut failures = 0usize;
+        let mut conflicts = 0usize;
         if let Ok(read) = fs::read_dir(&dir) {
             for entry in read.flatten() {
                 let path = entry.path();
@@ -347,19 +365,30 @@ impl Store {
                     continue;
                 }
                 if path.is_file() && has_md_extension(&path) {
-                    let named = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|name| {
-                            only.is_none_or(|names| names.iter().any(|n| n == name))
-                        });
-                    if !named {
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                         continue;
+                    };
+                    // Pinned by (name, content hash) like
+                    // delete_permanent_pinned: a replacement that
+                    // took the name after confirmation survives.
+                    let expected = match only {
+                        None => None,
+                        Some(pins) => match pins.iter().find(|pin| pin.0 == name) {
+                            Some(pin) => Some(pin.1.as_str()),
+                            None => continue,
+                        },
+                    };
+                    if let Some(expected) = expected.filter(|hash| !hash.is_empty()) {
+                        let read = read_note_file(&path);
+                        if read.load_error.is_some()
+                            || fnv1a_hex(read.content.as_bytes()) != expected
+                        {
+                            conflicts += 1;
+                            continue;
+                        }
                     }
                     if remove_file_force(&path).is_ok() {
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            emptied.push(name.to_string());
-                        }
+                        emptied.push(name.to_string());
                     } else {
                         failures += 1;
                     }
@@ -397,6 +426,14 @@ impl Store {
             self.remove_history_and_drafts(name);
         }
         // No backup tally, for the same reason as delete_permanent.
+        if conflicts > 0 {
+            return Err(Error::new(
+                Kind::Conflict,
+                format!(
+                    "{conflicts} note(s) in Trash changed since confirmation and were left in Trash."
+                ),
+            ));
+        }
         if failures > 0 {
             return Err(Error::new(
                 Kind::Partial,
@@ -505,7 +542,7 @@ mod tests {
         // Emptying only the confirmed names leaves the later
         // arrival in Trash.
         let gone = store
-            .empty_trash_pinned(Some(&["asked.md".to_string()]))
+            .empty_trash_pinned(Some(&[("asked.md".to_string(), String::new())]))
             .unwrap();
         assert_eq!(gone, 1);
         assert!(!dir.join("asked.md").exists());
@@ -554,5 +591,26 @@ mod tests {
         assert_eq!(store.guard_deletions(), 0);
         assert_eq!(store.guard_count_floor(), Some(1));
         let _ = keep;
+    }
+
+    #[test]
+    fn bulk_empty_skips_replacements() {
+        let scratch = Scratch::new("trash-bulk-content-pin");
+        let store = Store::for_test(scratch.path());
+        let dir = store.trash_dir();
+        fs::write(dir.join("changed.md"), "confirmed").unwrap();
+        fs::write(dir.join("ordinary.md"), "ordinary").unwrap();
+        let pins = vec![
+            ("changed.md".to_string(), fnv1a_hex(b"confirmed")),
+            ("ordinary.md".to_string(), fnv1a_hex(b"ordinary")),
+        ];
+        fs::write(dir.join("changed.md"), "replacement").unwrap();
+        let err = store.empty_trash_pinned(Some(&pins)).unwrap_err();
+        assert_eq!(err.kind, Kind::Conflict);
+        assert_eq!(
+            fs::read_to_string(dir.join("changed.md")).unwrap(),
+            "replacement"
+        );
+        assert!(!dir.join("ordinary.md").exists());
     }
 }

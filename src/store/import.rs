@@ -121,6 +121,39 @@ struct Candidate {
 const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES_VISITED: usize = 20_000;
 
+/// Gather a bounded directory page without hiding per-entry
+/// errors: `flatten()` would drop them and the import would
+/// report nothing for notes it never saw. One directory-level
+/// skip is enough; a skip per unreadable entry could grow the
+/// report without bound.
+fn collect_entries(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+    limit: usize,
+    report: &mut ImportReport,
+) -> Vec<fs::DirEntry> {
+    let mut gathered = Vec::new();
+    let mut first_error = None;
+    for entry in entries.into_iter().take(limit) {
+        match entry {
+            Ok(entry) => gathered.push(entry),
+            Err(cause) => {
+                if first_error.is_none() {
+                    first_error = Some(cause);
+                }
+            }
+        }
+    }
+    if let Some(cause) = first_error {
+        report.skipped.push(ImportSkip {
+            source: dir.to_path_buf(),
+            reason: format!("some entries could not be read ({cause})"),
+        });
+    }
+    gathered.sort_by_key(|entry| entry.file_name());
+    gathered
+}
+
 impl Store {
     /// Import `.md` and `.txt` files from a folder. Originals
     /// are never changed; imported notes are plain `.md` files
@@ -183,8 +216,7 @@ impl Store {
             // learn it is over the cap. Past the cap, which
             // entries were gathered is filesystem order.
             let remaining = MAX_ENTRIES_VISITED.saturating_sub(visited);
-            let mut entries: Vec<_> = entries.flatten().take(remaining + 1).collect();
-            entries.sort_by_key(|entry| entry.file_name());
+            let entries = collect_entries(&dir, entries, remaining + 1, &mut report);
             // Push subfolders in reverse so the walk is sorted.
             let mut subdirs: Vec<(PathBuf, usize, String, bool)> = Vec::new();
             for entry in entries {
@@ -237,6 +269,16 @@ impl Store {
                                 .to_str()
                                 .and_then(clean_folder_name)
                                 .filter(|name| !name.eq_ignore_ascii_case("root"))
+                                .map(|name| {
+                                    // A source folder named Archive is
+                                    // not Folio's archive: imported
+                                    // notes must stay in the main list.
+                                    if Self::is_archive_folder(&name) {
+                                        "Archive (imported)".to_string()
+                                    } else {
+                                        name
+                                    }
+                                })
                                 .unwrap_or_default()
                         } else {
                             top_folder.clone()
@@ -283,22 +325,9 @@ impl Store {
                     });
                     continue;
                 }
-                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                if size > MAX_CONTENT_BYTES as u64 {
-                    report.skipped.push(ImportSkip {
-                        source: path,
-                        reason: "too large to import as a note".to_string(),
-                    });
-                    continue;
-                }
-                total_bytes = total_bytes.saturating_add(size);
-                if total_bytes > options.max_total_bytes {
-                    report.skipped.push(ImportSkip {
-                        source: path,
-                        reason: "import size limit reached".to_string(),
-                    });
-                    continue;
-                }
+                // No metadata size pre-check: directory-entry
+                // sizes can be stale, rejecting a now-valid note.
+                // read_bounded + post-read accounting enforce caps.
                 let bytes = match read_bounded(&path, MAX_CONTENT_BYTES) {
                     Some(bytes) => bytes,
                     None => {
@@ -317,6 +346,19 @@ impl Store {
                     });
                     continue;
                 }
+                // Only an accepted file spends the budget, by the
+                // bytes actually read (metadata can be stale): a
+                // rejected or unreadable file must not starve the
+                // small files after it.
+                let next_total = total_bytes.saturating_add(bytes.len() as u64);
+                if next_total > options.max_total_bytes {
+                    report.skipped.push(ImportSkip {
+                        source: path,
+                        reason: "import size limit reached".to_string(),
+                    });
+                    continue;
+                }
+                total_bytes = next_total;
                 let stem = if lower.ends_with(".txt") {
                     &raw_name[..raw_name.len() - 4]
                 } else {
@@ -407,8 +449,8 @@ impl Store {
                 });
                 continue;
             }
-            total_bytes = total_bytes.saturating_add(content.len() as u64);
-            if total_bytes > 512 * 1024 * 1024 {
+            let next_total = total_bytes.saturating_add(content.len() as u64);
+            if next_total > 512 * 1024 * 1024 {
                 report.skipped.push(ImportSkip {
                     source: path.clone(),
                     reason: "import size limit reached".to_string(),
@@ -422,6 +464,7 @@ impl Store {
             } else {
                 md_stem(&raw_name)
             };
+            total_bytes = next_total;
             candidates.push(Candidate {
                 source: path.clone(),
                 folder: dest_folder.to_string(),
@@ -704,6 +747,59 @@ mod tests {
     }
 
     #[test]
+    fn directory_entry_errors_are_reported_once_without_losing_good_entries() {
+        let scratch = Scratch::new("import-entry-errors");
+        let source = scratch.path().join("incoming");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("one.md"), "one").unwrap();
+        fs::write(source.join("two.md"), "two").unwrap();
+        let mut results: Vec<std::io::Result<fs::DirEntry>> =
+            fs::read_dir(&source).unwrap().collect();
+        results.push(Err(std::io::Error::other("first injected entry error")));
+        results.push(Err(std::io::Error::other("second injected entry error")));
+        let mut report = ImportReport::default();
+        let entries = collect_entries(&source, results, 10, &mut report);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].source, source);
+        assert!(
+            report.skipped[0]
+                .reason
+                .contains("some entries could not be read"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_byte_budget_does_not_consume_it() {
+        let scratch = Scratch::new("import-byte-budget");
+        let store = Store::for_test(scratch.path());
+        let source = scratch.path().join("incoming");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a-too-big.md"), "12345").unwrap();
+        fs::write(source.join("b-fits.md"), "ok").unwrap();
+        let report = store
+            .import_folder(
+                &source,
+                &ImportOptions {
+                    max_total_bytes: 4,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(report.imported[0].file_name, "b-fits.md");
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|skip| skip.source.ends_with("a-too-big.md")
+                    && skip.reason == "import size limit reached"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn import_is_recursive_sanitised_and_never_overwrites() {
         let scratch = Scratch::new("import-basic");
         let store = Store::for_test(scratch.path());
@@ -888,5 +984,21 @@ mod hostile_import_tests {
                 .all(|skip| skip.reason == "not a note file"),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn source_archive_folder_imports_into_main_scope() {
+        let scratch = Scratch::new("import-archive-label");
+        let store = Store::for_test(scratch.path());
+        let source = scratch.path().join("incoming");
+        fs::create_dir_all(source.join("Archive")).unwrap();
+        fs::write(source.join("Archive").join("kept.md"), "still visible").unwrap();
+        let report = store
+            .import_folder(&source, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(report.imported[0].folder, "Archive (imported)");
+        assert_eq!(store.scan_notes_excluding_archive().unwrap().len(), 1);
+        assert!(store.scan_archived_notes().unwrap().is_empty());
     }
 }

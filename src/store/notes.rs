@@ -4,6 +4,7 @@
 //! cannot resurrect a deleted note.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -50,7 +51,131 @@ fn unchanged_since_read(path: &Path, read: &crate::model::notes::NoteRead) -> bo
         && now.content == read.content
 }
 
+/// Whether two reads saw the same version: same decoded text,
+/// same size, same transcode state, both readable.
+fn note_reads_match(a: &crate::model::notes::NoteRead, b: &crate::model::notes::NoteRead) -> bool {
+    a.load_error.is_none()
+        && a.size_bytes == b.size_bytes
+        && a.needs_transcode == b.needs_transcode
+        && fnv1a_hex(a.content.as_bytes()) == fnv1a_hex(b.content.as_bytes())
+        && a.content == b.content
+}
+
+/// Decoded equality is not byte equality for a lossy read: two
+/// different invalid-UTF-8 versions can decode identically. A
+/// noncanonical version matches only when its raw bytes do; an
+/// unavailable comparison fails closed.
+fn noncanonical_raw_bytes_match(
+    path: &Path,
+    read: &crate::model::notes::NoteRead,
+    original: Option<&[u8]>,
+) -> bool {
+    if !read.needs_transcode {
+        return true;
+    }
+    match original {
+        Some(expected) => fs::read(path).is_ok_and(|raw| raw.as_slice() == expected),
+        None => false,
+    }
+}
+
+fn append_revision_warning(slot: &mut Option<String>, warning: Option<String>) {
+    if let Some(warning) = warning {
+        *slot = Some(match slot.take() {
+            Some(previous) => format!("{previous} {warning}"),
+            None => warning,
+        });
+    }
+}
+
 impl Store {
+    /// Preserve a version that reached the note after the final
+    /// conflict check but was present when publish rotated the
+    /// old file aside. The rotation file is non-temporary and is
+    /// kept if preservation fails, so its bytes are never swept
+    /// away. Returns the warning to surface, if any.
+    fn preserve_publish_divergence(&self, disk_name: &str, rotated: &Path) -> Option<String> {
+        let outside = read_note_file(rotated);
+        let warning = if outside.load_error.is_none() && !outside.needs_transcode {
+            // Only canonical UTF-8 is preserved as decoded text; a
+            // lossy read's replacement characters are irreversible,
+            // so its original bytes are kept below instead.
+            self.snapshot_revision(disk_name, &outside.content, true)
+        } else {
+            // Bounded: metadata first, hard cap on the read itself,
+            // so a huge outside version is never loaded whole.
+            let raw = fs::metadata(rotated).and_then(|meta| {
+                if meta.len() > MAX_CONTENT_BYTES as u64 {
+                    return Ok(None);
+                }
+                let mut raw = Vec::new();
+                fs::File::open(rotated)?
+                    .take(MAX_CONTENT_BYTES as u64 + 1)
+                    .read_to_end(&mut raw)?;
+                Ok(Some(raw))
+            });
+            match raw {
+                Ok(Some(raw)) if raw.len() <= MAX_CONTENT_BYTES => {
+                    self.snapshot_raw_bytes(disk_name, &raw)
+                }
+                Ok(_) => Some(format!(
+                    "A version which changed during saving was too large to keep in History; its bytes remain at {}.",
+                    rotated.display()
+                )),
+                Err(cause) => Some(format!(
+                    "A version which changed during saving could not be read for History ({cause}); its bytes remain at {}.",
+                    rotated.display()
+                )),
+            }
+        };
+        if warning.is_none() {
+            let _ = fs::remove_file(rotated);
+        }
+        warning
+    }
+
+    /// Copy a shared, name-keyed history without taking it away
+    /// from a note that keeps the old name. Existing destination
+    /// revisions win; the source remains for the other copy.
+    /// Used when a same-name collision suffixes the incoming
+    /// note: renaming the directory would strip the note that
+    /// stays under the old name of all its revisions.
+    pub(crate) fn copy_shared_history_dir(&self, old_name: &str, new_name: &str) {
+        if old_name == new_name {
+            return;
+        }
+        let source = self.history_dir().join(old_name);
+        let dest = self.history_dir().join(new_name);
+        if crate::model::notes::is_symlink_path(&source)
+            || crate::model::notes::is_symlink_path(&dest)
+        {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&source) else {
+            return;
+        };
+        if let Err(cause) = fs::create_dir_all(&dest) {
+            self.log_line(&format!("could not copy history for {old_name}: {cause}"));
+            return;
+        }
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let from = entry.path();
+            let to = dest.join(entry.file_name());
+            if to.symlink_metadata().is_ok() {
+                continue;
+            }
+            if let Err(cause) = atomic::copy_atomic(&from, &to, atomic::RENAME_BUDGET_LOCKED_MS) {
+                self.log_line(&format!(
+                    "could not copy a history revision for {old_name}: {}",
+                    cause.message
+                ));
+            }
+        }
+    }
+
     /// The whole library, full bodies, newest created first.
     pub fn scan_notes(&self) -> Result<Vec<Note>> {
         self.check_top_dirs()?;
@@ -171,10 +296,31 @@ impl Store {
             ));
         }
         let mut revision_warning = None;
-        if current.needs_transcode
-            && let Ok(raw_bytes) = fs::read(&path)
-        {
-            revision_warning = self.snapshot_raw_bytes(&disk_name, &raw_bytes);
+        let mut legacy_raw_bytes = None;
+        if current.needs_transcode {
+            // The decoded text is not a byte-for-byte backup of
+            // a legacy original. Never transcode over that
+            // original when its preservation read failed: leaving
+            // the file untouched lets the user retry or recover
+            // it manually.
+            let raw_bytes = fs::read(&path).map_err(|cause| {
+                Error::caused(
+                    Kind::Io,
+                    "Could not read the original bytes to preserve this legacy note; save cancelled.",
+                    cause,
+                )
+                .with_path(&path)
+            })?;
+            // Preservation is a prerequisite, not a warning: if the
+            // original bytes could not be kept, publishing would
+            // destroy them. Abort with the file untouched.
+            if let Some(warning) = self.snapshot_raw_bytes(&disk_name, &raw_bytes) {
+                return Err(Error::new(
+                    Kind::Io,
+                    format!("Could not preserve the original bytes; save cancelled: {warning}"),
+                ));
+            }
+            legacy_raw_bytes = Some(raw_bytes);
         }
         if !force
             && let Some(expected) = base_hash
@@ -196,6 +342,19 @@ impl Store {
             if let Some(warning) =
                 self.snapshot_revision(&disk_name, &current.content, force_snapshot)
             {
+                if outside_change {
+                    // The text on disk is not the text the editor
+                    // loaded and exists nowhere else: keeping it
+                    // is a prerequisite, not a warning, exactly
+                    // like the legacy-bytes path above. Abort
+                    // with the outside version untouched.
+                    return Err(Error::new(
+                        Kind::Io,
+                        format!(
+                            "Could not preserve the version changed on disk; save cancelled: {warning}"
+                        ),
+                    ));
+                }
                 revision_warning = Some(warning);
             }
         }
@@ -208,13 +367,39 @@ impl Store {
         // staged temp is dropped, the outside text stays, and
         // the save reports the conflict it is.
         let staged = atomic::stage(&path, content.as_bytes(), atomic::RENAME_BUDGET_LOCKED_MS)?;
-        if !unchanged_since_read(&path, &current) {
+        if !unchanged_since_read(&path, &current)
+            || !noncanonical_raw_bytes_match(&path, &current, legacy_raw_bytes.as_deref())
+        {
             return Err(Error::new(
                 Kind::Conflict,
                 "This note changed on disk since it was loaded.",
             ));
         }
-        staged.commit()?;
+        // Publish rotating the file actually at the destination
+        // aside, rather than assuming it is still `current`: an
+        // outside edit landing after the check above is retained
+        // in the rotation copy and put into History instead of
+        // disappearing in the replace. The rotation name is
+        // non-temporary, so a crash before preservation leaves
+        // the bytes on disk, never swept.
+        let rotated = path.with_file_name(format!(
+            ".folio-publish-{}-{}",
+            std::process::id(),
+            atomic::random_u64()
+        ));
+        staged.commit_rotating(&rotated)?;
+        let published_previous = read_note_file(&rotated);
+        if note_reads_match(&published_previous, &current)
+            && noncanonical_raw_bytes_match(&rotated, &current, legacy_raw_bytes.as_deref())
+        {
+            let _ = fs::remove_file(&rotated);
+        } else if rotated.symlink_metadata().is_ok() {
+            self.log_line(
+                "a note changed while its save was publishing; the outside version was preserved",
+            );
+            let warning = self.preserve_publish_divergence(&disk_name, &rotated);
+            append_revision_warning(&mut revision_warning, warning);
+        }
         self.note_written(&path, content);
         // The draft clear is guarded by the draft bodies
         // themselves, never by the registry hash: a draft parked
@@ -366,17 +551,21 @@ impl Store {
                     candidate_name = format!("{}{suffix}", stem_fitting(stem, &suffix));
                     candidate = dest_dir.join(&candidate_name);
                 }
-                if atomic::rename_with_retry_locked(&old_path, &candidate).is_err() {
+                if atomic::rename_new_with_retry_locked(&old_path, &candidate).is_err() {
                     failures += 1;
                 } else {
                     moved_any = true;
                     self.transfer_pin(&old_folder, &disk_name, &dest_label, &candidate_name);
                     self.retag_draft(&old_folder, &disk_name, &dest_label, &candidate_name);
-                    self.rename_history_dir(&disk_name, &candidate_name);
+                    // The destination copy keeps disk_name and
+                    // its revisions; give the incoming copy its
+                    // own copy of the shared history instead of
+                    // taking the directory away.
+                    self.copy_shared_history_dir(&disk_name, &candidate_name);
                     self.note_removed(&old_path);
                     self.note_written(&candidate, &read_note_file(&candidate).content);
                 }
-            } else if atomic::rename_with_retry_locked(&old_path, &new_path).is_err() {
+            } else if atomic::rename_new_with_retry_locked(&old_path, &new_path).is_err() {
                 failures += 1;
             } else {
                 moved_any = true;
@@ -553,14 +742,26 @@ impl Store {
         }
         let target_name = self.unique_bare_name(&sanitize_bare_md_name(file_name));
         let dest = dir.join(&target_name);
-        atomic::rename_with_retry_locked(&path, &dest).map_err(|cause| {
-            Error::caused(Kind::Io, "cannot rename the note", cause).with_path(&path)
+        atomic::rename_new_with_retry_locked(&path, &dest).map_err(|cause| {
+            if atomic::is_already_exists(&cause) {
+                Error::new(Kind::NameExists, "A note with that name already exists.")
+                    .with_path(&dest)
+            } else {
+                Error::caused(Kind::Io, "cannot rename the note", cause).with_path(&path)
+            }
         })?;
         self.transfer_pin(folder, file_name, &folder_label, &target_name);
         self.transfer_pin(&folder_label, file_name, &folder_label, &target_name);
         self.retag_draft(folder, file_name, &folder_label, &target_name);
         self.retag_draft(&folder_label, file_name, &folder_label, &target_name);
-        self.rename_history_dir(file_name, &target_name);
+        // Another copy may still carry the old name (the
+        // duplicate being repaired away from): it keeps the
+        // shared history, and the repaired note gets a copy.
+        if self.find_note_path(file_name).is_some() {
+            self.copy_shared_history_dir(file_name, &target_name);
+        } else {
+            self.rename_history_dir(file_name, &target_name);
+        }
         self.note_removed(&path);
         self.note_written(&dest, &read_note_file(&dest).content);
         self.mark_changed();
@@ -667,6 +868,37 @@ mod tests {
                 .is_err()
         );
         assert!(!store.notes_dir().join(ghost).is_file());
+    }
+
+    #[test]
+    fn a_version_diverging_at_publish_is_kept_in_history() {
+        let scratch = Scratch::new("save-publish-divergence");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "editor base").unwrap();
+        let rotated = store.notes_dir().join(".folio-publish-test-divergence");
+        fs::write(&rotated, "outside version at publish").unwrap();
+
+        assert_eq!(
+            store.preserve_publish_divergence(&note.file_name, &rotated),
+            None
+        );
+        assert!(
+            store.history_has_entries(&note.file_name),
+            "the outside text must become a revision"
+        );
+        assert!(
+            store.revisions("", &note.file_name).iter().any(|revision| {
+                store
+                    .read_revision("", &note.file_name, &revision.id)
+                    .unwrap()
+                    == "outside version at publish"
+            }),
+            "the preserved revision holds the outside text"
+        );
+        assert!(
+            !rotated.exists(),
+            "the rotation copy is removed only after preservation"
+        );
     }
 
     #[test]
@@ -860,7 +1092,14 @@ mod tests {
                 .is_file(),
             "the history must follow the suffixed name"
         );
-        assert!(!store.history_dir().join(name).exists());
+        assert!(
+            store
+                .history_dir()
+                .join(name)
+                .join("20260101-000000.md")
+                .is_file(),
+            "the note retaining the old name must keep its revisions"
+        );
     }
 
     #[test]
@@ -1238,5 +1477,113 @@ mod extra_tests {
         let backup = fs::read_to_string(store.backup_path()).unwrap();
         assert!(backup.contains("# Total Notes: 1"), "big note backed up");
         assert!(store.backup_warning().is_none());
+    }
+
+    #[test]
+    fn save_aborts_when_legacy_raw_bytes_cannot_be_preserved() {
+        let scratch = Scratch::new("save-legacy-preservation-failure");
+        let store = Store::for_test(scratch.path());
+        let path = store.notes_dir().join("legacy.md");
+        let raw = b"legacy \xFF bytes".to_vec();
+        fs::write(&path, &raw).unwrap();
+        fs::create_dir_all(store.history_dir()).unwrap();
+        fs::write(store.history_dir().join("legacy.md"), "not a directory").unwrap();
+        let err = store
+            .save_note("", "legacy.md", "replacement", None, false)
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Io);
+        assert!(err.message.contains("save cancelled"), "{err:?}");
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn noncanonical_publish_equality_requires_identical_raw_bytes() {
+        let scratch = Scratch::new("publish-legacy-raw-equality");
+        let store = Store::for_test(scratch.path());
+        let a = store.notes_dir().join("a.bin");
+        let b = store.notes_dir().join("b.bin");
+        fs::write(&a, [0xFF, 0xFE, 0x41, 0x00]).unwrap();
+        fs::write(&b, [0xFE, 0xFF, 0x00, 0x41]).unwrap();
+        let current = read_note_file(&a);
+        let outside = read_note_file(&b);
+        assert!(current.needs_transcode && outside.needs_transcode);
+        assert!(note_reads_match(&current, &outside));
+        assert!(!noncanonical_raw_bytes_match(
+            &b,
+            &current,
+            Some(&[0xFF, 0xFE, 0x41, 0x00])
+        ));
+        assert!(noncanonical_raw_bytes_match(
+            &a,
+            &current,
+            Some(&[0xFF, 0xFE, 0x41, 0x00])
+        ));
+        assert!(!noncanonical_raw_bytes_match(&a, &current, None));
+    }
+
+    #[test]
+    fn divergent_legacy_version_is_preserved_byte_for_byte() {
+        let scratch = Scratch::new("publish-divergence-legacy-raw");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "editor base").unwrap();
+        let rotated = store.notes_dir().join(".folio-publish-test-legacy");
+        let raw = b"outside \xFF\xFE version".to_vec();
+        fs::write(&rotated, &raw).unwrap();
+        assert_eq!(
+            store.preserve_publish_divergence(&note.file_name, &rotated),
+            None
+        );
+        let bin = fs::read_dir(store.history_dir().join(&note.file_name))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .expect("raw revision");
+        assert_eq!(fs::read(bin).unwrap(), raw);
+        assert!(!rotated.exists());
+    }
+
+    #[test]
+    fn oversized_publish_divergence_is_retained() {
+        let scratch = Scratch::new("publish-divergence-oversized");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "editor base").unwrap();
+        let rotated = store.notes_dir().join(".folio-publish-test-oversized");
+        fs::write(&rotated, vec![b'x'; MAX_CONTENT_BYTES + 1]).unwrap();
+        let warning = store
+            .preserve_publish_divergence(&note.file_name, &rotated)
+            .expect("warning");
+        assert!(warning.contains("too large"), "{warning}");
+        assert!(rotated.is_file());
+    }
+
+    #[test]
+    fn an_outside_change_whose_snapshot_fails_aborts_the_save() {
+        let scratch = Scratch::new("save-outside-snapshot-fails");
+        let store = Store::for_test(scratch.path());
+        let note = store.create_note("", "editor base").unwrap();
+        let path = store.notes_dir().join(&note.file_name);
+        let base_hash = fnv1a_hex(b"editor base");
+        // An outside edit lands, and History is blocked by a
+        // plain file so its snapshot cannot be kept.
+        fs::write(&path, "outside version").unwrap();
+        fs::create_dir_all(store.history_dir()).unwrap();
+        fs::write(store.history_dir().join(&note.file_name), "not a folder").unwrap();
+        let err = store
+            .save_note(
+                "",
+                &note.file_name,
+                "editor rewrite",
+                Some(&base_hash),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Io, "{}", err.message);
+        assert!(err.message.contains("save cancelled"), "{}", err.message);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "outside version",
+            "the outside version is untouched"
+        );
     }
 }

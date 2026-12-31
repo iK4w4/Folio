@@ -177,7 +177,7 @@ pub enum ConfirmAction {
     /// Pinned to the exact notes counted in the dialog: one
     /// arriving in Trash afterwards was never confirmed.
     EmptyTrash {
-        file_names: Vec<String>,
+        pinned: Vec<(String, String)>,
     },
     /// Pinned to the folder's notes at the dialog: drift means
     /// ask again, nothing moves.

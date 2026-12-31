@@ -288,7 +288,7 @@ fn paragraph_region(text: &str, pos: usize) -> (usize, usize) {
     while line_start > 0 {
         let above_end = line_start - 1;
         let above_start = line_start_before(text, above_end);
-        if text[above_start..above_end].trim().is_empty() {
+        if parse_line(text[above_start..above_end].trim_end_matches('\r')).blank {
             break;
         }
         start = above_start;
@@ -301,7 +301,7 @@ fn paragraph_region(text: &str, pos: usize) -> (usize, usize) {
         let below_end = text[below_start..]
             .find('\n')
             .map_or(text.len(), |i| below_start + i);
-        if text[below_start..below_end].trim().is_empty() {
+        if parse_line(text[below_start..below_end].trim_end_matches('\r')).blank {
             break;
         }
         end = below_end;
@@ -1543,6 +1543,19 @@ impl Ops {
             }
         }
         self.ops = merged;
+        // Apply the first-wins overlap rule once, before both edit
+        // construction and offset mapping, so a skipped op cannot
+        // skew the anchor/caret delta.
+        let mut applied = Vec::new();
+        let mut applied_end = self.ops.first().unwrap().0;
+        for op in self.ops.drain(..) {
+            if op.0 < applied_end {
+                continue;
+            }
+            applied_end = op.0 + op.1;
+            applied.push(op);
+        }
+        self.ops = applied;
         let start = self.ops.first().unwrap().0;
         let end = self
             .ops
@@ -1875,13 +1888,21 @@ fn looks_like_url(s: &str) -> bool {
     let host = s.split('/').next().unwrap_or("");
     let host = host.strip_prefix("www.").unwrap_or(host);
     match host.rsplit_once('.') {
-        Some((name, tld)) => {
-            !name.is_empty()
-                && tld.len() >= 2
+        Some((_, tld)) => {
+            tld.len() >= 2
                 && tld.chars().all(|c| c.is_ascii_alphabetic())
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                // Every label nonempty, alphanumeric at both ends,
+                // hyphens only inside: no "example..com", no
+                // ".example.com", no "-example.com".
+                && host.split('.').all(|label| {
+                    let bytes = label.as_bytes();
+                    !bytes.is_empty()
+                        && bytes[0].is_ascii_alphanumeric()
+                        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                        && bytes
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                })
         }
         None => false,
     }
@@ -2016,9 +2037,13 @@ fn code_block(ctx: &Ctx) -> Option<FormatEdit> {
             Some(close) => (ctx.lines[close].start, ctx.lines[close].content_end),
             None => (ctx.text.len(), ctx.text.len()),
         };
-        // The inner text without its final break.
         let mut inner = &ctx.text[inner_start..inner_end];
-        if let Some(stripped) = inner.strip_suffix('\n') {
+        // A closed fence owns the inner text's final break (the
+        // closing fence line follows it). Without a closing fence,
+        // that break is the note's own final break and must stay.
+        if fence.close.is_some()
+            && let Some(stripped) = inner.strip_suffix('\n')
+        {
             inner = stripped.strip_suffix('\r').unwrap_or(stripped);
         }
         let caret_in_inner = ctx.sel_start.clamp(inner_start, inner_start + inner.len());
@@ -2530,6 +2555,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_domains_do_not_autolink() {
+        for host in [
+            "example..com",
+            ".example.com",
+            "-example.com",
+            "example-.com",
+            "example.-com",
+            "example.com-",
+            "www..example.com",
+        ] {
+            assert!(!looks_like_url(host), "{host}");
+        }
+        assert!(looks_like_url("a-b.example.com"));
+        assert!(looks_like_url("www.example.com"));
+        // End to end: treated as plain label text, not an address.
+        assert_eq!(
+            run("example..com", 0, 12, Command::Link).0,
+            "[example..com](https://)"
+        );
+    }
+
+    #[test]
     fn image_commands() {
         let (t, a, c) = run("a cat", 2, 5, Command::Image);
         assert_eq!(t, "a ![cat](image.png)");
@@ -2577,6 +2624,18 @@ mod tests {
         // Padding is added against neighbouring text.
         let (t, _, _) = run("a\nb\nc", 2, 3, Command::CodeBlock);
         assert_eq!(t, "a\n\n```\nb\n```\n\nc");
+        // An unclosed fence must not consume the note's final
+        // break; a closed one still unwraps without it.
+        assert_eq!(run("```\ncode\n", 5, 5, Command::CodeBlock).0, "code\n");
+        assert_eq!(
+            run("```\r\ncode\r\n", 6, 6, Command::CodeBlock).0,
+            "code\r\n"
+        );
+        assert_eq!(
+            run("```\ncode\n```\n", 5, 5, Command::CodeBlock).0,
+            "code\n"
+        );
+        assert_eq!(run("```\ncode", 5, 5, Command::CodeBlock).0, "code");
     }
 
     #[test]
@@ -2704,6 +2763,24 @@ mod tests {
     }
 
     #[test]
+    fn fast_path_stops_at_quote_only_blank_lines() {
+        // A quote-only line is blank to the full path, so the
+        // paragraph ends there; the fast path must not expand
+        // past it into the huge line beyond (which would push
+        // the paragraph over the inline-parse bound and darken
+        // the bold button). Both directions.
+        let text = format!("**bold**\n>\n{}", "x".repeat(64 * 1024));
+        let fast = active_states_at(&text, 3, 3);
+        assert_eq!(fast, active_states(&text, 3, 3));
+        assert!(fast[0], "bold lit below a quote-only blank");
+        let text = format!("{}\n>\n**bold**", "x".repeat(64 * 1024));
+        let caret = text.len() - 5;
+        let fast = active_states_at(&text, caret, caret);
+        assert_eq!(fast, active_states(&text, caret, caret));
+        assert!(fast[0], "bold lit above a quote-only blank");
+    }
+
+    #[test]
     fn persian_text_formats_in_logical_order() {
         let text = "سلام دنیا";
         let (t, a, c) = run(text, 0, text.len(), Command::Heading(1));
@@ -2783,6 +2860,27 @@ mod extra_tests {
     fn run(text: &str, anchor: usize, caret: usize, cmd: Command) -> (String, usize, usize) {
         let edit = apply_command(text, anchor, caret, cmd).expect("an edit");
         (edit.apply(text), edit.anchor, edit.caret)
+    }
+
+    #[test]
+    fn skipped_overlapping_ops_do_not_skew_offset_mapping() {
+        // The second deletion overlaps the first and is skipped
+        // when building the text; it must not count in the
+        // anchor/caret delta either.
+        let mut ops = Ops::default();
+        ops.delete(0, 2);
+        ops.delete(1, 1);
+        let edit = ops.build("abcd", 4, 4).expect("an edit");
+        assert_eq!(edit.apply("abcd"), "cd");
+        assert_eq!((edit.anchor, edit.caret), (2, 2));
+        // A skipped op reaching past the applied region does not
+        // extend the edit or drag the caret with it.
+        let mut ops = Ops::default();
+        ops.delete(0, 2);
+        ops.delete(1, 5);
+        let edit = ops.build("abcdef", 6, 6).expect("an edit");
+        assert_eq!(edit.apply("abcdef"), "cdef");
+        assert_eq!((edit.anchor, edit.caret), (4, 4));
     }
 
     #[test]

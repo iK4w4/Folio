@@ -5,6 +5,35 @@ All notable changes to Folio are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.7] - 2026-12-31
+
+## What's different since 2.3.6
+
+### Added
+- **Safeguards across the library** — saving, drafts, Trash, backup, restore, import, export and update gained extra checks that keep the last good copy when something fails midway
+
+### Changed
+- **Exported HTML follows the text** — pages now use automatic text direction and no forced language, so right-to-left notes export correctly
+- **Importing a folder named Archive** — it lands as "Archive (imported)" instead of merging into the built-in Archive
+- **Search and word handling** — Arabic and Greek letter folding, quoted tag exclusion, folder filters and ZWNJ word boundaries behave as typed
+- **Outside changes are noticed sooner** — the folder watcher rescans on startup and after reopening, and keeps file names exact
+
+### Fixed
+- **Unsaved text blocks destructive actions** — deleting a folder, trashing or moving notes now stops when a dirty note (including background ones) cannot be saved first, instead of discarding it
+- **Drafts keep their identity** — draft bodies, guards and orphan adoption no longer collide, race registration, or clear against the wrong text, and a note is only called orphaned after its draft is really parked
+- **Trash acts on what it named** — Empty Trash is pinned to the exact notes and contents counted in its dialog, permanent-delete cleanup waits while another folder's trashed copy claims the name, and folder deletion retags Trash records correctly
+- **History stays with its note** — same-name collisions, moves and retags no longer steal or skip another note's revisions, and identical raw versions are recognised byte for byte
+- **Outside and legacy edits are preserved** — a save that meets an outside or legacy-format version keeps those exact bytes in History, and cancels rather than transcoding over an original it could not preserve
+- **Publishing never clobbers** — creating, importing, restoring and renaming publish with no-replace semantics, so a file planted at the target name in the gap is kept and the last copy is never removed before its replacement lands
+- **Backup mirror stays current** — a Documents backup larger than a few kilobytes is recognised and refreshed, backup reads are bounded, and an unchanged backup is revalidated before it is trusted
+- **Restore counts honestly** — the restore tally only counts notes that really left Trash, once each, and restore no longer reports success while notes are missing or copies differ from the verified snapshot
+- **Settings recovery says when it failed** — a missing main settings file with a damaged previous copy is reported instead of silently resetting, and settings export reserves its destination safely
+- **Import and migration fail closed** — unreadable entries, links and wrong file types stop the operation with a report instead of being skipped silently, and size budgets are only spent on files actually read
+- **Export keeps its work** — a partial export is retained instead of deleted by name, and background dirty notes are flushed before exporting
+- **Update checks stay safe** — redirect targets are revalidated, launch attempts and rollback names are reserved durably, the installed exe is verified against its digest with rollback on mismatch, and copy fallbacks are flushed to disk
+- **Preview and editor details** — paragraph spacing, unclosed fences, malformed link domains, identical images, double-click word runs and replace-all limits behave correctly
+- **Names that look alike are refused** — invisible spoofing characters in names are rejected and case-insensitive name identity matches the file system
+
 ## [2.3.6] - 2026-12-28
 
 ## What's different since 2.3.5

@@ -610,6 +610,17 @@ pub struct FoldedMap {
     pub orig_lens: Vec<usize>,
 }
 
+/// Capital sigma, or a compatibility character decomposing to
+/// exactly it (mathematical sigmas): final-sigma context applies
+/// to both spellings.
+fn is_capital_sigma(c: char) -> bool {
+    c == '\u{03a3}'
+        || (!c.is_ascii()
+            && fold_table()
+                .get(&c)
+                .is_some_and(|value| *value == "\u{03a3}"))
+}
+
 pub fn fold_with_map(text: &str) -> FoldedMap {
     let mut folded = String::with_capacity(text.len());
     let char_capacity = if text.is_ascii() {
@@ -619,14 +630,14 @@ pub fn fold_with_map(text: &str) -> FoldedMap {
     };
     let mut map = Vec::with_capacity(char_capacity);
     let mut orig_lens = Vec::with_capacity(char_capacity);
-    if text.contains('\u{03a3}') {
+    if text.chars().any(is_capital_sigma) {
         // Final sigma needs the whole context; rare enough to
         // collect the characters.
         let chars: Vec<char> = text.chars().collect();
         let mut byte = 0;
         for (i, &c) in chars.iter().enumerate() {
             let before = folded.len();
-            if c == '\u{03a3}' && is_final_sigma(&chars, i) {
+            if is_capital_sigma(c) && is_final_sigma(&chars, i) {
                 folded.push('\u{03c2}');
             } else {
                 fold_piece(c, &mut folded);
@@ -680,7 +691,7 @@ pub fn fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    if text.contains('\u{03a3}') {
+    if text.chars().any(is_capital_sigma) {
         return fold_with_map(text).folded;
     }
     let mut out = String::with_capacity(text.len());
@@ -946,7 +957,7 @@ impl Query {
             }
             if let Some((prefix, value, len)) = quoted_filter {
                 let total = len + usize::from(negated);
-                if prefix == "folder:" {
+                if prefix == "folder:" && (value.is_empty() || !value.trim().is_empty()) {
                     let list = if negated {
                         &mut parsed.excluded_folders
                     } else {
@@ -963,6 +974,10 @@ impl Query {
                         &mut parsed.tags
                     };
                     push(list, fold(value));
+                } else if negated {
+                    // An invalid negated filter stays negated as a
+                    // plain excluded token, like the unquoted path.
+                    push(&mut parsed.excluded, fold(&rest[1..total]));
                 } else {
                     push(&mut parsed.terms, fold(&rest[..total]));
                 }
@@ -1560,6 +1575,21 @@ pub fn find_matches(text: &str, query: &str) -> FindRanges {
     FindRanges { ranges, truncated }
 }
 
+/// Checked capacity estimate for [`replace_all`]: the text plus,
+/// per match, however much longer the replacement is than the
+/// matched original range. `None` on overflow — the caller then
+/// grows the string normally instead of wrapping the estimate.
+fn replacement_capacity(
+    text_len: usize,
+    ranges: &[(usize, usize)],
+    replacement_len: usize,
+) -> Option<usize> {
+    let extra = ranges.iter().try_fold(0usize, |acc, &(start, end)| {
+        acc.checked_add(replacement_len.saturating_sub(end - start))
+    })?;
+    text_len.checked_add(extra)
+}
+
 /// Replace every match of `query` in one pass: the folded text is
 /// built once and matches are collected uncapped, so a dense note
 /// costs one fold instead of re-folding the suffix after every
@@ -1572,9 +1602,8 @@ pub fn replace_all(text: &str, query: &str, replacement: &str) -> (String, usize
     if ranges.is_empty() {
         return (text.to_string(), 0);
     }
-    let mut out = String::with_capacity(
-        text.len() + ranges.len() * replacement.len().saturating_sub(query.len()),
-    );
+    let mut out = replacement_capacity(text.len(), &ranges, replacement.len())
+        .map_or_else(String::new, String::with_capacity);
     let mut last = 0;
     for &(start, end) in &ranges {
         out.push_str(&text[last..start]);
@@ -2122,6 +2151,12 @@ mod tests {
         // Spot-check the actual folded values the corpus exists for.
         assert_eq!(fold("ΟΣ"), "ος");
         assert_eq!(fold("ΟΣΑ"), "οσα");
+        // A trailing combining mark or ZWNJ folds away and does
+        // not block the final form; a cased letter after one does.
+        assert_eq!(fold("ΟΣ\u{301}"), "ος");
+        assert_eq!(fold("ΟΣ\u{200c}"), "ος");
+        assert_eq!(fold("ΟΣ\u{301}Α"), "οσα");
+        assert_eq!(fold_with_map("ΟΣ\u{301}").folded, "ος");
         assert_eq!(fold("ﬁle"), "file");
         assert_eq!(fold("İstanbul"), "istanbul");
         assert_eq!(fold("ＡＢＣ１２３"), "abc123");
@@ -2480,6 +2515,7 @@ mod extra_tests {
             ("١٤٠٤", "1404"),               // Arabic-Indic digits
             ("سال ۱۴۰۴", "سال ١٤٠٤"),
             ("خانهٔ", "خانه"),   // ۀ/ه
+            ("خانە", "خانه"),   // ە (U+06D5)/ه, literal, not decomposed
             ("مسئله", "مسیله"), // ئ/ی through the table
         ] {
             assert_eq!(fold(a), fold(b), "{a} vs {b}");
@@ -2579,6 +2615,18 @@ mod extra_tests {
         assert!(!parsed.has_filters());
         assert!(Query::parse("tag:work").has_filters());
         assert!(!Query::parse("tag:work").is_empty());
+    }
+
+    #[test]
+    fn replace_all_capacity_uses_ranges_and_checked_arithmetic() {
+        // A two-byte original match, not a one-byte folded query:
+        // 2 + (4 - 2), rather than 2 + (4 - 1).
+        assert_eq!(replacement_capacity(2, &[(0, 2)], 4), Some(4));
+        // Shorter replacement: no extra, never underflows.
+        assert_eq!(replacement_capacity(10, &[(0, 5), (5, 10)], 1), Some(10));
+        // Both the per-range sum and the final addition checked.
+        assert_eq!(replacement_capacity(2, &[(0, 1), (1, 2)], usize::MAX), None);
+        assert_eq!(replacement_capacity(usize::MAX, &[(0, 1)], 2), None);
     }
 
     #[test]
@@ -2700,5 +2748,36 @@ mod hostile_query_tests {
         assert_eq!(parsed.folders, ["my folder"]);
         assert_eq!(parsed.excluded, ["draft"]);
         assert_eq!(parsed.phrases, ["exact phrase"]);
+    }
+
+    #[test]
+    fn final_sigma_applies_to_compatibility_capitals() {
+        assert_eq!(fold("A\u{03a3}"), "a\u{03c2}");
+        assert_eq!(fold("A\u{1d6ba}"), "a\u{03c2}");
+        assert_eq!(fold("A\u{1d6ba}B"), "a\u{03c3}b");
+        let mapped = fold_with_map("A\u{1d6ba}");
+        assert_eq!(mapped.folded, "a\u{03c2}");
+        assert_eq!(mapped.map, vec![0, 1]);
+        assert_eq!(mapped.orig_lens, vec![1, 4]);
+    }
+
+    #[test]
+    fn negated_invalid_quoted_tag_stays_excluded() {
+        let parsed = Query::parse("-tag:\"bad tag\"");
+        assert!(parsed.terms.is_empty(), "{parsed:?}");
+        assert_eq!(parsed.excluded, vec!["tag:\"bad tag\"".to_string()]);
+        let parsed = Query::parse("tag:\"bad tag\"");
+        assert_eq!(parsed.terms, vec!["tag:\"bad tag\"".to_string()]);
+    }
+
+    #[test]
+    fn folder_filter_only_literal_empty_quotes_means_no_folder() {
+        assert_eq!(Query::parse("folder:\"\"").folders, vec![String::new()]);
+        let quoted = Query::parse("folder:\"   \"");
+        assert!(quoted.folders.is_empty(), "{quoted:?}");
+        assert_eq!(
+            Query::parse("folder:\" work \"").folders,
+            vec!["work".to_string()]
+        );
     }
 }

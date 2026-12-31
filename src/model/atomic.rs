@@ -175,6 +175,13 @@ fn remove_then_rename(temp: &Path, target: &Path) -> std::io::Result<()> {
     if temp.symlink_metadata().is_err() {
         return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
     }
+    // On Unix, rename atomically replaces the destination (a
+    // link at the target is replaced itself, never followed).
+    // Removing it first would open a crash window with neither
+    // generation at the target name.
+    #[cfg(not(windows))]
+    return fs::rename(&temp, &target);
+
     #[cfg(windows)]
     if target.exists()
         && !target
@@ -225,21 +232,178 @@ fn remove_then_rename(temp: &Path, target: &Path) -> std::io::Result<()> {
             }
         }
     }
-    if target.exists() {
-        match fs::remove_file(&target) {
-            Ok(()) => fs::rename(&temp, &target),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::rename(&temp, &target)
+    // Windows only (Unix returned above): a link at the target,
+    // or a target that vanished under ReplaceFileW. Removing
+    // then renaming is the only way onto the name there.
+    #[cfg(windows)]
+    {
+        if target.exists() {
+            match fs::remove_file(&target) {
+                Ok(()) => fs::rename(&temp, &target),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(&temp, &target)
+                }
+                Err(cause) => Err(cause),
             }
-            Err(cause) => Err(cause),
+        } else {
+            fs::rename(&temp, &target)
         }
-    } else {
-        fs::rename(&temp, &target)
     }
 }
 
-pub(crate) fn rename_with_retry_locked(src: &Path, dst: &Path) -> std::io::Result<()> {
-    rename_with_retry_budget(src, dst, RENAME_BUDGET_LOCKED_MS)
+/// One no-replace move attempt: the destination name must still
+/// be free when the filesystem performs the move, so a file
+/// planted in the gap between the caller's free-name check and
+/// this call wins the name and is never replaced. A taken name
+/// reports `AlreadyExists`; the source is left exactly where it
+/// was either way.
+#[cfg(windows)]
+fn rename_new_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+    let src = crate::model::paths::verbatim(src);
+    let dst = crate::model::paths::verbatim(dst);
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let src_w = wide(&src);
+    let dst_w = wide(&dst);
+    // No MOVEFILE_REPLACE_EXISTING: a taken destination fails
+    // instead of being replaced. Works for files and folders.
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    let moved = unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    };
+    match moved {
+        Ok(()) => Ok(()),
+        Err(error) => Err(std::io::Error::from_raw_os_error(
+            (error.code().0 as u32 & 0xffff) as i32,
+        )),
+    }
+}
+
+/// Linux: `renameat2(RENAME_NOREPLACE)` is the atomic
+/// no-replace rename, for files, folders and links alike. A
+/// kernel or filesystem without it falls back to hard link +
+/// unlink for a regular file (the link refuses a taken name
+/// atomically); anything else fails rather than risk replacing
+/// a planted file with a plain rename.
+#[cfg(target_os = "linux")]
+fn rename_new_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: i64 = 316;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: i64 = 276;
+    #[cfg(target_arch = "riscv64")]
+    const SYS_RENAMEAT2: i64 = 276;
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )))]
+    const SYS_RENAMEAT2: i64 = -1;
+
+    if SYS_RENAMEAT2 >= 0 {
+        let src_c = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let dst_c = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        unsafe extern "C" {
+            fn syscall(num: i64, ...) -> i64;
+        }
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        // SAFETY: both C strings outlive the call; AT_FDCWD
+        // resolves relative paths against the working folder,
+        // exactly like fs::rename.
+        let ret = unsafe {
+            syscall(
+                SYS_RENAMEAT2,
+                AT_FDCWD,
+                src_c.as_ptr(),
+                AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if ret == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // ENOSYS / EINVAL / EOPNOTSUPP: this kernel or
+        // filesystem cannot do a no-replace rename. Fall
+        // through to the link path below; every other error
+        // (a taken name above all) is the real answer.
+        if !matches!(error.raw_os_error(), Some(22 | 38 | 95)) {
+            return Err(error);
+        }
+    }
+    rename_new_by_link(src, dst)
+}
+
+/// Other Unix: hard link + unlink for a regular file; folders
+/// and links have no portable no-replace rename, so they fail
+/// rather than clobber. (Folio ships on Windows; this path is
+/// the test host's.)
+#[cfg(all(unix, not(target_os = "linux")))]
+fn rename_new_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_new_by_link(src, dst)
+}
+
+/// Publish `src` onto the free name `dst` by hard link, then
+/// drop the source name. The link itself is the atomic
+/// existence check. If dropping the source name then fails,
+/// both names hold the file and the error is reported: a
+/// duplicate the user can see beats a deleted note.
+#[cfg(unix)]
+fn rename_new_by_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = src.symlink_metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    fs::hard_link(src, dst)?;
+    fs::remove_file(src)
+}
+
+/// Rename onto a name the caller chose because it was free,
+/// without ever replacing whatever sits there now: a file
+/// planted in the check-then-rename gap survives and the
+/// caller gets `AlreadyExists` to report as the collision it
+/// is. Transient holds retry like [`rename_with_retry_budget`];
+/// a taken name never retries.
+pub(crate) fn rename_new_with_retry_budget(
+    src: &Path,
+    dst: &Path,
+    budget_ms: u64,
+) -> std::io::Result<()> {
+    let mut delay = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    loop {
+        match rename_new_once(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if is_already_exists(&error)
+                    || !is_transient_rename_error(&error)
+                    || waited >= Duration::from_millis(budget_ms)
+                {
+                    return Err(error);
+                }
+                std::thread::sleep(delay);
+                waited += delay;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+pub(crate) fn rename_new_with_retry_locked(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_new_with_retry_budget(src, dst, RENAME_BUDGET_LOCKED_MS)
 }
 
 /// Best-effort flush of the containing folder so a crash right after
@@ -315,9 +479,11 @@ impl Staged {
     /// The publish is a hard link of the staged temp onto the
     /// target name, which the filesystem refuses atomically when
     /// the name is taken, then the temp name is dropped. A
-    /// filesystem without hard links (a FAT USB stick) falls back
-    /// to check-then-rename, which keeps the old behaviour there
-    /// rather than failing every create.
+    /// filesystem without hard links (a FAT USB stick) uses an
+    /// atomic no-replace move on Windows. Any other link failure
+    /// (permission, I/O, a vanished temp) is reported as itself,
+    /// never misread as "no hard links here" and retried as a
+    /// rename that could replace a planted file.
     pub(crate) fn commit_new(mut self) -> Result<()> {
         let linked = fs::hard_link(
             crate::model::paths::verbatim(&self.temp),
@@ -335,23 +501,51 @@ impl Staged {
                 "A file with that name already exists.",
             )
             .with_path(&self.target)),
-            Err(_) if self.target.symlink_metadata().is_ok() => Err(Error::new(
-                Kind::NameExists,
-                "A file with that name already exists.",
-            )
-            .with_path(&self.target)),
-            Err(_) => {
-                // No hard links here: rename onto the still-free
-                // name, as a plain write would.
-                rename_with_retry_budget(&self.temp, &self.target, self.budget_ms).map_err(
-                    |cause| {
+            Err(cause) if hard_links_unsupported(&cause) => {
+                #[cfg(windows)]
+                {
+                    self.commit_new_by_move()
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(
                         Error::caused(Kind::Io, "cannot finish saving the file", cause)
-                            .with_path(&self.target)
-                    },
-                )?;
-                sync_parent_dir(&self.target);
+                            .with_path(&self.target),
+                    )
+                }
+            }
+            Err(cause) => Err(
+                Error::caused(Kind::Io, "cannot finish saving the file", cause)
+                    .with_path(&self.target),
+            ),
+        }
+    }
+
+    /// Publish without hard-link support: the flushed temp is
+    /// moved onto the target with no-replace semantics, so the
+    /// final name never holds a partial copy and a planted file
+    /// is never overwritten. Elsewhere the create fails rather
+    /// than streaming into the final name.
+    #[cfg(windows)]
+    fn commit_new_by_move(&mut self) -> Result<()> {
+        match rename_new_once(&self.temp, &self.target) {
+            Ok(()) => {
                 self.committed = true;
+                sync_parent_dir(&self.target);
                 Ok(())
+            }
+            Err(cause) => {
+                if is_already_exists(&cause) {
+                    Err(
+                        Error::new(Kind::NameExists, "A file with that name already exists.")
+                            .with_path(&self.target),
+                    )
+                } else {
+                    Err(
+                        Error::caused(Kind::Io, "cannot finish saving the file", cause)
+                            .with_path(&self.target),
+                    )
+                }
             }
         }
     }
@@ -382,9 +576,18 @@ impl Staged {
                 let _ = fs::remove_file(&aside);
             }
         }
-        publish_over(&self.temp, &self.target, self.budget_ms).map_err(|cause| {
-            Error::caused(Kind::Io, "cannot finish saving the file", cause).with_path(&self.target)
-        })?;
+        if let Err(cause) = publish_over(&self.temp, &self.target, self.budget_ms) {
+            // A failed publish can happen after the old name was
+            // removed (the Windows link path), and the keep copy
+            // is only best effort. Retain the staged temp for
+            // recovery: letting Drop delete it could destroy the
+            // only complete copy of the new content.
+            self.committed = true;
+            return Err(
+                Error::caused(Kind::Io, "cannot finish saving the file", cause)
+                    .with_path(&self.target),
+            );
+        }
         sync_parent_dir(&self.target);
         self.committed = true;
         Ok(())
@@ -483,13 +686,39 @@ fn write_and_close(path: &Path, mut file: File, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a hard-link failure explicitly means links are not
+/// implemented on this filesystem. Permission, I/O and
+/// missing-file errors must not enter the copy fallback: they
+/// say nothing about link support, and falling back on them is
+/// how a planted file could be replaced.
+fn hard_links_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_FUNCTION is what FAT/exFAT commonly
+        // return for CreateHardLink; ERROR_NOT_SUPPORTED covers
+        // other filesystems without links.
+        matches!(error.raw_os_error(), Some(1 | 50))
+    }
+    #[cfg(not(windows))]
+    {
+        // Unix ENOSYS/EOPNOTSUPP map to ErrorKind::Unsupported.
+        // EPERM is not treated as unsupported here: it is also
+        // what a protected-hardlinks refusal looks like, and
+        // reporting the create as failed beats replacing a file.
+        false
+    }
+}
+
 /// Whether a link/rename failure means the name was taken.
 /// Windows reports a taken hard-link name as ERROR_FILE_EXISTS
 /// (80) or ERROR_ALREADY_EXISTS (183); both map to the same kind
 /// on current Rust, and the raw codes are checked too so a
 /// mapping change cannot turn a planted file into a fallback
 /// rename over it.
-fn is_already_exists(error: &std::io::Error) -> bool {
+pub(crate) fn is_already_exists(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AlreadyExists
         || matches!(error.raw_os_error(), Some(80 | 183))
 }
@@ -754,6 +983,61 @@ mod tests {
         assert_eq!(names.len(), 2, "no temp file is left behind: {names:?}");
     }
 
+    #[test]
+    fn a_failed_rotating_publish_retains_the_staged_copy() {
+        // A file cannot be renamed over a directory. The failed
+        // publish must leave the destination alone and must not
+        // let Staged::drop remove the complete staged content:
+        // on the Windows link path the old name may already be
+        // gone, making the temp the only complete copy.
+        let scratch = Scratch::new("atomic-retain-staged");
+        let target = scratch.path().join("note.md");
+        fs::create_dir(&target).unwrap();
+        let keep = scratch.path().join("note.keep");
+        let staged = stage(&target, b"new", 0).unwrap();
+        let temp = staged.temp.clone();
+
+        let error = staged.commit_rotating(&keep).unwrap_err();
+
+        assert!(!error.message.is_empty());
+        assert!(target.is_dir());
+        assert_eq!(fs::read(temp).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_no_hard_link_move_fallback_is_also_no_replace() {
+        let scratch = Scratch::new("atomic-copy-fallback");
+        let path = scratch.path().join("note.md");
+        let mut staged = stage(&path, b"new", RENAME_BUDGET_FULL_MS).unwrap();
+        // Plant the destination after staging: create_new must
+        // refuse it rather than reproducing the old
+        // check-then-rename race.
+        fs::write(&path, b"planted").unwrap();
+        let error = staged.commit_new_by_move().unwrap_err();
+        assert_eq!(error.kind, Kind::NameExists);
+        assert_eq!(fs::read(&path).unwrap(), b"planted");
+        drop(staged);
+
+        let created = scratch.path().join("created.md");
+        let mut staged = stage(&created, b"created", RENAME_BUDGET_FULL_MS).unwrap();
+        staged.commit_new_by_move().unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"created");
+
+        assert!(hard_links_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(
+            !hard_links_unsupported(&std::io::Error::from_raw_os_error(13)),
+            "permission failures are propagated, not treated as no-link support"
+        );
+        let names: Vec<String> = fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp file is left behind: {names:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_temp_write_closes_before_any_cleanup() {
@@ -764,5 +1048,42 @@ mod tests {
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
         let err = write_and_close(Path::new("note.md"), full, b"new text").unwrap_err();
         assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn a_no_replace_rename_never_clobbers_a_planted_file_or_folder() {
+        let scratch = Scratch::new("atomic-rename-new");
+        // Free name: the move lands, source name gone.
+        let src = scratch.path().join("note.md");
+        let dst = scratch.path().join("moved.md");
+        fs::write(&src, b"note text").unwrap();
+        rename_new_with_retry_locked(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"note text");
+        // Planted in the gap: both files survive, collision reported.
+        let src = scratch.path().join("second.md");
+        fs::write(&src, b"incoming").unwrap();
+        fs::write(&dst, b"planted").unwrap();
+        let err = rename_new_with_retry_locked(&src, &dst).unwrap_err();
+        assert!(is_already_exists(&err), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), b"incoming", "source kept");
+        assert_eq!(fs::read(&dst).unwrap(), b"planted", "planted file kept");
+        // Folders move the same way, and a planted folder wins.
+        let folder = scratch.path().join("Work");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("inner").join("a.md"), b"a").unwrap();
+        let renamed = scratch.path().join("Renamed");
+        rename_new_with_retry_locked(&folder, &renamed).unwrap();
+        assert_eq!(fs::read(renamed.join("inner").join("a.md")).unwrap(), b"a");
+        let other = scratch.path().join("Other");
+        fs::create_dir_all(&other).unwrap();
+        let err = rename_new_with_retry_locked(&other, &renamed).unwrap_err();
+        assert!(is_already_exists(&err), "{err}");
+        assert!(other.is_dir(), "source folder kept");
+        assert_eq!(
+            fs::read(renamed.join("inner").join("a.md")).unwrap(),
+            b"a",
+            "planted folder kept"
+        );
     }
 }

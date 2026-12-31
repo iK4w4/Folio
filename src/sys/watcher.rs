@@ -10,7 +10,7 @@
 //! The wake callback runs on the watcher thread. It must only signal —
 //! post a message, set a flag — never touch app state.
 
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
@@ -192,6 +192,9 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn(Vec<PathBuf>, bo
                 return;
             }
         };
+        // Changes before this handle's first read have no
+        // notification: once it is armed, ask for a rescan.
+        let mut announce_coverage = true;
         loop {
             let mut overlapped = OVERLAPPED {
                 hEvent: io,
@@ -222,6 +225,10 @@ fn run(dir: PathBuf, first: HANDLE, stop: HANDLE, wake: impl Fn(Vec<PathBuf>, bo
                 }
                 failures = failures.saturating_add(1);
                 break;
+            }
+            if announce_coverage {
+                wake(Vec::new(), true);
+                announce_coverage = false;
             }
             // SAFETY: both events are ours and alive.
             let waited = unsafe { WaitForMultipleObjects(&[stop, io], false, INFINITE) };
@@ -313,7 +320,9 @@ fn parse_notify_records(bytes: &[u8]) -> Option<Vec<PathBuf>> {
             .iter()
             .map(|pair| u16::from_ne_bytes(*pair))
             .collect();
-        paths.push(PathBuf::from(String::from_utf16_lossy(&units)));
+        // Preserve UTF-16 code units exactly (unpaired surrogates
+        // included) so the path still names the changed file.
+        paths.push(PathBuf::from(std::ffi::OsString::from_wide(&units)));
         if next == 0 {
             return Some(paths);
         }

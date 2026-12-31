@@ -128,7 +128,7 @@ fn render_block(block: &Block, out: &mut String) {
     match block.kind {
         BlockKind::Heading => {
             let level = block.level.clamp(1, 6);
-            out.push_str(&format!("<h{level}"));
+            out.push_str(&format!("<h{level} dir=\"auto\""));
             if !block.heading_id.is_empty() {
                 out.push_str(&format!(" id=\"{}\"", escape_attr(&block.heading_id)));
             }
@@ -137,14 +137,14 @@ fn render_block(block: &Block, out: &mut String) {
             out.push_str(&format!("</h{level}>\n"));
         }
         BlockKind::Paragraph => {
-            out.push_str("<p>");
+            out.push_str("<p dir=\"auto\">");
             render_spans(&block.spans, out);
             out.push_str("</p>\n");
         }
         BlockKind::BlockQuote => {
-            out.push_str("<blockquote>\n");
+            out.push_str("<blockquote dir=\"auto\">\n");
             if !block.spans.is_empty() {
-                out.push_str("<p>");
+                out.push_str("<p dir=\"auto\">");
                 render_spans(&block.spans, out);
                 out.push_str("</p>\n");
             }
@@ -168,10 +168,10 @@ fn render_block(block: &Block, out: &mut String) {
         BlockKind::List => {
             match block.ordered_start {
                 Some(start) if start != 1 => {
-                    out.push_str(&format!("<ol start=\"{start}\">\n"));
+                    out.push_str(&format!("<ol start=\"{start}\" dir=\"auto\">\n"));
                 }
-                Some(_) => out.push_str("<ol>\n"),
-                None => out.push_str("<ul>\n"),
+                Some(_) => out.push_str("<ol dir=\"auto\">\n"),
+                None => out.push_str("<ul dir=\"auto\">\n"),
             }
             for child in &block.children {
                 render_block(child, out);
@@ -183,7 +183,7 @@ fn render_block(block: &Block, out: &mut String) {
             });
         }
         BlockKind::Item => {
-            out.push_str("<li>");
+            out.push_str("<li dir=\"auto\">");
             if let Some(task) = block.task {
                 out.push_str(if task.checked {
                     "<input type=\"checkbox\" disabled checked> "
@@ -223,7 +223,7 @@ fn render_block(block: &Block, out: &mut String) {
             out.push_str("</tr>\n");
         }
         BlockKind::TableCell => {
-            out.push_str("<td>");
+            out.push_str("<td dir=\"auto\">");
             render_spans(&block.spans, out);
             out.push_str("</td>");
         }
@@ -250,7 +250,7 @@ pub fn render_note_html(title: &str, content: &str) -> String {
         title.trim()
     };
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>body{{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}}pre{{overflow-x:auto;background:#f4f4f4;padding:1rem}}code{{font-family:ui-monospace,monospace}}table{{border-collapse:collapse}}th,td{{border:1px solid #ccc;padding:.3rem .6rem}}img{{max-width:100%}}</style>\n</head>\n<body>\n<article>\n{}</article>\n<details><summary>Original Markdown</summary><pre>{}</pre></details>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html dir=\"auto\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>body{{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}}pre{{overflow-x:auto;background:#f4f4f4;padding:1rem}}code{{font-family:ui-monospace,monospace}}table{{border-collapse:collapse}}th,td{{border:1px solid #ccc;padding:.3rem .6rem}}img{{max-width:100%}}</style>\n</head>\n<body>\n<article dir=\"auto\">\n{}</article>\n<details><summary>Original Markdown</summary><pre dir=\"auto\">{}</pre></details>\n</body>\n</html>\n",
         escape_text(title),
         render_body_html(content),
         escape_text(content),
@@ -292,5 +292,15 @@ mod tests {
         assert!(html.contains("checkbox\" disabled checked"), "{html}");
         assert!(html.contains("<table>"), "{html}");
         assert!(html.contains("let x = 1 &lt; 2;"), "{html}");
+    }
+
+    #[test]
+    fn rtl_text_gets_direction_metadata() {
+        let html = render_note_html("t", "سلام **دنیا**\n\n- English\n");
+        assert!(html.contains("<html dir=\"auto\">"), "{html}");
+        assert!(!html.contains("lang=\"en\""), "{html}");
+        assert!(html.contains("<p dir=\"auto\">"), "{html}");
+        assert!(html.contains("<li dir=\"auto\">"), "{html}");
+        assert!(html.contains("<pre dir=\"auto\">سلام"), "{html}");
     }
 }

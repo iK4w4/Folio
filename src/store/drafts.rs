@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use crate::error::{Error, Kind, Result};
 use crate::model::atomic;
 use crate::model::fnv::fnv1a_hex;
-use crate::model::names::{MAX_DRAFT_BYTES, is_safe_bare_md_name, sanitize_bare_md_name};
+use crate::model::names::{
+    MAX_DRAFT_BYTES, is_safe_bare_md_name, name_identity, sanitize_bare_md_name,
+};
 use crate::model::notes::is_safe_folder_label;
-use crate::model::notes::{is_symlink_path, moment_of};
+use crate::model::notes::{is_symlink_path, list_trash_names, moment_of};
 use crate::model::registries::{self, DraftEntry};
 use crate::model::time::Moment;
 use crate::store::Store;
@@ -84,19 +86,33 @@ impl Store {
     }
 
     /// The identity a draft for this note is parked under: the
-    /// note's own when safe, else a safe derived name in the
-    /// root, so parking never refuses and loses the text.
+    /// note's own when safe, else a safe derived name, so
+    /// parking never refuses and loses the text. A derived name
+    /// carries a hash of the complete original identity:
+    /// mapping every unsafe folder to the root and keeping a
+    /// safe name unchanged once made `("", "note.md")` and
+    /// `("Work.", "note.md")` share one draft, and sanitised
+    /// names collided the same way. Drafts parked under the old
+    /// derivation keep their registry records and bodies, so
+    /// they are still listed and offered; only new parks use
+    /// the hashed name.
     fn draft_identity(&self, folder: &str, file_name: &str) -> (String, String, bool) {
         let name_ok = is_safe_bare_md_name(file_name);
         let folder_ok = is_safe_folder_label(folder);
         if name_ok && folder_ok {
             return (folder.to_string(), file_name.to_string(), false);
         }
-        let derived_name = if name_ok {
-            file_name.to_string()
+        let readable = sanitize_bare_md_name(file_name);
+        let stem = readable.strip_suffix(".md").unwrap_or(readable.as_str());
+        let prefix: String = stem.chars().take(32).collect();
+        let prefix = if prefix.is_empty() {
+            "draft"
         } else {
-            sanitize_bare_md_name(file_name)
+            prefix.as_str()
         };
+        let key = format!("{folder}\n{file_name}");
+        let derived_name =
+            sanitize_bare_md_name(&format!("{prefix}-{}.md", fnv1a_hex(key.as_bytes())));
         let derived_folder = if folder_ok {
             folder.to_string()
         } else {
@@ -177,26 +193,39 @@ impl Store {
         let file_name = file_name_owned.as_str();
         let _guard = self.lock_registry();
         if !content_hash.is_empty() {
-            let metas = registries::read_drafts(&self.drafts_registry_path());
-            let stored = metas
+            // The registry hash can describe an older body-write
+            // generation (a crash between the body and registry
+            // writes leaves newer text under the old hash). Only
+            // the bytes that would actually be deleted can
+            // authorise a guarded clear; an unreadable or missing
+            // body is always kept.
+            // Every body the clear would delete must match: the
+            // hashed body always, and the shared legacy body
+            // when no other folder's record would keep it.
+            let hashed = self.draft_body_path(folder, file_name);
+            let legacy = self.legacy_draft_body_path(file_name);
+            let legacy_kept = registries::read_drafts(&self.drafts_registry_path())
                 .iter()
-                .find(|m| m.file_name == file_name && m.folder == folder)
-                .map(|m| m.content_hash.clone())
-                .filter(|hash| !hash.is_empty())
-                .or_else(|| {
-                    let hashed = self.draft_body_path(folder, file_name);
-                    let legacy = self.legacy_draft_body_path(file_name);
-                    let path = if hashed.is_file() { hashed } else { legacy };
-                    if path.is_file() {
-                        read_draft_body(&path).map(|content| fnv1a_hex(content.as_bytes()))
-                    } else {
-                        None
-                    }
-                });
-            if let Some(stored_hash) = stored
-                && stored_hash != content_hash
-            {
+                .any(|m| m.file_name == file_name && m.folder != folder);
+            let mut bodies: Vec<PathBuf> = Vec::new();
+            if hashed.symlink_metadata().is_ok() {
+                bodies.push(hashed);
+            }
+            if !legacy_kept && legacy.symlink_metadata().is_ok() {
+                bodies.push(legacy);
+            }
+            if bodies.is_empty() {
                 return Ok(false);
+            }
+            for path in &bodies {
+                let current_hash = if path.is_file() && !is_symlink_path(path) {
+                    read_draft_body(path).map(|content| fnv1a_hex(content.as_bytes()))
+                } else {
+                    None
+                };
+                if current_hash.as_deref() != Some(content_hash) {
+                    return Ok(false);
+                }
             }
         }
         self.clear_draft_entry(folder, file_name);
@@ -230,6 +259,15 @@ impl Store {
         new_folder: &str,
         new_name: &str,
     ) {
+        // Drafts are parked under their derived identity when
+        // the note's own is unsafe; retagging must look there,
+        // the same derivation save and clear use.
+        let (old_folder_owned, old_name_owned, _) = self.draft_identity(old_folder, old_name);
+        let (new_folder_owned, new_name_owned, _) = self.draft_identity(new_folder, new_name);
+        let old_folder = old_folder_owned.as_str();
+        let old_name = old_name_owned.as_str();
+        let new_folder = new_folder_owned.as_str();
+        let new_name = new_name_owned.as_str();
         if old_folder == new_folder && old_name == new_name {
             return;
         }
@@ -241,24 +279,36 @@ impl Store {
             return;
         };
         // A draft already parked under the new identity is not
-        // overwritten blindly: the newer of the two survives and
-        // the older body goes. The registry is rewritten first:
-        // a body deleted before a failed registry write would
-        // leave a record naming text that no longer exists.
+        // overwritten blindly. When the destination is the newer
+        // of the two it survives, with the registry rewritten
+        // before the old body is removed. When the old record is
+        // newer, keep both drafts instead: deleting the
+        // destination body first (the old shape) destroyed the
+        // surviving draft whenever the source body was missing
+        // or the rename then failed, and renaming cannot
+        // atomically replace a live destination on every target.
+        // Retagging is best effort; both texts stay offered.
         if let Some(new_at) = metas
             .iter()
             .position(|m| m.file_name == new_name && m.folder == new_folder)
         {
-            let moment = |m: &DraftEntry| Moment::parse_rfc3339(&m.saved_at).unwrap_or(Moment(0));
-            if moment(&metas[new_at]) >= moment(&metas[old_at]) {
+            // Only valid, strictly-ordered timestamps prove the
+            // destination newer; damaged/equal keeps both drafts.
+            let destination_newer = match (
+                Moment::parse_rfc3339(&metas[new_at].saved_at),
+                Moment::parse_rfc3339(&metas[old_at].saved_at),
+            ) {
+                (Some(new), Some(old)) => new > old,
+                _ => false,
+            };
+            if destination_newer {
                 metas.remove(old_at);
                 if registries::write_drafts(&self.drafts_registry_path(), &metas).is_ok() {
                     let _ = fs::remove_file(self.draft_body_path(old_folder, old_name));
                 }
                 return;
             }
-            let _ = fs::remove_file(self.draft_body_path(new_folder, new_name));
-            metas.remove(new_at);
+            return;
         }
         // Move the body first — the hashed body, or the legacy
         // body when that is where the text lives and no other
@@ -282,7 +332,7 @@ impl Store {
         };
         if let Some(source) = source
             && source != new_body
-            && atomic::rename_with_retry_locked(&source, &new_body).is_err()
+            && atomic::rename_new_with_retry_locked(&source, &new_body).is_err()
         {
             return;
         }
@@ -312,7 +362,22 @@ impl Store {
     /// Remove every draft parked under a bare name, and the note's
     /// revision history. The caller holds the registry lock.
     pub(crate) fn remove_history_and_drafts(&self, file_name: &str) {
-        let _ = fs::remove_dir_all(self.history_dir().join(file_name));
+        // History/drafts are shared by bare name: another folder's
+        // copy may still be recoverable from Trash (collision-
+        // suffixed, recorded by original_name). Defer until the
+        // last claimant is gone. A trashed file with no registry
+        // record claims its name too: the record may be the part
+        // that was lost, and the file on disk is still a note
+        // that can come back under this name.
+        if self.find_note_path(file_name).is_some()
+            || self
+                .read_trash_entries()
+                .iter()
+                .any(|e| e.file_name == file_name || e.original_name == file_name)
+            || list_trash_names(&self.trash_dir()).contains(&name_identity(file_name))
+        {
+            return;
+        }
         let mut metas = registries::read_drafts(&self.drafts_registry_path());
         let doomed: Vec<DraftEntry> = metas
             .iter()
@@ -321,19 +386,31 @@ impl Store {
             .collect();
         if !doomed.is_empty() {
             metas.retain(|m| m.file_name != file_name);
-            let _ = registries::write_drafts(&self.drafts_registry_path(), &metas);
+            // Registry first, bodies only once it lands: if the
+            // write fails the records still name these bodies,
+            // and deleting them would destroy drafts the
+            // registry still offers. History is kept too, so a
+            // later call can finish the whole removal.
+            if let Err(cause) = registries::write_drafts(&self.drafts_registry_path(), &metas) {
+                self.log_line(&format!(
+                    "remove_history_and_drafts {file_name}: drafts registry write failed ({}); draft bodies and history kept",
+                    cause.message
+                ));
+                return;
+            }
             for meta in &doomed {
                 let _ = fs::remove_file(self.draft_body_path(&meta.folder, file_name));
             }
         }
         let _ = fs::remove_file(self.legacy_draft_body_path(file_name));
+        let _ = fs::remove_dir_all(self.history_dir().join(file_name));
     }
 
     /// Every parked draft, newest first by the moment itself.
     /// A body that cannot be read is skipped, never offered empty.
     pub fn drafts(&self) -> Vec<Draft> {
         let _guard = self.lock_registry();
-        self.adopt_orphan_draft_bodies();
+        self.adopt_orphan_draft_bodies_locked();
         let metas = registries::read_drafts(&self.drafts_registry_path());
         let mut drafts: Vec<Draft> = Vec::new();
         let mut claimed_paths: HashSet<PathBuf> = HashSet::new();
@@ -362,11 +439,11 @@ impl Store {
                 ));
                 continue;
             };
-            let content_hash = if meta.content_hash.is_empty() {
-                fnv1a_hex(content.as_bytes())
-            } else {
-                meta.content_hash.clone()
-            };
+            // The hash of the body actually read, never the
+            // registry's: after a crash between the body and
+            // registry writes the registry hash describes older
+            // text, and a clear guarded by it must not pass.
+            let content_hash = fnv1a_hex(content.as_bytes());
             drafts.push(Draft {
                 file_name: meta.file_name.clone(),
                 folder: meta.folder.clone(),
@@ -587,6 +664,15 @@ mod tests {
         store
             .save_draft("", "new.md", "newer parked", "base")
             .unwrap();
+        let mut metas = registries::read_drafts(&store.drafts_registry_path());
+        for meta in &mut metas {
+            meta.saved_at = if meta.file_name == "old.md" {
+                "2026-01-01T00:00:00+00:00".to_string()
+            } else {
+                "2026-02-01T00:00:00+00:00".to_string()
+            };
+        }
+        registries::write_drafts(&store.drafts_registry_path(), &metas).unwrap();
         store.retag_draft("", "old.md", "", "new.md");
         let drafts = store.drafts();
         let hits: Vec<_> = drafts.iter().filter(|d| d.file_name == "new.md").collect();
@@ -663,5 +749,301 @@ mod extra_tests {
         // The old entry point also parks instead of refusing.
         assert!(store.save_draft("", "a|b.md", "also parked", "").unwrap());
         assert!(store.drafts().iter().any(|d| d.content == "also parked"));
+    }
+
+    #[test]
+    fn derived_draft_identities_do_not_collide() {
+        let scratch = Scratch::new("draft-derived-unique");
+        let store = Store::for_test(scratch.path());
+        let root = store
+            .save_draft_parked("", "shared.md", "root text", "")
+            .unwrap();
+        let work = store
+            .save_draft_parked("Work.", "shared.md", "work text", "")
+            .unwrap();
+        let other = store
+            .save_draft_parked("Other.", "shared.md", "other text", "")
+            .unwrap();
+        assert!(!root.derived);
+        assert!(work.derived && other.derived);
+        assert_ne!(root.file_name, work.file_name);
+        assert_ne!(work.file_name, other.file_name);
+        assert!(is_safe_bare_md_name(&work.file_name));
+        assert!(is_safe_bare_md_name(&other.file_name));
+
+        // These sanitize to the same readable prefix, but remain
+        // distinct drafts.
+        let first = store
+            .save_draft_parked("", "a|b.md", "first sanitized", "")
+            .unwrap();
+        let second = store
+            .save_draft_parked("", "a?b.md", "second sanitized", "")
+            .unwrap();
+        assert_ne!(first.file_name, second.file_name);
+
+        let drafts = store.drafts();
+        for content in [
+            "root text",
+            "work text",
+            "other text",
+            "first sanitized",
+            "second sanitized",
+        ] {
+            assert!(drafts.iter().any(|d| d.content == content), "{drafts:?}");
+        }
+    }
+
+    #[test]
+    fn a_draft_parked_under_the_old_derivation_is_still_offered() {
+        let scratch = Scratch::new("draft-derived-legacy");
+        let store = Store::for_test(scratch.path());
+        // The pre-hash derivation parked ("Work.", "shared.md")
+        // as the root draft "shared.md": that record and body
+        // must survive the identity change, still listed.
+        store
+            .save_draft("", "shared.md", "old derived text", "")
+            .unwrap();
+        let drafts = store.drafts();
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.file_name == "shared.md" && d.content == "old derived text"),
+            "{drafts:?}"
+        );
+        // A new park for the unsafe identity lands beside it,
+        // never over it.
+        store
+            .save_draft("Work.", "shared.md", "new derived text", "")
+            .unwrap();
+        let drafts = store.drafts();
+        assert!(drafts.iter().any(|d| d.content == "old derived text"));
+        assert!(drafts.iter().any(|d| d.content == "new derived text"));
+    }
+
+    #[test]
+    fn clear_guard_uses_the_body_after_a_partial_registry_update() {
+        let scratch = Scratch::new("draft-clear-current-body");
+        let store = Store::for_test(scratch.path());
+        let name = "partial-registry.md";
+        store
+            .save_draft("Work", name, "registry generation", "base")
+            .unwrap();
+        let stale_hash = fnv1a_hex(b"registry generation");
+
+        // Simulate a crash after the body write but before the
+        // registry write: the registry still holds stale_hash.
+        fs::write(store.draft_body_path("Work", name), "newer body generation").unwrap();
+        assert!(!store.clear_draft("Work", name, &stale_hash).unwrap());
+
+        let draft = store
+            .drafts()
+            .into_iter()
+            .find(|d| d.file_name == name)
+            .unwrap();
+        assert_eq!(draft.content, "newer body generation");
+        assert_eq!(draft.content_hash, fnv1a_hex(b"newer body generation"));
+        assert!(
+            store
+                .clear_draft("Work", name, &draft.content_hash)
+                .unwrap()
+        );
+        assert!(store.drafts().iter().all(|d| d.file_name != name));
+    }
+
+    #[test]
+    fn retag_with_a_missing_source_preserves_the_destination() {
+        let scratch = Scratch::new("draft-retag-missing-source");
+        let store = Store::for_test(scratch.path());
+        store
+            .save_draft("", "old.md", "missing source", "")
+            .unwrap();
+        store
+            .save_draft("", "new.md", "destination survives", "")
+            .unwrap();
+
+        // Make the old record deterministically newer, selecting
+        // the replacement branch that used to delete the
+        // destination body first.
+        let mut metas = registries::read_drafts(&store.drafts_registry_path());
+        for meta in &mut metas {
+            meta.saved_at = match meta.file_name.as_str() {
+                "old.md" => "2026-02-01T00:00:00+00:00".to_string(),
+                "new.md" => "2026-01-01T00:00:00+00:00".to_string(),
+                _ => meta.saved_at.clone(),
+            };
+        }
+        registries::write_drafts(&store.drafts_registry_path(), &metas).unwrap();
+        fs::remove_file(store.draft_body_path("", "old.md")).unwrap();
+
+        store.retag_draft("", "old.md", "", "new.md");
+        assert_eq!(
+            fs::read_to_string(store.draft_body_path("", "new.md")).unwrap(),
+            "destination survives"
+        );
+        let drafts = store.drafts();
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.file_name == "new.md" && d.content == "destination survives"),
+            "{drafts:?}"
+        );
+        let metas = registries::read_drafts(&store.drafts_registry_path());
+        assert!(metas.iter().any(|m| m.file_name == "old.md"));
+        assert!(metas.iter().any(|m| m.file_name == "new.md"));
+    }
+
+    #[test]
+    fn retag_keeps_both_when_timestamps_damaged_or_tied() {
+        let scratch = Scratch::new("draft-retag-unresolved-time");
+        let store = Store::for_test(scratch.path());
+        for (name, content) in [
+            ("old-broken.md", "broken source"),
+            ("new-broken.md", "broken destination"),
+            ("old-tied.md", "tied source"),
+            ("new-tied.md", "tied destination"),
+        ] {
+            store.save_draft("", name, content, "").unwrap();
+        }
+        let mut metas = registries::read_drafts(&store.drafts_registry_path());
+        for meta in &mut metas {
+            meta.saved_at = match meta.file_name.as_str() {
+                "old-broken.md" => "damaged".to_string(),
+                _ => "2026-01-01T00:00:00+00:00".to_string(),
+            };
+        }
+        registries::write_drafts(&store.drafts_registry_path(), &metas).unwrap();
+        store.retag_draft("", "old-broken.md", "", "new-broken.md");
+        store.retag_draft("", "old-tied.md", "", "new-tied.md");
+        let drafts = store.drafts();
+        for content in [
+            "broken source",
+            "broken destination",
+            "tied source",
+            "tied destination",
+        ] {
+            assert!(
+                drafts.iter().any(|d| d.content == content),
+                "{content}: {drafts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_delete_preserves_other_folders_trashed_draft() {
+        let scratch = Scratch::new("draft-delete-trash-claimant");
+        let store = Store::for_test(scratch.path());
+        assert!(store.create_folder("Work").unwrap());
+        let name = "shared-delete.md";
+        fs::write(store.notes_dir().join(name), "root note").unwrap();
+        fs::write(store.notes_dir().join("Work").join(name), "work note").unwrap();
+        store
+            .save_draft("Work", name, "sole unsaved work text", "")
+            .unwrap();
+        assert!(store.delete_note("", name).unwrap());
+        assert!(store.delete_note("Work", name).unwrap());
+        assert!(store.delete_permanent_pinned(name, None).unwrap());
+        assert!(
+            store
+                .drafts()
+                .iter()
+                .any(|d| d.folder == "Work" && d.content == "sole unsaved work text"),
+            "surviving Work draft kept"
+        );
+    }
+
+    #[test]
+    fn retag_never_clobbers_an_unregistered_body_at_the_new_identity() {
+        let scratch = Scratch::new("draft-retag-planted");
+        let store = Store::for_test(scratch.path());
+        store
+            .save_draft("", "old.md", "parked text", "base")
+            .unwrap();
+        // A body no registry record claims sits at the new
+        // identity (a crash between body and registry writes).
+        let planted = store.draft_body_path("", "new.md");
+        fs::write(&planted, "unregistered text").unwrap();
+        store.retag_draft("", "old.md", "", "new.md");
+        assert_eq!(
+            fs::read_to_string(&planted).unwrap(),
+            "unregistered text",
+            "the planted body survives the retag"
+        );
+        assert_eq!(
+            fs::read_to_string(store.draft_body_path("", "old.md")).unwrap(),
+            "parked text",
+            "the retagged draft keeps its body under the old identity"
+        );
+        let metas = registries::read_drafts(&store.drafts_registry_path());
+        assert!(
+            metas.iter().any(|m| m.file_name == "old.md"),
+            "registry still names the old identity: {metas:?}"
+        );
+    }
+
+    #[test]
+    fn remove_history_and_drafts_defers_for_an_unregistered_trashed_file() {
+        let scratch = Scratch::new("draft-remove-unregistered-trash");
+        let store = Store::for_test(scratch.path());
+        store
+            .save_draft("", "gone.md", "parked text", "base")
+            .unwrap();
+        assert!(
+            store
+                .snapshot_revision("gone.md", "old version", true)
+                .is_none()
+        );
+        // In Trash on disk, but no trash.json record claims it.
+        fs::create_dir_all(store.trash_dir()).unwrap();
+        fs::write(store.trash_dir().join("gone.md"), "trashed text").unwrap();
+        store.remove_history_and_drafts("gone.md");
+        assert!(
+            store.draft_body_path("", "gone.md").is_file(),
+            "draft kept while the unregistered trashed note can return"
+        );
+        assert!(
+            store.history_dir().join("gone.md").is_dir(),
+            "history kept while the unregistered trashed note can return"
+        );
+        // Once the last claimant is gone the removal proceeds.
+        fs::remove_file(store.trash_dir().join("gone.md")).unwrap();
+        store.remove_history_and_drafts("gone.md");
+        assert!(!store.draft_body_path("", "gone.md").exists());
+        assert!(!store.history_dir().join("gone.md").exists());
+    }
+
+    #[test]
+    fn remove_history_and_drafts_keeps_bodies_when_the_registry_write_fails() {
+        let scratch = Scratch::new("draft-remove-write-fails");
+        let store = Store::for_test(scratch.path());
+        store
+            .save_draft("", "gone.md", "parked text", "base")
+            .unwrap();
+        assert!(
+            store
+                .snapshot_revision("gone.md", "old version", true)
+                .is_none()
+        );
+        // A read-only registry refuses the rewrite.
+        let registry = store.drafts_registry_path();
+        let mut permissions = fs::metadata(&registry).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&registry, permissions).unwrap();
+        store.remove_history_and_drafts("gone.md");
+        assert_eq!(
+            fs::read_to_string(store.draft_body_path("", "gone.md")).unwrap(),
+            "parked text",
+            "body kept: the registry still offers this draft"
+        );
+        assert!(
+            store.history_dir().join("gone.md").is_dir(),
+            "history kept for a later retry"
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        fs::set_permissions(&registry, {
+            let mut permissions = fs::metadata(&registry).unwrap().permissions();
+            permissions.set_readonly(false);
+            permissions
+        })
+        .unwrap();
     }
 }

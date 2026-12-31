@@ -7,7 +7,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Kind, Result};
-use crate::model::atomic;
 use crate::model::notes::is_symlink_path;
 use crate::model::settings::Settings;
 use crate::store::Store;
@@ -58,15 +57,60 @@ impl Store {
         let content = settings.to_json();
         let mut dest = dir.join("settings.json");
         let mut n = 2u32;
-        while dest.symlink_metadata().is_ok() {
-            if fs::read_to_string(&dest).is_ok_and(|existing| existing == content) {
-                return Ok(dest);
+        loop {
+            // create_new reserves the name atomically: a file
+            // appearing after a free-name check is never clobbered.
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(content.as_bytes())
+                        .and_then(|()| file.sync_all())
+                        .map_err(|cause| {
+                            Error::caused(Kind::Io, "cannot write the settings export", cause)
+                                .with_path(&dest)
+                        })?;
+                    return Ok(dest);
+                }
+                Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Reuse only an exact copy, judged bounded:
+                    // a different size cannot match, and the
+                    // read is capped at the content length, so
+                    // a huge file at the export name is never
+                    // loaded whole.
+                    let identical = fs::File::open(&dest).is_ok_and(|file| {
+                        if file
+                            .metadata()
+                            .map(|meta| meta.len() != content.len() as u64)
+                            .unwrap_or(true)
+                        {
+                            return false;
+                        }
+                        let mut existing = Vec::new();
+                        file.take(content.len() as u64 + 1)
+                            .read_to_end(&mut existing)
+                            .is_ok()
+                            && existing == content.as_bytes()
+                    });
+                    if identical {
+                        return Ok(dest);
+                    }
+                    dest = dir.join(format!("settings ({n}).json"));
+                    n += 1;
+                }
+                Err(cause) => {
+                    return Err(Error::caused(
+                        Kind::Io,
+                        "cannot create the settings export",
+                        cause,
+                    )
+                    .with_path(&dest));
+                }
             }
-            dest = dir.join(format!("settings ({n}).json"));
-            n += 1;
         }
-        atomic::write(&dest, content.as_bytes())?;
-        Ok(dest)
     }
 
     /// Import a settings file: bounded read, parsed and
@@ -193,5 +237,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(previous.version, 999);
+    }
+
+    #[test]
+    fn settings_export_reuse_check_is_bounded_and_exact() {
+        let scratch = Scratch::new("settings-export-bounded");
+        let store = Store::for_test(scratch.path());
+        let dir = scratch.path().join("out");
+        fs::create_dir_all(&dir).unwrap();
+        // A huge file at the export name: never loaded whole
+        // for the reuse check, never clobbered; the export
+        // takes the next free name.
+        let huge = fs::File::create(dir.join("settings.json")).unwrap();
+        huge.set_len(16 * 1024 * 1024).unwrap();
+        drop(huge);
+        let exported = store.export_settings(Some(&dir)).unwrap();
+        assert_eq!(exported, dir.join("settings (2).json"));
+        assert_eq!(
+            fs::metadata(dir.join("settings.json")).unwrap().len(),
+            16 * 1024 * 1024,
+            "the huge file is untouched"
+        );
+        // An exact copy is reused, not duplicated.
+        let again = store.export_settings(Some(&dir)).unwrap();
+        assert_eq!(again, exported);
+        assert!(!dir.join("settings (3).json").exists());
     }
 }

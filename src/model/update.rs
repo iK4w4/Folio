@@ -119,6 +119,15 @@ pub fn update_url_allowed(url: &str) -> bool {
     )
 }
 
+/// A redirect target is a new request URL: it must pass the same
+/// host allowlist as the first one. Relative targets are refused
+/// rather than resolved — GitHub's asset redirect is absolute,
+/// and failing closed beats guessing a base.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn update_redirect_target(location: &str) -> Option<String> {
+    update_url_allowed(location).then(|| location.to_string())
+}
+
 pub fn parse_release_json(text: &str) -> Result<Release, String> {
     let v = crate::model::json::parse(text).ok_or("release data unreadable")?;
     if v.get("draft").and_then(|d| d.as_bool()) == Some(true) {
@@ -670,6 +679,12 @@ pub fn replace_exe(exe: &Path, new_exe: &Path, version: &str) -> Result<(), Stri
     match std::fs::rename(new_exe, exe).or_else(|_| {
         std::fs::copy(new_exe, exe)
             .map(|_| ())
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(exe)
+                    .and_then(|file| file.sync_all())
+            })
             .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
     }) {
         Ok(()) => {
@@ -824,6 +839,13 @@ fn read_pending_marker(exe: &Path) -> Option<PendingMarker> {
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
 pub fn update_launch_attempt(exe: &Path) -> bool {
+    update_launch_attempt_using(exe, write_marker)
+}
+
+fn update_launch_attempt_using(
+    exe: &Path,
+    write_attempt: fn(&Path, &str) -> Result<(), String>,
+) -> bool {
     let Some(marker) = read_pending_marker(exe) else {
         return false;
     };
@@ -861,10 +883,25 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
     if attempts <= MAX_UPDATE_ATTEMPTS {
         // A staged marker that reaches here belongs to this
         // version, so the swap did land; record it as swapped.
-        let _ = write_marker(
-            &pending_marker_path(exe),
-            &pending_marker_text(&marker.version, attempts, false, false),
-        );
+        // If the count cannot be persisted, this launch is
+        // uncounted and a broken exe could restart forever
+        // without reaching the rollback threshold: retry briefly
+        // (a scanner holding the marker is transient), then fail
+        // safe to the marked previous exe. rollback_to_old itself
+        // refuses without a marked .old, in which case there is
+        // nothing safer than continuing and retrying next launch.
+        let text = pending_marker_text(&marker.version, attempts, false, false);
+        let mut written = write_attempt(&pending_marker_path(exe), &text);
+        for _ in 0..2 {
+            if written.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            written = write_attempt(&pending_marker_path(exe), &text);
+        }
+        if written.is_err() {
+            return rollback_to_old(exe);
+        }
         return false;
     }
     rollback_to_old(exe)
@@ -872,6 +909,33 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
 
 /// Restore .old as the exe. The failed new exe is kept beside it as
 /// .failed (never deleted blind), the marker is cleared.
+/// Atomically reserve a free .failed name (create_new), so a
+/// file created after an existence check is never replaced.
+fn reserve_failed_path(exe: &Path) -> Option<PathBuf> {
+    for n in 1..1000u32 {
+        let mut candidate = exe.as_os_str().to_os_string();
+        if n == 1 {
+            candidate.push(".failed");
+        } else {
+            candidate.push(format!(".failed{n}"));
+        }
+        let path = PathBuf::from(candidate);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                return Some(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 pub fn rollback_to_old(exe: &Path) -> bool {
     let old = old_exe_path(exe);
     // Ownership first: an unmarked .old is the user's own file and
@@ -881,21 +945,11 @@ pub fn rollback_to_old(exe: &Path) -> bool {
     if !ours || !old.exists() {
         return false;
     }
-    // Keep the failed exe beside the restored one, under the first
-    // free .failed name: an existing .failed file is never deleted
-    // blind, it may be the user's own copy.
-    let failed = {
-        let mut candidate = exe.as_os_str().to_os_string();
-        candidate.push(".failed");
-        let mut path = PathBuf::from(candidate);
-        let mut n = 2u32;
-        while path.exists() && n < 1000 {
-            let mut candidate = exe.as_os_str().to_os_string();
-            candidate.push(format!(".failed{n}"));
-            path = PathBuf::from(candidate);
-            n += 1;
-        }
-        path
+    // Keep the failed exe beside the restored one, under a
+    // reserved .failed name: renaming replaces only the empty
+    // reservation, never a file another process created.
+    let Some(failed) = reserve_failed_path(exe) else {
+        return false;
     };
     if std::fs::rename(exe, &failed).is_err() {
         return false;
@@ -1063,6 +1117,22 @@ pub fn download_and_install_progress(
         let _ = std::fs::remove_dir(&dir);
         return Err(e);
     }
+    // Verify the bytes that actually landed: the staged pathname
+    // was writable between its check and the swap. A mismatch is
+    // rolled back, never relaunched.
+    let installed_ok = std::fs::read(&exe)
+        .map_err(|e| format!("read installed update: {e}"))
+        .and_then(|bytes| verify_download(&bytes, asset));
+    if let Err(e) = installed_ok {
+        let restored = rollback_to_old(&exe);
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(if restored {
+            format!("installed update failed verification ({e}); the previous version was restored")
+        } else {
+            format!("installed update failed verification ({e}); automatic rollback failed")
+        });
+    }
     let _ = std::fs::remove_dir(&dir);
     Ok(exe)
 }
@@ -1102,7 +1172,7 @@ fn https_get(
     expected_total: u64,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Vec<u8>, String> {
-    match https_get_once(url, max_bytes, expected_total, progress) {
+    match https_get_once(url, max_bytes, expected_total, progress, 0) {
         Err((msg, true)) => {
             // One retry for transient network failures only; a
             // cancelled or refused request is never repeated.
@@ -1110,7 +1180,7 @@ fn https_get(
                 return Err(msg);
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            https_get_once(url, max_bytes, expected_total, progress).map_err(|(m, _)| m)
+            https_get_once(url, max_bytes, expected_total, progress, 0).map_err(|(m, _)| m)
         }
         other => other.map_err(|(m, _)| m),
     }
@@ -1123,6 +1193,7 @@ fn https_get_once(
     max_bytes: usize,
     expected_total: u64,
     progress: &mut dyn FnMut(u64, u64) -> bool,
+    redirects: u32,
 ) -> Result<Vec<u8>, (String, bool)> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::PCWSTR;
@@ -1213,6 +1284,23 @@ fn https_get_once(
             let _ = WinHttpCloseHandle(session);
             return Err((winhttp_error("request", code), winhttp_transient(code)));
         }
+        // Never let WinHTTP follow a Location past the host
+        // allowlist: redirects are handled below, one validated
+        // hop at a time. Failing to disable them fails closed.
+        let disable_redirects: u32 = WINHTTP_DISABLE_REDIRECTS;
+        if WinHttpSetOption(
+            Some(request as *const std::ffi::c_void),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disable_redirects.to_ne_bytes()),
+        )
+        .is_err()
+        {
+            let code = last_error();
+            let _ = WinHttpCloseHandle(request);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err((winhttp_error("request", code), winhttp_transient(code)));
+        }
         let sent = WinHttpSendRequest(
             request,
             Some(&headers_w[..headers_w.len() - 1]),
@@ -1221,7 +1309,11 @@ fn https_get_once(
             0,
             0,
         );
-        let result = (|| -> Result<Vec<u8>, (String, bool)> {
+        enum Response {
+            Body(Vec<u8>),
+            Redirect(String),
+        }
+        let result = (|| -> Result<Response, (String, bool)> {
             if sent.is_err() {
                 let code = last_error();
                 return Err((winhttp_error("send", code), winhttp_transient(code)));
@@ -1240,6 +1332,53 @@ fn https_get_once(
                 &mut len,
                 std::ptr::null_mut(),
             );
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if redirects >= 5 {
+                    return Err(("too many update redirects".into(), false));
+                }
+                // Size first (bytes, including the terminator),
+                // then the Location text itself.
+                let mut location_len = 0u32;
+                let _ = WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    None,
+                    &mut location_len,
+                    std::ptr::null_mut(),
+                );
+                if !(2..=8192).contains(&location_len) || !location_len.is_multiple_of(2) {
+                    return Err((
+                        format!("GitHub answered HTTP {status} without a usable redirect"),
+                        false,
+                    ));
+                }
+                let mut location_w = vec![0u16; location_len as usize / 2];
+                if WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(location_w.as_mut_ptr() as *mut std::ffi::c_void),
+                    &mut location_len,
+                    std::ptr::null_mut(),
+                )
+                .is_err()
+                {
+                    let code = last_error();
+                    return Err((winhttp_error("redirect", code), winhttp_transient(code)));
+                }
+                let end = location_w
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(location_w.len());
+                let Ok(location) = String::from_utf16(&location_w[..end]) else {
+                    return Err(("update redirect is not valid text".into(), false));
+                };
+                let Some(target) = update_redirect_target(&location) else {
+                    return Err(("update redirect URL host is not allowed".into(), false));
+                };
+                return Ok(Response::Redirect(target));
+            }
             if status == 404 {
                 return Err(("no GitHub release found yet".into(), false));
             }
@@ -1283,12 +1422,20 @@ fn https_get_once(
                     return Err(("cancelled".into(), false));
                 }
             }
-            Ok(out)
+            Ok(Response::Body(out))
         })();
         let _ = WinHttpCloseHandle(request);
         let _ = WinHttpCloseHandle(connect);
         let _ = WinHttpCloseHandle(session);
-        result
+        match result {
+            Ok(Response::Body(body)) => Ok(body),
+            // Handles are closed first: the next hop is a fresh
+            // connection to the validated host.
+            Ok(Response::Redirect(target)) => {
+                https_get_once(&target, max_bytes, expected_total, progress, redirects + 1)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1298,6 +1445,7 @@ fn https_get_once(
     _max_bytes: usize,
     _expected_total: u64,
     _progress: &mut dyn FnMut(u64, u64) -> bool,
+    _redirects: u32,
 ) -> Result<Vec<u8>, (String, bool)> {
     Err(("update check runs on Windows only".into(), false))
 }
@@ -1485,6 +1633,20 @@ mod tests {
         assert!(!update_url_allowed("https://example.invalid/x"));
         assert!(!update_url_allowed("https://github.com@example.invalid/x"));
         assert!(!update_url_allowed("http://github.com/x"));
+    }
+
+    #[test]
+    fn every_redirect_target_is_revalidated() {
+        let allowed = "https://release-assets.githubusercontent.com/signed-asset";
+        assert_eq!(update_redirect_target(allowed).as_deref(), Some(allowed));
+        for location in [
+            "https://example.invalid/Folio.exe",
+            "https://github.com@example.invalid/Folio.exe",
+            "http://github.com/iK4w4/Folio/Folio.exe",
+            "/iK4w4/Folio/releases/download/Folio.exe",
+        ] {
+            assert_eq!(update_redirect_target(location), None, "{location}");
+        }
     }
 
     #[test]
@@ -1773,6 +1935,54 @@ mod tests {
     }
 
     #[test]
+    fn failed_attempt_write_rolls_back_to_the_marked_old_exe() {
+        let dir = std::env::temp_dir().join(format!("folio-write-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        write_pending_marker(&exe, CURRENT_VERSION).unwrap();
+        fn refuse_write(_: &Path, _: &str) -> Result<(), String> {
+            Err("disk full".into())
+        }
+        // An uncounted launch must not repeat forever: the marked
+        // previous exe is restored instead.
+        assert!(update_launch_attempt_using(&exe, refuse_write));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(
+            std::fs::read(dir.join("Folio.exe.failed")).unwrap(),
+            b"MZ-new"
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhausted_failed_names_preserve_every_existing_file() {
+        let dir = std::env::temp_dir().join(format!("folio-failed-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"folio update").unwrap();
+        std::fs::write(dir.join("Folio.exe.failed"), b"keep").unwrap();
+        for n in 2..=999 {
+            std::fs::write(dir.join(format!("Folio.exe.failed{n}")), b"keep").unwrap();
+        }
+        assert!(!rollback_to_old(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
+        assert_eq!(
+            std::fs::read(dir.join("Folio.exe.failed999")).unwrap(),
+            b"keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn confirmed_marker_never_rolls_back_and_bom_is_tolerated() {
         let dir = std::env::temp_dir().join(format!("folio-confirmed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1885,5 +2095,22 @@ mod hostile_payload_tests {
         assert!(!update_url_allowed(
             "https://github.com.evil.example/Folio.exe"
         ));
+    }
+
+    #[test]
+    fn failed_name_reservations_are_exclusive() {
+        let dir = std::env::temp_dir().join(format!("folio-failed-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Folio.exe");
+        std::fs::write(dir.join("Folio.exe.failed"), b"user").unwrap();
+        let a = reserve_failed_path(&exe).unwrap();
+        let b = reserve_failed_path(&exe).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            std::fs::read(dir.join("Folio.exe.failed")).unwrap(),
+            b"user"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

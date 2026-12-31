@@ -31,8 +31,10 @@ pub const ARCHIVE_FOLDER: &str = "Archive";
 /// Folio writes; a hand-placed name carrying one is repaired.
 pub fn is_spoofing_char(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}'
+        '\u{061c}'
+        | '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'
         | '\u{2066}'..='\u{2069}'
         | '\u{feff}')
 }
@@ -73,6 +75,8 @@ pub fn name_identity(file_name: &str) -> String {
     props::to_lowercase(&props::compose_nfc(file_name))
         .replace('\u{03c2}', "\u{03c3}")
         .replace('\u{017f}', "s")
+        // NTFS upcases dotless i to ASCII I.
+        .replace('\u{0131}', "i")
 }
 
 /// Is this a reserved device name (CON, PRN, AUX, NUL, COM1-9,
@@ -619,5 +623,15 @@ mod hostile_name_tests {
         assert!(is_safe_bare_md_name(&name));
         let name = sanitize_bare_md_name(&format!("{}.md", ".".repeat(100_000)));
         assert_eq!(name, "note.md");
+    }
+
+    #[test]
+    fn dotless_i_and_invisible_controls_are_handled() {
+        assert_eq!(name_identity("I.md"), name_identity("\u{0131}.md"));
+        for c in ['\u{061c}', '\u{2060}'] {
+            assert!(!is_safe_bare_md_name(&format!("a{c}b.md")));
+            assert!(validate_folder_name(&format!("a{c}b")).is_some());
+            assert_eq!(clean_folder_name(&format!("a{c}b")), None);
+        }
     }
 }

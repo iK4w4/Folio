@@ -137,8 +137,10 @@ impl<'a> Actions<'a> {
             let visible = self.visible_notes();
             let pool = self.state.pool();
             self.state.selected = visible.first().map(|&i| pool[i].id());
-            self.open_selected(false);
         }
+        // Still-visible selection also adopts refreshed disk text
+        // (open_selected keeps the dirty/read-only guards).
+        self.open_selected(false);
     }
 
     /// The selected note is gone from every pool — deleted or
@@ -300,7 +302,7 @@ impl<'a> Actions<'a> {
         if let Some(session) = self.state.sessions.get_mut(&key) {
             session.save = SaveState::Saving;
         }
-        let _ = self.store.save_draft(folder, name, &text, &base);
+        let draft_parked = self.store.save_draft(folder, name, &text, &base).is_ok();
         match self
             .store
             .save_note(folder, name, &text, Some(&base), force)
@@ -344,7 +346,10 @@ impl<'a> Actions<'a> {
                 if let Some(session) = self.state.sessions.get_mut(&key) {
                     session.save = match error.kind {
                         Kind::Conflict => SaveState::Conflict,
-                        Kind::NotFound => SaveState::Orphan,
+                        // Orphan only when the draft actually
+                        // parked; otherwise parking must retry.
+                        Kind::NotFound if draft_parked => SaveState::Orphan,
+                        Kind::NotFound => SaveState::Failed(reason.clone()),
                         _ => SaveState::Failed(reason.clone()),
                     };
                 }
@@ -552,10 +557,30 @@ impl<'a> Actions<'a> {
         }
     }
 
+    /// Save a dirty target session (selected or background)
+    /// before an operation that would drop/rekey it. False when
+    /// it is still dirty: the caller aborts, text stays put.
+    fn save_target_or_abort(&mut self, folder: &str, name: &str, verb: &str) -> bool {
+        let key = format!("{folder}\n{name}");
+        if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
+            self.save_note(folder, name, false);
+            if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
+                self.state.toast(format!(
+                    "Unsaved text could not be saved — the note was not {verb}."
+                ));
+                return false;
+            }
+        }
+        true
+    }
+
     /// True only when the note actually moved (or was already in
     /// the destination): the caller gates its "Moved" toast on it.
     pub fn move_note(&mut self, folder: &str, name: &str, dest: &str) -> bool {
         self.flush_current();
+        if !self.save_target_or_abort(folder, name, "moved") {
+            return false;
+        }
         // A same-name note already in the destination makes the
         // store rename the incoming file (`_moved`), and its answer
         // does not say the new name: only then is a rescan needed.
@@ -627,6 +652,9 @@ impl<'a> Actions<'a> {
     /// Trash, for that Undo.
     pub fn trash_note(&mut self, folder: &str, name: &str) -> Option<String> {
         self.flush_current();
+        if !self.save_target_or_abort(folder, name, "moved to Trash") {
+            return None;
+        }
         // Choose the neighbour before the list changes.
         let visible = self.visible_notes();
         let neighbour = neighbour_after(&self.state.notes, &visible, folder, name);
@@ -777,8 +805,8 @@ impl<'a> Actions<'a> {
     /// Empty only the notes the confirmation named. True when
     /// Trash is now empty; a note that arrived after the dialog
     /// survives and the caller says so instead of "emptied".
-    pub fn empty_trash(&mut self, file_names: &[String]) -> bool {
-        match self.store.empty_trash_pinned(Some(file_names)) {
+    pub fn empty_trash(&mut self, pinned: &[(String, String)]) -> bool {
+        match self.store.empty_trash_pinned(Some(pinned)) {
             Ok(_) => {
                 self.refresh();
                 self.state.trash.is_empty()
@@ -809,13 +837,16 @@ impl<'a> Actions<'a> {
     /// text must land first. False when it could not be saved:
     /// exporting then would silently ship stale text.
     fn flush_for_export(&mut self, folder: &str, name: &str) -> bool {
+        // Background dirty sessions count too, not only selected.
+        let key = format!("{folder}\n{name}");
         if self.state.selected.as_ref() == Some(&(folder.to_string(), name.to_string())) {
             self.flush_current();
-            let key = format!("{folder}\n{name}");
-            if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
-                self.state.toast("Save the note first, then export it.");
-                return false;
-            }
+        } else if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
+            self.save_note(folder, name, false);
+        }
+        if self.state.sessions.get(&key).is_some_and(|s| s.dirty()) {
+            self.state.toast("Save the note first, then export it.");
+            return false;
         }
         true
     }
@@ -967,6 +998,31 @@ impl<'a> Actions<'a> {
     /// True only when the folder was actually deleted: the
     /// caller gates its "Folder deleted" toast on it.
     pub fn delete_folder(&mut self, name: &str, note_names: &[String]) -> bool {
+        // Dirty sessions in the folder hold text only in the
+        // editor; deleting would drop them. Save first, abort
+        // if any remains dirty.
+        let prefix = format!("{name}\n");
+        let dirty: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|(key, session)| key.starts_with(&prefix) && session.dirty())
+            .filter_map(|(key, _)| key.strip_prefix(&prefix).map(str::to_string))
+            .collect();
+        for note_name in dirty {
+            self.save_note(name, &note_name, false);
+        }
+        if self
+            .state
+            .sessions
+            .iter()
+            .any(|(key, session)| key.starts_with(&prefix) && session.dirty())
+        {
+            self.state.toast(
+                "Unsaved text in this folder could not be saved — the folder was not deleted.",
+            );
+            return false;
+        }
         match self.store.delete_folder_pinned(name, Some(note_names)) {
             Ok(true) => {
                 if self.state.scope == Scope::Folder(name.to_string()) {
@@ -975,7 +1031,6 @@ impl<'a> Actions<'a> {
                 // Its notes moved to the root, possibly renamed:
                 // drop their sessions rather than resurrect stale
                 // text under a recycled name.
-                let prefix = format!("{name}\n");
                 self.state.sessions.retain(|k, _| !k.starts_with(&prefix));
                 if let Some((f, _)) = self.state.selected.clone()
                     && f == name
@@ -1503,5 +1558,81 @@ mod tests {
         assert!(store.drafts().iter().any(|draft| {
             draft.file_name == "ghost.md" && draft.content == "Unsaved title\nbody"
         }));
+    }
+
+    #[test]
+    fn trash_move_and_folder_delete_abort_on_unsavable_dirty_session() {
+        let (_scratch, store, mut state) = rig("dirty-aborts");
+        store.create_folder("Keep").unwrap();
+        store.create_folder("Dest").unwrap();
+        let saved = store.create_note("Keep", "Disk").unwrap();
+        let name = saved.file_name.clone();
+        let key = format!("Keep\n{name}");
+        let mut session = NoteSession::new(&saved);
+        session.buffer.set_text("Unsaved");
+        session.load_error = Some("read failed".to_string());
+        state.sessions.insert(key.clone(), session);
+        state.notes = vec![saved];
+        state.selected = None;
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert_eq!(actions.trash_note("Keep", &name), None);
+        assert!(!actions.move_note("Keep", &name, "Dest"));
+        assert!(!actions.delete_folder("Keep", std::slice::from_ref(&name)));
+        assert_eq!(state.sessions.get(&key).unwrap().buffer.text(), "Unsaved");
+        assert_eq!(state.notes.len(), 1);
+        assert!(state.trash.is_empty());
+    }
+
+    #[test]
+    fn export_flush_saves_dirty_background_session() {
+        let (_scratch, store, mut state) = rig("export-background-dirty");
+        let saved = store.create_note("", "Disk").unwrap();
+        let name = saved.file_name.clone();
+        let key = format!("\n{name}");
+        let mut session = NoteSession::new(&saved);
+        session.buffer.set_text("Unsaved title\nbody");
+        state.sessions.insert(key.clone(), session);
+        state.notes = vec![saved];
+        state.selected = None;
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        assert!(actions.flush_for_export("", &name));
+        assert!(!state.sessions.get(&key).unwrap().dirty());
+        assert!(
+            store
+                .scan_notes()
+                .unwrap()
+                .iter()
+                .any(|n| n.content == "Unsaved title\nbody")
+        );
+    }
+
+    #[test]
+    fn still_selected_clean_session_adopts_refreshed_text() {
+        let (_scratch, store, mut state) = rig("refresh-adopts");
+        let mut refreshed = note("note.md", 100, 100);
+        refreshed.content = "From disk".to_string();
+        refreshed.content_hash = "new".to_string();
+        let mut opened = refreshed.clone();
+        opened.content = "Old".to_string();
+        opened.content_hash = "old".to_string();
+        state
+            .sessions
+            .insert("\nnote.md".to_string(), NoteSession::new(&opened));
+        state.notes = vec![refreshed];
+        state.selected = Some((String::new(), "note.md".to_string()));
+        let mut actions = Actions {
+            state: &mut state,
+            store: &store,
+        };
+        actions.ensure_selection();
+        let session = &state.sessions["\nnote.md"];
+        assert_eq!(session.buffer.text(), "From disk");
+        assert!(!session.dirty());
     }
 }

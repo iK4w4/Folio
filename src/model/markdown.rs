@@ -397,11 +397,19 @@ pub fn is_safe_img_src(value: &str) -> bool {
                 .is_some_and(|tail| tail.starts_with(';') || tail.starts_with(','))
         });
     }
-    if v.starts_with("asset:")
-        || v.starts_with("http://asset.localhost")
-        || v.starts_with("https://asset.localhost")
-    {
+    if v.starts_with("asset:") {
         return true;
+    }
+    if let Some(rest) = v
+        .strip_prefix("http://asset.localhost")
+        .or_else(|| v.strip_prefix("https://asset.localhost"))
+    {
+        // Exact host only: a prefix test would also accept
+        // asset.localhost.evil.example and asset.localhost@evil.
+        return rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#');
     }
     if v.starts_with("http://") || v.starts_with("https://") || v.starts_with("//") {
         return false;
@@ -1101,6 +1109,8 @@ impl Builder {
         let frame = self.stack.last_mut().expect("a frame exists");
         if let Some(last) = frame.block.spans.last_mut()
             && last.same_style(&span)
+            && span.image.is_none()
+            && last.image.is_none()
             && !span.hard_break
             && !last.hard_break
         {
@@ -2725,5 +2735,33 @@ mod extra_tests {
         let doc = parse(&note);
         let text: String = doc.blocks.iter().map(|b| b.text()).collect();
         assert!(text.contains('x'));
+    }
+
+    #[test]
+    fn asset_image_exception_requires_the_exact_host() {
+        assert!(is_safe_img_src("http://asset.localhost/note.png"));
+        assert!(is_safe_img_src("https://asset.localhost/note.png"));
+        assert!(!is_safe_img_src(
+            "https://asset.localhost.evil.example/x.png"
+        ));
+        assert!(!is_safe_img_src(
+            "http://asset.localhost@evil.example/x.png"
+        ));
+        assert!(!is_safe_img_src("http://asset.localhost:8080/x.png"));
+    }
+
+    #[test]
+    fn consecutive_identical_images_remain_separate_spans() {
+        let mut builder = Builder::new(false);
+        sanitize_fragment(
+            "<img src=\"note.png\"><img src=\"note.png\">",
+            1,
+            false,
+            &mut builder,
+        );
+        let blocks = builder.finish();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].spans.len(), 2);
+        assert!(blocks[0].spans.iter().all(|s| s.image.is_some()));
     }
 }

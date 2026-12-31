@@ -413,43 +413,6 @@ pub(crate) fn collect_notes(notes_dir: &Path, pins: &HashSet<String>) -> Result<
     Ok(notes)
 }
 
-/// The identity keys of every `.md` file in Notes (root and one
-/// level of subfolders), without reading bodies.
-pub(crate) fn list_note_names(notes_dir: &Path) -> HashSet<String> {
-    let mut names = HashSet::new();
-    if let Ok(entries) = fs::read_dir(crate::model::paths::verbatim(notes_dir)) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry
-                .file_type()
-                .is_ok_and(|t| t.is_file() && !t.is_symlink())
-                && has_md_extension(&path)
-            {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    names.insert(name_identity(name));
-                }
-            } else if entry
-                .file_type()
-                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
-                && let Ok(subs) = fs::read_dir(crate::model::paths::verbatim(&path))
-            {
-                for sub in subs.flatten() {
-                    let sub_path = sub.path();
-                    if sub
-                        .file_type()
-                        .is_ok_and(|t| t.is_file() && !t.is_symlink())
-                        && has_md_extension(&sub_path)
-                        && let Some(name) = sub_path.file_name().and_then(|n| n.to_str())
-                    {
-                        names.insert(name_identity(name));
-                    }
-                }
-            }
-        }
-    }
-    names
-}
-
 /// The identity keys of every `.md` file in Trash.
 pub(crate) fn list_trash_names(trash_dir: &Path) -> HashSet<String> {
     let mut names = HashSet::new();

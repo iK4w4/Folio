@@ -210,6 +210,11 @@ pub fn trailer_verifies(text: &str) -> bool {
 /// count there is nothing to judge by, so it stays `NoTrailer`.
 pub fn integrity(text: &str) -> Integrity {
     let Some((trailer_start, expected)) = trailer(text) else {
+        // A framed body running past EOF is truncation even when
+        // the header count matches the entries present.
+        if raw_entries(text).1 {
+            return Integrity::Invalid;
+        }
         return match total_notes(text) {
             Some(total) if entry_count(text) != total => Integrity::Invalid,
             _ => Integrity::NoTrailer,
@@ -223,6 +228,9 @@ pub fn integrity(text: &str) -> Integrity {
     }
     let section = &text[start..trailer_start];
     if fnv1a_hex(section.as_bytes()) != expected {
+        return Integrity::Invalid;
+    }
+    if raw_entries(section).1 {
         return Integrity::Invalid;
     }
     if let Some(total) = total_notes(text)
@@ -323,7 +331,7 @@ fn parse_header(header: &str) -> (String, String, String, String) {
 /// body: the integrity and count checks run on files that may
 /// hold the whole library, and only a restore needs the text.
 pub fn entry_count(text: &str) -> usize {
-    raw_entries(text).len()
+    raw_entries(text).0.len()
 }
 
 /// Read a backup into entries. A framed entry is divider, `FILE:`,
@@ -332,6 +340,7 @@ pub fn entry_count(text: &str) -> usize {
 /// entry. A divider is a line of at least 40 `=` characters.
 pub fn parse(text: &str) -> Vec<BackupEntry> {
     raw_entries(text)
+        .0
         .into_iter()
         .map(|(header, body_start, body_end)| {
             let (file_name, folder, created_at, modified_at) = parse_header(header);
@@ -352,8 +361,10 @@ pub fn parse(text: &str) -> Vec<BackupEntry> {
 }
 
 /// The entry frames of a backup: (header line, body start, body
-/// end) per entry, borrowing the text.
-fn raw_entries(text: &str) -> Vec<(&str, usize, usize)> {
+/// end) per entry, borrowing the text, plus whether a framed
+/// body ran past EOF (truncation; the entry is still returned
+/// for last-resort restore, but integrity reports it).
+fn raw_entries(text: &str) -> (Vec<(&str, usize, usize)>, bool) {
     // (line text without terminator, byte start, byte end with \n)
     let mut lines: Vec<(&str, usize, usize)> = Vec::new();
     let mut cursor = 0usize;
@@ -381,6 +392,7 @@ fn raw_entries(text: &str) -> Vec<(&str, usize, usize)> {
     // (header, body start, body end); a legacy entry's end is
     // patched when the next entry starts.
     let mut raw: Vec<(&str, usize, usize)> = Vec::new();
+    let mut framing_failed = false;
     let mut pending_legacy: Option<usize> = None;
     let mut i = 0usize;
     while i < lines.len() {
@@ -401,6 +413,7 @@ fn raw_entries(text: &str) -> Vec<(&str, usize, usize)> {
                 {
                     lines[last - 1].2
                 } else {
+                    framing_failed = true;
                     text.len()
                 };
                 raw.push((header.unwrap_or(""), body_start, body_end));
@@ -421,7 +434,7 @@ fn raw_entries(text: &str) -> Vec<(&str, usize, usize)> {
         i += 1;
     }
 
-    raw
+    (raw, framing_failed)
 }
 
 // ---------------------------------------------------------------------
@@ -692,6 +705,27 @@ mod tests {
                 content,
                 "content {content:?} must survive the round trip"
             );
+        }
+    }
+
+    #[test]
+    fn backup_bare_cr_body_round_trips_exactly() {
+        // LINES: counts LF-delimited records and the parser
+        // splits only on '\n' (split_inclusive), so bare carriage
+        // returns inside a body neither truncate it nor split
+        // it into phantom entries.
+        let notes = vec![
+            make_note("cr.md", "", "one\rtwo\rthree"),
+            make_note("cr-end.md", "", "ends in a return\r"),
+            make_note("mixed.md", "Work", "a\rb\nc\rd\r\ne"),
+            make_note("after.md", "", "plain body"),
+        ];
+        let rendered = render(&notes, "2026-11-16T10:12:00.000Z");
+        let entries = parse(&rendered);
+        assert_eq!(entries.len(), notes.len(), "{entries:?}");
+        for (entry, note) in entries.iter().zip(&notes) {
+            assert_eq!(entry.file_name, note.file_name);
+            assert_eq!(entry.content, note.content, "{}", note.file_name);
         }
     }
 
@@ -1020,5 +1054,16 @@ mod hostile_backup_tests {
         assert!(parse(&format!("{divider}\nFILE: a.md")).is_empty());
         assert_eq!(integrity(""), Integrity::NoTrailer);
         assert_eq!(authenticated_count(""), None);
+    }
+
+    #[test]
+    fn short_framed_body_is_invalid_even_when_header_count_matches() {
+        let divider = "=".repeat(80);
+        let text = format!(
+            "# FOLIO BACKUP - ATOMIC ALL NOTES\n# Total Notes: 1\n\n{divider}\nFILE: a.md | FOLDER: Root | CREATED: x | MODIFIED: y\nLINES: 20\n{divider}\n\nbody\n"
+        );
+        assert_eq!(integrity(&text), Integrity::Invalid);
+        assert_eq!(parse(&text).len(), 1, "kept for last-resort restore");
+        assert_eq!(authenticated_count(&text), Some(1));
     }
 }

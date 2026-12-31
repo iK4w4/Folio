@@ -468,7 +468,7 @@ enum Class {
 }
 
 fn class_of(character: char) -> Class {
-    if character.is_alphanumeric() || character == '_' {
+    if character.is_alphanumeric() || character == '_' || character == '\u{200c}' {
         Class::Word
     } else if character.is_whitespace() {
         Class::Space
@@ -786,6 +786,11 @@ mod tests {
         assert_eq!(buffer.selected_text(), ",");
         buffer.select_word_at(3);
         assert_eq!(buffer.selected_text(), " ", "between runs: the next run");
+        // Direct ranges: the boundary takes only the following
+        // run, an interior point takes the whole run both ways.
+        assert_eq!(word_range("foo bar", 3), (3, 4));
+        assert_eq!(word_range("foo bar", 5), (4, 7));
+        assert_eq!(word_range("foo bar", 7), (4, 7), "at the end: the last run");
         buffer.select_word_at(buffer.len());
         assert_eq!(buffer.selected_text(), "baz", "at the end: the last run");
     }
@@ -1028,5 +1033,19 @@ mod tests {
         buffer.move_word_right(false);
         assert_eq!(buffer.caret(), "سلام".len());
         assert_eq!(buffer.line_of(buffer.caret()), 0);
+    }
+
+    #[test]
+    fn zwnj_keeps_a_persian_half_space_word_together() {
+        let word = "می\u{200c}روم";
+        let text = "می\u{200c}روم بعد";
+        let end = word.len();
+        let at_zwnj = "می".len();
+        assert_eq!(next_word(text, 0), end);
+        assert_eq!(prev_word(text, end), 0);
+        assert_eq!(word_range(text, at_zwnj), (0, end));
+        let mut buffer = Buffer::from_text(text);
+        buffer.select_word_at(at_zwnj);
+        assert_eq!(buffer.selected_text(), word);
     }
 }

@@ -199,9 +199,14 @@ impl Store {
         }
         let mut dir_renamed = false;
         if old_on_disk {
-            atomic::rename_with_retry_locked(&old_path, &new_path).map_err(|cause| {
-                Error::caused(Kind::Io, "Could not rename folder directory", cause)
-                    .with_path(&old_path)
+            atomic::rename_new_with_retry_locked(&old_path, &new_path).map_err(|cause| {
+                if atomic::is_already_exists(&cause) {
+                    Error::new(Kind::NameExists, "A folder with that name already exists.")
+                        .with_path(&new_path)
+                } else {
+                    Error::caused(Kind::Io, "Could not rename folder directory", cause)
+                        .with_path(&old_path)
+                }
             })?;
             dir_renamed = true;
         }
@@ -217,7 +222,7 @@ impl Store {
         }
         if let Err(cause) = registries::write_folders(&self.folders_path(), &names) {
             if dir_renamed
-                && let Err(rollback) = atomic::rename_with_retry_locked(&new_path, &old_path)
+                && let Err(rollback) = atomic::rename_new_with_retry_locked(&new_path, &old_path)
             {
                 self.log_line(&format!(
                     "rename_folder {clean_old} -> {clean_new}: registry write failed and rollback failed ({rollback}); folder is on disk as {clean_new}"
@@ -319,8 +324,13 @@ impl Store {
             n += 1;
         }
         let new_path = notes_dir.join(&candidate);
-        atomic::rename_with_retry_locked(&old_path, &new_path).map_err(|cause| {
-            Error::caused(Kind::Io, "cannot rename the folder", cause).with_path(&old_path)
+        atomic::rename_new_with_retry_locked(&old_path, &new_path).map_err(|cause| {
+            if atomic::is_already_exists(&cause) {
+                Error::new(Kind::NameExists, "A folder with that name already exists.")
+                    .with_path(&new_path)
+            } else {
+                Error::caused(Kind::Io, "cannot rename the folder", cause).with_path(&old_path)
+            }
         })?;
         let mut names = registries::read_folders(&self.folders_path());
         names.retain(|name| name_identity(name) != name_identity(folder));
@@ -426,14 +436,21 @@ impl Store {
                         }
                         taken.insert(name_identity(&candidate));
                         let new_dest = notes_dir.join(&candidate);
-                        if atomic::rename_with_retry_locked(&path, &new_dest).is_err() {
+                        if atomic::rename_new_with_retry_locked(&path, &new_dest).is_err() {
                             move_failures += 1;
                         } else {
                             self.note_removed(&path);
                             self.note_written(&new_dest, &read_note_file(&new_dest).content);
                             self.transfer_pin(&clean, file_name, "", &candidate);
                             self.retag_draft(&clean, file_name, "", &candidate);
-                            self.rename_history_dir(file_name, &candidate);
+                            if candidate != file_name {
+                                // A suffix means another note may
+                                // still use the shared old history
+                                // key: copy, never take it away.
+                                // (An unchanged name keeps the
+                                // same key, so nothing moves.)
+                                self.copy_shared_history_dir(file_name, &candidate);
+                            }
                         }
                     }
                 }
